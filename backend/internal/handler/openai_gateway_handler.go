@@ -23,6 +23,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -489,24 +490,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	} else if changed {
 		body = cappedBody
 	}
-	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
-		body = normalizedBody
-		reqLog.Info("openai.codex_untrusted_context_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
+	nativeResponses := isBareOpenAIResponsesPath(c) &&
+		openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
+	var nativeForwardBody []byte
+	if nativeResponses {
+		nativeForwardBody = normalizeCodexResponsesBootstrap(body, true, reqLog.With(zap.String("scope", "native_device")))
 	}
-	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
-		body = normalizedBody
-		reqLog.Info("openai.codex_automation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
-		body = normalizedBody
-		reqLog.Info("openai.codex_delegation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
+	// Shared admission, audit and accounting retain the official input. The
+	// native representation is selected only after the actual account is known.
+	body = normalizeCodexResponsesBootstrap(body, false, reqLog)
 
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
@@ -586,6 +578,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	forwardBody := openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+	if nativeResponses {
+		nativeForwardBody = openAIModelMappedBody(nativeForwardBody, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+	}
 	seedOpenAIForwardImageIntentHint(c, channelMapping.Mapped, imageIntent)
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
 	c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(
@@ -595,7 +590,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	if !nativeResponses && !h.validateFunctionCallOutputRequest(c, body, reqLog, false) {
 		return
 	}
 
@@ -793,6 +788,20 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
+		accountBody := forwardBody
+		if nativeResponses {
+			preserveNative := service.PreserveOpenAINativeDeviceInput(c, account)
+			if preserveNative {
+				accountBody = nativeForwardBody
+			}
+			if !h.validateFunctionCallOutputRequest(c, accountBody, reqLog, preserveNative) {
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				return
+			}
+		}
+
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
@@ -816,7 +825,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 跨 passthrough 边界的 failover：从 Kiro 等透传账号切到 Bedrock 等非透传账号前，
 		// 从不可变的 canonical forwardBody 派生本次尝试 body 并整块剔除上游私有的加密
 		// reasoning item（含耦合的 id/summary），避免非透传上游 400 拒绝 Kiro reasoning 形态。
-		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, forwardBody, account, &passthroughFailoverState)
+		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, accountBody, account, &passthroughFailoverState)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -1689,12 +1698,12 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 	return true
 }
 
-func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
+func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger, preserveNativeInput bool) bool {
 	if !gjson.GetBytes(body, `input.#(type=="function_call_output")`).Exists() {
 		return true
 	}
 
-	validation := service.ValidateFunctionCallOutputContextBytes(body)
+	validation := service.ValidateFunctionCallOutputContextBytesWithNativeInput(body, preserveNativeInput)
 	if !validation.HasFunctionCallOutput {
 		return true
 	}
@@ -1708,7 +1717,7 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		reqLog.Warn("openai.request_validation_failed",
 			zap.String("reason", "function_call_output_missing_call_id"),
 		)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+		h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2", c.Writer.Written())
 		return false
 	}
 	if validation.HasItemReferenceForAllCallIDs {
@@ -1718,8 +1727,35 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 	reqLog.Warn("openai.request_validation_failed",
 		zap.String("reason", "function_call_output_missing_item_reference"),
 	)
-	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+	h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2", c.Writer.Written())
 	return false
+}
+
+func normalizeCodexResponsesBootstrap(body []byte, preserveNative bool, reqLog *zap.Logger) []byte {
+	if !preserveNative {
+		if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
+			body = normalizedBody
+			reqLog.Info("openai.codex_untrusted_context_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
+	}
+	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
+		body = normalizedBody
+		reqLog.Info("openai.codex_automation_bootstrap_normalized",
+			zap.String("normalization", "call_output_to_user_message"),
+		)
+	}
+	if !preserveNative {
+		if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
+			body = normalizedBody
+			reqLog.Info("openai.codex_delegation_bootstrap_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
+	}
+
+	return body
 }
 
 func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
@@ -3971,7 +4007,7 @@ func openAIForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForwa
 	if err == nil || c == nil || c.Writer == nil {
 		return false
 	}
-	// 与快照同口径：排除 compact 心跳字节，避免"仅心跳写出"被误判为
+	// 与快照同口径：排除排队、compact 和 stream 心跳，避免"仅心跳写出"被误判为
 	// 响应已写出（#3887）。
 	if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward ||
 		service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward {
@@ -4360,6 +4396,17 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 	if key == "" {
 		return false
 	}
+	if format == cyberBlockFormatResponses {
+		// User-slot waiting may already have committed ordinary Responses SSE.
+		// Header access also stops a pending compact heartbeat before the check.
+		headers := c.Writer.Header()
+		streamStarted := c.Writer.Written() && strings.HasPrefix(strings.ToLower(headers.Get("Content-Type")), "text/event-stream")
+		h.handleStreamingAwareErrorWithCode(c, http.StatusForbidden, "permission_error",
+			"session_blocked_by_cyber_policy", cyberSessionBlockedClientMsg, streamStarted, false)
+		service.MarkResponseCommitted(c)
+		h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, model, key)
+		return true
+	}
 	// body-signal compact 心跳可能已把响应头提交为 200（cyber 检查在用户槽位
 	// 长等待之后执行）：以 response.failed 终止事件回传；未提交时停拍后照常
 	// 写 JSON（#3887）。
@@ -4376,7 +4423,7 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 			"type":    "permission_error",
 			"message": cyberSessionBlockedClientMsg,
 		}})
-	default: // cyberBlockFormatResponses 与 cyberBlockFormatChat：同构的 OpenAI error envelope
+	default: // cyberBlockFormatChat：OpenAI error envelope
 		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{
 			"type":    "permission_error",
 			"code":    "session_blocked_by_cyber_policy",

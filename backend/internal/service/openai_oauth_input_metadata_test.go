@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -165,7 +166,7 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
 			require.Equal(t, body, string(out))
 			var req map[string]any
 			require.NoError(t, json.Unmarshal([]byte(body), &req))
-			require.False(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req))
+			require.False(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req, false))
 		})
 	}
 	// Legacy prompt aliases and later-turn payloads use the same boundary.
@@ -177,8 +178,24 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
 	require.Equal(t, "resp_123", gjson.GetBytes(out, "previous_response_id").String())
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(body, &req))
-	require.True(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req))
+	require.True(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req, false))
 	input, ok := req["input"].([]any)
 	require.True(t, ok)
 	require.NotContains(t, input[0], "internal_chat_message_metadata_passthrough")
+}
+
+func TestCodexOAuthNativeClientFields(t *testing.T) {
+	const body = `{"model":"gpt-5.4","stream_options":{"include_usage":true},"input":[{"role":"user","content":"hello","internal_chat_message_metadata_passthrough":{"content_item_kinds":["text"]}}]}`
+	for _, preserve := range []bool{false, true} {
+		t.Run(fmt.Sprint(preserve), func(t *testing.T) {
+			var req map[string]any
+			require.NoError(t, json.Unmarshal([]byte(body), &req))
+			applyCodexOAuthTransformWithOptions(req, codexOAuthTransformOptions{IsCodexCLI: true, PreserveNativeClientFields: preserve})
+			_, hasStreamOptions := req["stream_options"]
+			require.Equal(t, preserve, hasStreamOptions)
+			input := req["input"].([]any)
+			_, hasMetadata := input[0].(map[string]any)["internal_chat_message_metadata_passthrough"]
+			require.Equal(t, preserve, hasMetadata)
+		})
+	}
 }

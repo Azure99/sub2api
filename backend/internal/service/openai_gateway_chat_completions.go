@@ -88,12 +88,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	logCodexCLIOnlyDetection(ctx, c, account, getAPIKeyIDFromContext(c), restrictionResult, body)
 	if restrictionResult.Enabled && !restrictionResult.Matched {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "forbidden_error",
-				"message": "This account only allows Codex official clients",
-			},
-		})
+		writeChatCompletionsError(c, http.StatusForbidden, "forbidden_error", "This account only allows Codex official clients")
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
 
@@ -270,7 +265,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
 		})
 		if codexResult.Error != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": codexResult.Error.Error()}})
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", codexResult.Error.Error())
 			return nil, codexResult.Error
 		}
 		setCodexToolNameReverse(c, codexResult.ToolNameReverse)
@@ -345,6 +340,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
+		s.guardOpenAICodexTurnStateEcho(c, account, upstreamReq.Header)
 	}
 
 	if promptCacheKey != "" {
@@ -1330,13 +1328,23 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 // writeChatCompletionsError writes an error response in OpenAI Chat Completions format.
 func writeChatCompletionsError(c *gin.Context, statusCode int, errType, message string) {
-	MarkResponseCommitted(c)
-	c.JSON(statusCode, gin.H{
+	response := gin.H{
 		"error": gin.H{
 			"type":    errType,
 			"message": message,
 		},
-	})
+	}
+	// Header access stops an active heartbeat before testing commitment.
+	headers := c.Writer.Header()
+	if gatewaySSEStarted(c) {
+		MarkOpsStreamError(c, errType, message, statusCode)
+		c.SSEvent("", response)
+		c.Writer.Flush()
+	} else {
+		headers.Set("Content-Type", "application/json; charset=utf-8")
+		c.JSON(statusCode, response)
+	}
+	MarkResponseCommitted(c)
 }
 
 // buildChatStreamErrorSSE builds one SSE data frame carrying an OpenAI chat

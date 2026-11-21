@@ -10,29 +10,36 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// TestForward_OAuthWebSearchHistoryDeclaresTool drives the Codex compaction
-// shape (web_search_call history, tools:[]) through Forward and asserts the
-// body reaching chatgpt.com declares web_search (#7927): top-level for the
-// standard wire, input additional_tools for Responses Lite.
-func TestForward_OAuthWebSearchHistoryDeclaresTool(t *testing.T) {
+// Compatibility requests declare web_search for history replay (#7927).
+// Strict native device requests preserve the client's disabled search mode.
+func TestForward_OAuthWebSearchHistoryRespectsNativeSearchMode(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		passthrough bool
 		lite        bool
+		native      bool
 	}{
-		{"transform", false, false},
-		{"passthrough", true, false},
-		{"transform lite", false, true},
-		{"passthrough lite", true, true},
+		{"transform", false, false, false},
+		{"passthrough", true, false, false},
+		{"transform lite", false, true, false},
+		{"passthrough lite", true, true, false},
+		{"native device", false, false, true},
+		{"native device lite", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			s := newAstraOAuthSetup(t, tc.passthrough)
+			if tc.native {
+				s.c.Request.Header.Set("User-Agent", "codex_cli_rs/0.170.0")
+				s.account.Extra[codexFingerprintModeExtraKey] = "device"
+				SetOpenAIClientTransport(s.c, OpenAIClientTransportHTTP)
+			}
 			if tc.lite {
 				s.c.Request.Header.Set(responsesLiteHeader, "true")
 			}
@@ -52,10 +59,25 @@ func TestForward_OAuthWebSearchHistoryDeclaresTool(t *testing.T) {
 			require.Equal(t, astraProCodexResponsesURL, s.upstream.lastReq.URL.String())
 
 			forwarded := s.upstream.lastBody
+			if s.upstream.lastReq.Header.Get("Content-Encoding") == "zstd" {
+				decoder, decodeErr := zstd.NewReader(nil)
+				require.NoError(t, decodeErr)
+				forwarded, decodeErr = decoder.DecodeAll(forwarded, nil)
+				decoder.Close()
+				require.NoError(t, decodeErr)
+			}
 			require.Equal(t, "web_search_call", gjson.GetBytes(forwarded, "input.1.type").String())
-			require.Equal(t, "none", gjson.GetBytes(forwarded, "tool_choice").String())
 			items := gjson.GetBytes(forwarded, "input").Array()
 			require.Equal(t, "compaction_trigger", items[len(items)-1].Get("type").String())
+			if tc.native {
+				require.Equal(t, "auto", gjson.GetBytes(forwarded, "tool_choice").String())
+				require.Empty(t, gjson.GetBytes(forwarded, "tools").Array())
+				for _, item := range items {
+					require.NotEqual(t, "additional_tools", item.Get("type").String())
+				}
+				return
+			}
+			require.Equal(t, "none", gjson.GetBytes(forwarded, "tool_choice").String())
 			if !tc.lite {
 				tools := gjson.GetBytes(forwarded, "tools").Array()
 				require.Len(t, tools, 1)

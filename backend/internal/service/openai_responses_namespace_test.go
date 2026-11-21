@@ -281,3 +281,17 @@ func TestStripOpenAIResponsesInputNamespacesKeepsToolCallNamespaces(t *testing.T
 		require.False(t, gjson.GetBytes(strippedAll, "input."+strconv.Itoa(index)+".namespace").Exists())
 	}
 }
+
+func TestStripInputNamespacesPreservesNamedStandaloneFunctionOutput(t *testing.T) {
+	body := []byte(`{"input":[{"type":"function_call_output","id":"fco_named","name":"send_message_to_thread","namespace":"codex_app","output":"delegation"},{"type":"function_call_output","name":"echo","call_id":"call_1","namespace":"remove","output":"result"},{"type":"custom_tool_call_output","name":"exec","namespace":"remove","output":"result"}]}`)
+	for _, keep := range []bool{false, true} {
+		stripped, err := stripOpenAIResponsesInputNamespacesWithNamedOutputs(body, keep, true)
+		require.NoError(t, err)
+		require.Equal(t, keep, gjson.GetBytes(stripped, "input.0.namespace").Exists())
+		if keep {
+			require.Equal(t, gjson.GetBytes(body, "input.0").Raw, gjson.GetBytes(stripped, "input.0").Raw)
+		}
+		require.False(t, gjson.GetBytes(stripped, "input.1.namespace").Exists())
+		require.False(t, gjson.GetBytes(stripped, "input.2.namespace").Exists())
+	}
+}

@@ -39,6 +39,34 @@ func (b *firstOutputCloseTrackingBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+type firstOutputInFlightReadBody struct {
+	*strings.Reader
+	readStarted chan struct{}
+	closed      chan struct{}
+	firstRead   bool
+	once        sync.Once
+}
+
+func (b *firstOutputInFlightReadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if !b.firstRead {
+		b.firstRead = true
+		// The bytes arrive before Close, while completion of this in-flight
+		// read races with the timeout. No event can be consumed before Close.
+		close(b.readStarted)
+		<-b.closed
+	}
+	return n, err
+}
+
+func (b *firstOutputInFlightReadBody) Close() error {
+	b.once.Do(func() {
+		<-b.readStarted
+		close(b.closed)
+	})
+	return nil
+}
+
 func (u *blockingOpenAIResponseHeaderUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	select {
 	case <-req.Context().Done():
@@ -151,6 +179,45 @@ func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing
 	case <-writerDone:
 	case <-time.After(time.Second):
 		t.Fatal("stream reader/writer goroutine did not exit after first-output timeout")
+	}
+}
+
+func TestOpenAINativeFirstOutputTimeoutDrainsBufferedEventsWithinQueueBudget(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
+		OpenAIFirstOutputTimeoutSeconds: 30,
+		SSEQueueMaxBytes:                64,
+		MaxLineSize:                     defaultMaxLineSize,
+	}}}
+	body := &firstOutputInFlightReadBody{
+		Reader: strings.NewReader(
+			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_slow\",\"status\":\"in_progress\"}}\n\n" +
+				"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_slow\",\"status\":\"in_progress\"}}\n\n"),
+		readStarted: make(chan struct{}),
+		closed:      make(chan struct{}),
+	}
+	t.Cleanup(func() { require.NoError(t, body.Close()) })
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c,
+			&Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+			time.Now().Add(-31*time.Second), "model", "model")
+		finished <- err
+	}()
+
+	select {
+	case err := <-finished:
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+		require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
+		require.True(t, failoverErr.SafeToFailoverAfterWrite)
+		require.Empty(t, rec.Body.String(), "timed-out lifecycle events must not reach the client")
+	case <-time.After(time.Second):
+		t.Fatal("first-output timeout did not finish draining the buffered lifecycle events")
 	}
 }
 

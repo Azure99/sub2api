@@ -112,6 +112,10 @@ func (s *openAIResponsesRejectedFieldRetryState) rememberLocked(body []byte) {
 }
 
 func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, responseBody []byte) ([]byte, string, bool, error) {
+	return normalizeOpenAIResponsesRejectedFieldRetryBodyWithNativeInput(statusCode, body, responseBody, false)
+}
+
+func normalizeOpenAIResponsesRejectedFieldRetryBodyWithNativeInput(statusCode int, body, responseBody []byte, preserveNativeInput bool) ([]byte, string, bool, error) {
 	if statusCode != http.StatusBadRequest || len(body) == 0 || len(responseBody) == 0 {
 		return nil, "", false, nil
 	}
@@ -119,7 +123,7 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(responseBody)))
 	message := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(responseBody)))
 	param := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.param").String()))
-	if code == "invalid_function_parameters" &&
+	if !preserveNativeInput && code == "invalid_function_parameters" &&
 		openAIResponsesToolParametersParamPattern.MatchString(param) &&
 		openAIResponsesMissingSchemaTypePattern.MatchString(message) {
 		retryBody, changed, err := sanitizeOpenAIResponsesToolParameterTypes(body)
@@ -186,11 +190,14 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	}
 	if index, ok := openAIResponsesRejectedContentIndex(contentParam); ok &&
 		contentParam == messageContentParam && isExplicitOpenAIResponsesNullContentRejection(code, message) {
+		if preserveNativeInput && strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, fmt.Sprintf("input.%d.type", index)).String()), "reasoning") {
+			return nil, "", false, nil
+		}
 		return normalizeOpenAIResponsesRejectedNullContentAtIndex(body, index)
 	}
 	maxZeroContentParam := openAIResponsesMaxZeroContentParamFromMessage(message)
 	if index, ok := openAIResponsesRejectedContentIndex(param); ok &&
-		param == maxZeroContentParam && code == "array_above_max_length" {
+		param == maxZeroContentParam && code == "array_above_max_length" && !preserveNativeInput {
 		return removeOpenAIResponsesRejectedReasoningContentAtIndex(body, index)
 	}
 	return nil, "", false, nil

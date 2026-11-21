@@ -1879,6 +1879,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
+	if s.usesOpenAIHTTPDeviceTurnState(upstreamCtx, c, account) {
+		s.guardOpenAICodexTurnStateEcho(c, account, upstreamReq.Header)
+	}
 	// 复用 Codex 认证、影子账号及指纹头；仅切换已构造请求的端点和响应协议。
 	upstreamReq.URL, err = url.Parse(targetURL)
 	if err != nil {

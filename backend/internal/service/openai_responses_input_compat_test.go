@@ -24,7 +24,7 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		}
 		reqBody := map[string]any{"input": input}
 
-		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false, false))
 		require.Equal(t, []any{named}, reqBody["input"])
 	})
 
@@ -37,7 +37,7 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		}
 		reqBody := map[string]any{"input": input}
 
-		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false, false))
 		require.Equal(t, input, reqBody["input"])
 	})
 
@@ -50,7 +50,7 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		}
 		reqBody := map[string]any{"input": input}
 
-		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false, false))
 		got, ok := reqBody["input"].([]any)
 		require.True(t, ok)
 		require.Empty(t, got)
@@ -76,14 +76,14 @@ func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
 		}
 		reqBody := map[string]any{"input": input}
 
-		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false, false))
 	})
 
 	t.Run("previous response may contain the missing call", func(t *testing.T) {
 		input := []any{map[string]any{"type": "function_call_output", "call_id": "remote", "output": "ok"}}
 		reqBody := map[string]any{"input": input, "previous_response_id": "resp_1"}
 
-		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, true))
+		require.False(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, true, false))
 		require.Equal(t, input, reqBody["input"])
 	})
 }
@@ -130,57 +130,6 @@ func TestWebSocketCompatibilityPreservesNamedDelegation(t *testing.T) {
 	}
 }
 
-func TestOpenAIResponsesInputTextIsNeverSilentlyTruncated(t *testing.T) {
-	atLimit := strings.Repeat("z", openAIResponsesInputTextMaxChars)
-	oversized := strings.Repeat("a", openAIResponsesInputTextMaxChars) + "中"
-	input := []any{
-		map[string]any{"type": "function_call_output", "call_id": "limit", "output": atLimit},
-		map[string]any{"type": "function_call_output", "call_id": "a", "output": oversized},
-		map[string]any{"type": "tool_search_output", "call_id": "b", "output": oversized},
-		map[string]any{"type": "custom_tool_call_output", "call_id": "c", "output": oversized},
-		map[string]any{"type": "mcp_tool_call_output", "call_id": "d", "output": oversized},
-		map[string]any{
-			"role": "user",
-			"content": []any{
-				map[string]any{"type": "input_text", "text": "short"},
-				map[string]any{"type": "input_text", "text": oversized},
-			},
-		},
-	}
-	reqBody := map[string]any{"input": input}
-
-	require.False(t, truncateOpenAIResponsesInputText(reqBody))
-	first, ok := input[0].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, atLimit, first["output"])
-	for _, rawItem := range input[1:5] {
-		item, ok := rawItem.(map[string]any)
-		require.True(t, ok)
-		require.Equal(t, oversized, item["output"])
-	}
-	last, ok := input[5].(map[string]any)
-	require.True(t, ok)
-	content, ok := last["content"].([]any)
-	require.True(t, ok)
-	require.Len(t, content, 2)
-	shortPart, ok := content[0].(map[string]any)
-	require.True(t, ok)
-	oversizedPart, ok := content[1].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "short", shortPart["text"])
-	require.Equal(t, oversized, oversizedPart["text"])
-}
-
-func TestOpenAIResponsesInputNeverRequestsPreemptiveTruncation(t *testing.T) {
-	short := []byte(`{"input":[{"type":"function_call_output","output":"ok"}]}`)
-	largeUnrelated := []byte(`{"input":"` + strings.Repeat("x", openAIResponsesInputTextMaxChars+1) + `"}`)
-	largeOutput := []byte(`{"input":[{"type":"function_call_output","output":"` + strings.Repeat("x", openAIResponsesInputTextMaxChars+1) + `"}]}`)
-
-	require.False(t, openAIResponsesInputMayNeedTruncation(short))
-	require.False(t, openAIResponsesInputMayNeedTruncation(largeUnrelated))
-	require.False(t, openAIResponsesInputMayNeedTruncation(largeOutput))
-}
-
 func TestOpenAIGatewayService_OAuthDropsOrphanAfterDroppingPreviousResponse(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","stream":false,"previous_response_id":"resp_missing","input":[{"type":"function_call_output","call_id":"call_missing","output":"keep this result"}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
@@ -202,7 +151,8 @@ func TestOpenAIGatewayService_OAuthDropsOrphanAfterDroppingPreviousResponse(t *t
 }
 
 func TestOpenAIGatewayService_PreservesOversizedToolOutputForUpstream(t *testing.T) {
-	oversized := strings.Repeat("x", openAIResponsesInputTextMaxChars) + "中"
+	const formerTextLimit = 10_000_000
+	oversized := strings.Repeat("x", formerTextLimit) + "中"
 	body := []byte(`{"model":"gpt-5.5","stream":false,"input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"` + oversized + `"}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"id":"resp_ok","output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
@@ -219,4 +169,16 @@ func TestOpenAIGatewayService_PreservesOversizedToolOutputForUpstream(t *testing
 	require.NotNil(t, result)
 	require.Len(t, upstream.bodies, 1)
 	require.Equal(t, oversized, gjson.GetBytes(upstream.bodies[0], "input.1.output").String())
+}
+
+func TestCodexTransformPreservesNamedStandaloneOutput(t *testing.T) {
+	named := map[string]any{"type": "function_call_output", "id": "fco_named", "name": "send_message_to_thread", "namespace": "codex_app", "output": "delegation"}
+	call := map[string]any{"type": "function_call", "id": "fc_regular", "call_id": "call_regular", "name": "echo", "arguments": "{}"}
+	output := map[string]any{"type": "function_call_output", "id": "fco_regular", "call_id": "call_regular", "output": "visible"}
+	req := map[string]any{"model": "gpt-5.4", "input": []any{named, call, output, map[string]any{"type": "function_call_output", "name": "echo", "call_id": "call_orphan", "output": "orphan"}}}
+	result := applyCodexOAuthTransformWithOptions(req, codexOAuthTransformOptions{IsCodexCLI: true, PreserveToolCallIDs: true, PreserveNativeClientFields: true})
+	require.NoError(t, result.Error)
+	input := req["input"].([]any)
+	require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(req, input, false, true))
+	require.Equal(t, []any{named, call, output}, req["input"])
 }

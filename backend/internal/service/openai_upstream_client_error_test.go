@@ -357,3 +357,29 @@ func TestWriteOpenAIUpstreamClientError_PayloadShape(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteOpenAIUpstreamClientError_AfterKeepalive(t *testing.T) {
+	c, rec := newOpenAIUpstreamErrorTestContext(t)
+	c.Header("Content-Type", "text/event-stream")
+	_, err := c.Writer.WriteString(":\n\n")
+	require.NoError(t, err)
+	c.Writer.Flush()
+
+	writeOpenAIUpstreamClientError(c, http.StatusBadRequest, []byte(openAIInvalidFunctionParametersBody), "sanitized schema error")
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+	frames := strings.Split(strings.TrimSpace(rec.Body.String()), "\n\n")
+	require.Len(t, frames, 2)
+	require.Equal(t, ":", frames[0])
+	require.True(t, strings.HasPrefix(frames[1], "event: response.failed\ndata: "))
+	payload := strings.TrimPrefix(frames[1], "event: response.failed\ndata: ")
+	require.True(t, gjson.Valid(payload))
+	require.Equal(t, "failed", gjson.Get(payload, "response.status").String())
+	require.Equal(t, "invalid_request_error", gjson.Get(payload, "response.error.type").String())
+	require.Equal(t, "invalid_function_parameters", gjson.Get(payload, "response.error.code").String())
+	require.Equal(t, "input[8].tools[1].tools[2].parameters", gjson.Get(payload, "response.error.param").String())
+	require.Equal(t, "sanitized schema error", gjson.Get(payload, "response.error.message").String())
+	require.Positive(t, gjson.Get(payload, "response.created_at").Int())
+	require.True(t, gjson.Get(payload, "sequence_number").Exists())
+}

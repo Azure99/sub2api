@@ -16,22 +16,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const gatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
-
 func recordGatewayStreamHeartbeat(c *gin.Context, written int) {
 	if c == nil || written <= 0 {
 		return
 	}
-	total, _ := c.Get(gatewayStreamHeartbeatBytesKey)
+	total, _ := c.Get(service.GatewayStreamHeartbeatBytesKey)
 	bytes, _ := total.(int)
-	c.Set(gatewayStreamHeartbeatBytesKey, bytes+written)
+	c.Set(service.GatewayStreamHeartbeatBytesKey, bytes+written)
 }
 
 func gatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
 	if c == nil || c.Writer == nil {
 		return false
 	}
-	value, ok := c.Get(gatewayStreamHeartbeatBytesKey)
+	value, ok := c.Get(service.GatewayStreamHeartbeatBytesKey)
 	if !ok {
 		return false
 	}

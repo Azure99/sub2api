@@ -16,17 +16,19 @@ import (
 type openAICompatSessionResponseBinding struct {
 	ResponseID           string
 	TurnState            string
+	TurnStateOwner       string
 	ContinuationDisabled bool
 	ExpiresAt            time.Time
 }
 
 func (b openAICompatSessionResponseBinding) sessionExpiresAt() time.Time { return b.ExpiresAt }
 func (b openAICompatSessionResponseBinding) sessionCost() int {
-	return len(b.ResponseID) + len(b.TurnState)
+	return len(b.ResponseID) + len(b.TurnState) + len(b.TurnStateOwner)
 }
 func (b openAICompatSessionResponseBinding) cloneSessionValue() sessionMemoryValue {
 	b.ResponseID = strings.Clone(b.ResponseID)
 	b.TurnState = strings.Clone(b.TurnState)
+	b.TurnStateOwner = strings.Clone(b.TurnStateOwner)
 	return b
 }
 
@@ -223,6 +225,7 @@ func (s *OpenAIGatewayService) bindOpenAICompatSessionResponseID(_ context.Conte
 				return
 			}
 			binding.TurnState = existing.TurnState
+			binding.TurnStateOwner = existing.TurnStateOwner
 		}
 	}
 	s.openaiCompatSessionResponses.Store(key, binding)
@@ -269,6 +272,7 @@ func (s *OpenAIGatewayService) disableOpenAICompatSessionContinuation(_ context.
 	if raw, ok := s.openaiCompatSessionResponses.Load(key); ok {
 		if existing, ok := raw.(openAICompatSessionResponseBinding); ok {
 			binding.TurnState = existing.TurnState
+			binding.TurnStateOwner = existing.TurnStateOwner
 		}
 	}
 	s.openaiCompatSessionResponses.Store(key, binding)
@@ -298,7 +302,7 @@ func (s *OpenAIGatewayService) isOpenAICompatSessionContinuationDisabled(_ conte
 	return binding.ContinuationDisabled
 }
 
-func (s *OpenAIGatewayService) getOpenAICompatSessionTurnState(_ context.Context, c *gin.Context, account *Account, promptCacheKey string) string {
+func (s *OpenAIGatewayService) getOpenAICompatSessionTurnState(ctx context.Context, c *gin.Context, account *Account, promptCacheKey string) string {
 	if s == nil {
 		return ""
 	}
@@ -318,10 +322,16 @@ func (s *OpenAIGatewayService) getOpenAICompatSessionTurnState(_ context.Context
 		s.openaiCompatSessionResponses.Delete(key)
 		return ""
 	}
+	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
+		owner := openAICodexTurnStateAuthOwner(c, account)
+		if owner == "" || binding.TurnStateOwner != owner {
+			return ""
+		}
+	}
 	return strings.TrimSpace(binding.TurnState)
 }
 
-func (s *OpenAIGatewayService) bindOpenAICompatSessionTurnState(_ context.Context, c *gin.Context, account *Account, promptCacheKey, turnState string) {
+func (s *OpenAIGatewayService) bindOpenAICompatSessionTurnState(ctx context.Context, c *gin.Context, account *Account, promptCacheKey, turnState string) {
 	if s == nil {
 		return
 	}
@@ -330,9 +340,18 @@ func (s *OpenAIGatewayService) bindOpenAICompatSessionTurnState(_ context.Contex
 	if key == "" || state == "" {
 		return
 	}
+	owner := ""
+	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
+		owner = openAICodexTurnStateAuthOwner(c, account)
+		if owner == "" {
+			return
+		}
+	}
+	// This state belongs to the bridge cache, not to native-client provenance.
 	binding := openAICompatSessionResponseBinding{
-		TurnState: state,
-		ExpiresAt: time.Now().Add(s.openAIWSResponseStickyTTL()),
+		TurnState:      state,
+		TurnStateOwner: owner,
+		ExpiresAt:      time.Now().Add(s.openAIWSResponseStickyTTL()),
 	}
 	if raw, ok := s.openaiCompatSessionResponses.Load(key); ok {
 		if existing, ok := raw.(openAICompatSessionResponseBinding); ok {

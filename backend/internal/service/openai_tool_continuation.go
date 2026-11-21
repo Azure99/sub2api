@@ -156,6 +156,10 @@ func AnalyzeToolContinuationSignals(reqBody map[string]any) ToolContinuationSign
 
 // ValidateFunctionCallOutputContextBytes 基于 raw JSON 校验工具输出续链，避免 handler 预校验阶段全量解码大 input。
 func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
+	return ValidateFunctionCallOutputContextBytesWithNativeInput(body, false)
+}
+
+func ValidateFunctionCallOutputContextBytesWithNativeInput(body []byte, preserveNativeInput bool) FunctionCallOutputValidation {
 	result := FunctionCallOutputValidation{}
 	if len(body) == 0 {
 		return result
@@ -173,6 +177,12 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 			return true
 		}
 		itemType := item.Get("type").String()
+		if preserveNativeInput && isOpenAIServerToolSearch(itemType, item.Get("execution").String()) {
+			return true
+		}
+		if preserveNativeInput && item.Get("name").Type == gjson.String && isOpenAINamedStandaloneFunctionOutput(itemType, item.Get("call_id").String(), item.Get("name").String()) {
+			return true
+		}
 		switch {
 		case isCodexToolCallOutputItemType(itemType):
 			result.HasFunctionCallOutput = true

@@ -130,6 +130,66 @@ func TestBuildOpenAIResponseFailedSSE_CarriesCreatedAtAndSequenceNumber(t *testi
 	require.Positive(t, gjson.Get(event, "response.created_at").Int(), "未知 created_at 时取当前时间")
 }
 
+func TestBuildOpenAIResponseFailedSSE_ErrorFieldPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, code, param, errorType string
+	}{
+		{"nested error", `{"type":"error","code":"top","param":"top","error":{"code":"nested","param":"nested","type":"invalid_request_error"},"response":{"error":{"code":"response","param":"response"}}}`, "nested", "nested", "invalid_request_error"},
+		{"response error", `{"type":"error","code":"top","param":"top","response":{"error":{"code":"response","param":"response"}}}`, "response", "response", ""},
+		{"unknown error", `{"type":"error","message":"unknown failure"}`, "upstream_error", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payloads := sseDataPayloads(buildOpenAIResponseFailedSSE("resp_error", "gpt-6-sol", 1700000000, []byte(tc.source), ""))
+			require.Len(t, payloads, 1)
+			require.True(t, gjson.Valid(payloads[0]))
+			payload := gjson.Parse(payloads[0])
+			require.Equal(t, tc.code, payload.Get("response.error.code").String())
+			require.Equal(t, tc.param, payload.Get("response.error.param").String())
+			require.Equal(t, tc.errorType, payload.Get("response.error.type").String())
+		})
+	}
+}
+
+func TestForwardBareErrorAfterOutputPreservesErrorFields(t *testing.T) {
+	for _, code := range []string{"invalid_encrypted_content", "cyber_policy", "context_length_exceeded"} {
+		t.Run(code, func(t *testing.T) {
+			const delta = "event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"visible answer"}` + "\n\n"
+			rejected := "event: error\ndata: " + `{"type":"error","sequence_number":2,"code":"` + code + `","message":"request rejected","param":"input[0].encrypted_content"}` + "\n\n"
+			upstream := &encodingContractUpstream{t: t, reply: func(int) (*http.Response, error) {
+				resp := encodingHTTP(http.StatusOK, delta+rejected)
+				resp.Header.Set("Content-Type", "text/event-stream")
+				return resp, nil
+			}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, toolCorrector: NewCodexToolCorrector()}
+			account := newTestOAuthAccount(91, map[string]any{codexFingerprintModeExtraKey: "device"})
+			account.Credentials = map[string]any{"access_token": "synthetic-at", "chatgpt_account_id": "owner-A", "chatgpt_user_id": "user-A"}
+			c, recorder := newTurnStateTestContext(t, 7, "bare-error-session")
+			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.170.0")
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-6-sol","stream":true,"input":[{"type":"message","role":"assistant","encrypted_content":"replay","content":[{"type":"output_text","text":"plaintext"}]}]}`))
+			require.Error(t, err)
+			require.Len(t, upstream.raw, 1, "visible output must not be replayed")
+			output := recorder.Body.String()
+			require.Contains(t, output, "visible answer")
+			require.Equal(t, 1, strings.Count(output, "event: response.failed\n"))
+			require.NotContains(t, output, "event: error\n")
+			for _, data := range sseDataPayloads(output) {
+				if gjson.Get(data, "type").String() != "response.failed" {
+					continue
+				}
+				require.True(t, gjson.Valid(data))
+				payload := gjson.Parse(data)
+				require.Equal(t, code, payload.Get("response.error.code").String())
+				require.Equal(t, "input[0].encrypted_content", payload.Get("response.error.param").String())
+				require.Equal(t, "request rejected", payload.Get("response.error.message").String())
+				require.False(t, payload.Get("response.error.type").Exists(), "the event's type:error is not an error classification")
+				require.Positive(t, payload.Get("response.created_at").Int())
+				require.EqualValues(t, 2, payload.Get("sequence_number").Int())
+			}
+		})
+	}
+}
+
 func TestBuildOpenAIWSHTTPBridgeFailedEvent_CarriesCreatedAtAndSequenceNumber(t *testing.T) {
 	event := buildOpenAIWSHTTPBridgeFailedEvent("resp_1", "gpt-5.5", 1700000000,
 		[]byte(`{"type":"error","sequence_number":4,"error":{"message":"boom"}}`), "")

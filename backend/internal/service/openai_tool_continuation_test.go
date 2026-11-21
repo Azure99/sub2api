@@ -298,3 +298,24 @@ func TestAnalyzeToolCallOutputContextCoverageBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateNamedStandaloneFunctionOutput(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  FunctionCallOutputValidation
+	}{
+		{"named", `[{"type":"function_call_output","id":"fco_named","name":"send_message_to_thread","namespace":"codex_app","output":"delegation"}]`, FunctionCallOutputValidation{}},
+		{"null call id", `[{"type":"function_call_output","name":"send_message_to_thread","call_id":null}]`, FunctionCallOutputValidation{}},
+		{"named with ordinary chain", `[{"type":"function_call_output","name":"send_message_to_thread"},{"type":"function_call_output","call_id":"call_1"},{"type":"item_reference","id":"call_1"}]`, FunctionCallOutputValidation{HasFunctionCallOutput: true, HasItemReferenceForAllCallIDs: true}},
+		{"blank name", `[{"type":"function_call_output","name":" "}]`, FunctionCallOutputValidation{HasFunctionCallOutput: true, HasFunctionCallOutputMissingCallID: true}},
+		{"custom still requires call id", `[{"type":"custom_tool_call_output","name":"exec"}]`, FunctionCallOutputValidation{HasFunctionCallOutput: true, HasFunctionCallOutputMissingCallID: true}},
+		{"named with explicit call id", `[{"type":"function_call_output","name":"send_message_to_thread","call_id":"call_missing"}]`, FunctionCallOutputValidation{HasFunctionCallOutput: true}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"input":` + tt.input + `}`)
+			require.Equal(t, tt.want, ValidateFunctionCallOutputContextBytesWithNativeInput(body, true))
+		})
+	}
+}

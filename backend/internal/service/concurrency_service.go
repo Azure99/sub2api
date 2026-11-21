@@ -18,6 +18,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// GatewayStreamHeartbeatBytesKey stores queue heartbeat bytes written by the
+// handler so semantic-output checks can exclude them from the response size.
+const GatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
+
 // ConcurrencyCache 定义并发控制的缓存接口
 // 使用有序集合存储槽位，按时间戳清理过期条目
 type ConcurrencyCache interface {

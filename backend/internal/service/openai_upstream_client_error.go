@@ -53,7 +53,27 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	}
 	errorPayload["message"] = message
 
-	c.JSON(statusCode, gin.H{"error": errorPayload})
+	writeOpenAIClientErrorResponse(c, statusCode, gin.H{"error": errorPayload})
+}
+
+// Queued streaming requests may already have committed a heartbeat before
+// account-specific validation. Their terminal error must remain valid SSE.
+func writeOpenAIClientErrorResponse(c *gin.Context, statusCode int, response gin.H) {
+	// Header access stops an active heartbeat before testing commitment.
+	headers := c.Writer.Header()
+	if gatewaySSEStarted(c) {
+		errorPayload := response["error"].(gin.H)
+		message := errorPayload["message"].(string)
+		MarkOpsStreamError(c, errorPayload["type"].(string), message, statusCode)
+		payload, _ := marshalOpenAIUpstreamJSON(response)
+		_, _ = c.Writer.WriteString(buildOpenAIResponseFailedSSE("", "", 0, payload, message))
+		c.Writer.Flush()
+		MarkResponseCommitted(c)
+		return
+	}
+	headers.Set("Content-Type", "application/json; charset=utf-8")
+	c.JSON(statusCode, response)
+	MarkResponseCommitted(c)
 }
 
 // WriteOpenAIUpstreamClientError preserves a structured deterministic upstream

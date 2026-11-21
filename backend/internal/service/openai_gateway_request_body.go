@@ -692,14 +692,11 @@ func gjsonArrayHasElements(value gjson.Result) bool {
 	return nonEmpty
 }
 
-// normalizeOpenAIResponsesReasoningContentReplay removes non-portable
-// reasoning.content arrays before history is sent to a real OpenAI Responses
-// endpoint. Compatible providers may return visible reasoning blocks there,
-// while OpenAI accepts only an empty array when the item is replayed.
-//
-// Keep the reasoning item and its portable fields (summary, encrypted_content,
-// ids, and opaque extensions). Callers scope this normalization to OpenAI
-// destinations; compatible providers may still consume their own content.
+// normalizeOpenAIResponsesReasoningContentReplay removes non-empty
+// reasoning.content arrays on OpenAI compatibility paths while retaining the
+// item and its other fields. Strict native device HTTP bypasses this repair and
+// sends the original content for upstream validation. Rejection of constructed
+// content does not establish a restriction on normal OpenAI-produced content.
 func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, error) {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
@@ -1436,7 +1433,7 @@ func extractOpenAIRequestMetaFromBody(body []byte) (model string, stream bool, p
 	return view.Model, view.Stream, view.PromptCacheKey
 }
 
-func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bool {
+func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any, preserveNativeClientFields bool) bool {
 	if reqBody == nil {
 		return false
 	}
@@ -1453,6 +1450,9 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 	if _, exists := reqBody["commands"]; exists {
 		delete(reqBody, "commands")
 		changed = true
+	}
+	if preserveNativeClientFields {
+		return changed
 	}
 	// Codex can attach internal message metadata when a custom provider is
 	// named OpenAI. ChatGPT rejects this field on input items (#7066).
@@ -1690,7 +1690,7 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = true
 		}
 	}
-	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDs(normalized); err != nil {
+	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDs(normalized, responsesLite); err != nil {
 		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", err)
 	} else if idsChanged {
 		normalized = sanitized
@@ -1733,25 +1733,17 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 	}
 	needsOrphanCleanup := account != nil && account.IsOpenAIOAuthLike() &&
 		openAIResponsesInputMayNeedOrphanCleanup(normalized)
-	if needsOrphanCleanup || openAIResponsesInputMayNeedTruncation(normalized) {
+	if needsOrphanCleanup {
 		var reqBody map[string]any
 		if err := decodeOpenAIJSONUseNumber(normalized, &reqBody); err != nil {
 			return body, false, fmt.Errorf("normalize websocket Responses body: %w", err)
 		}
-		mapChanged := false
-		if needsOrphanCleanup {
-			if input, ok := reqBody["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
-				reqBody,
-				input,
-				strings.TrimSpace(firstNonEmptyString(reqBody["previous_response_id"])) != "",
-			) {
-				mapChanged = true
-			}
-		}
-		if truncateOpenAIResponsesInputText(reqBody) {
-			mapChanged = true
-		}
-		if mapChanged {
+		if input, ok := reqBody["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
+			reqBody,
+			input,
+			strings.TrimSpace(firstNonEmptyString(reqBody["previous_response_id"])) != "",
+			false,
+		) {
 			next, err := marshalOpenAIUpstreamJSON(reqBody)
 			if err != nil {
 				return body, false, fmt.Errorf("serialize normalized websocket Responses body: %w", err)
@@ -2359,8 +2351,8 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 	}
 }
 
-// writeOpenAIFastPolicyBlockedResponse writes a 403 JSON response for a
-// request blocked by the OpenAI fast policy.
+// writeOpenAIFastPolicyBlockedResponse writes a 403 JSON response or an SSE
+// terminal failure if a heartbeat has already committed the response.
 func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlockedError) {
 	if c == nil || err == nil {
 		return
@@ -2373,7 +2365,7 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 		writeOpenAICompactSSEFailureMessage(c, http.StatusForbidden, "permission_error", err.Message)
 		return
 	}
-	c.JSON(http.StatusForbidden, gin.H{
+	writeOpenAIClientErrorResponse(c, http.StatusForbidden, gin.H{
 		"error": gin.H{
 			"type":    "permission_error",
 			"message": err.Message,

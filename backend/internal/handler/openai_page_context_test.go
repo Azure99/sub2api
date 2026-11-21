@@ -30,7 +30,7 @@ func TestNormalizeCodexPageContextFirstMessage(t *testing.T) {
 	h := &OpenAIGatewayHandler{}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	require.False(t, h.validateFunctionCallOutputRequest(c, body, zap.NewNop()))
+	require.False(t, h.validateFunctionCallOutputRequest(c, body, zap.NewNop(), false))
 	require.Equal(t, 400, w.Code)
 	require.Contains(t, w.Body.String(), "function_call_output requires call_id")
 
@@ -38,7 +38,7 @@ func TestNormalizeCodexPageContextFirstMessage(t *testing.T) {
 	require.True(t, changed)
 	w = httptest.NewRecorder()
 	c, _ = gin.CreateTestContext(w)
-	require.True(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop()))
+	require.True(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop(), false))
 	require.False(t, c.Writer.Written())
 	for i, original := range []string{open, selected} {
 		item := gjson.GetBytes(got, "input").Array()[i]
@@ -65,13 +65,13 @@ func TestNormalizeCodexAdditionalUntrustedContext(t *testing.T) {
 			h := &OpenAIGatewayHandler{}
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
-			require.False(t, h.validateFunctionCallOutputRequest(c, body, zap.NewNop()))
+			require.False(t, h.validateFunctionCallOutputRequest(c, body, zap.NewNop(), false))
 
 			got, changed := normalizeCodexUntrustedContext(body)
 			require.True(t, changed)
 			w = httptest.NewRecorder()
 			c, _ = gin.CreateTestContext(w)
-			require.True(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop()))
+			require.True(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop(), false))
 			require.False(t, c.Writer.Written())
 			item := gjson.GetBytes(got, "input.0")
 			require.Equal(t, "message", item.Get("type").String())
@@ -123,7 +123,7 @@ func TestNormalizeCodexAdditionalUntrustedContextPreservesRealAndMalformedOutput
 	h := &OpenAIGatewayHandler{}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	require.False(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop()))
+	require.False(t, h.validateFunctionCallOutputRequest(c, got, zap.NewNop(), false))
 	require.Equal(t, 400, w.Code)
 
 	// Keep historical calls, prior response and exact numeric metadata intact.

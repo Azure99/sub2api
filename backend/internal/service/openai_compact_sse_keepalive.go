@@ -164,8 +164,8 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 	return committed
 }
 
-// OpenAICompactKeepaliveAdjustedWrittenSize 返回排除 compact 心跳注释字节后
-// 的响应已写字节数；无心跳的请求等价于 c.Writer.Size()。心跳字节不构成语义
+// OpenAICompactKeepaliveAdjustedWrittenSize 返回排除排队、compact 和 stream
+// 心跳字节后的响应已写字节数；无心跳的请求等价于 c.Writer.Size()。心跳字节不构成语义
 // 响应——handler 以"Forward 前后 Size 是否变化"判定是否已向客户端写出响应
 // （变化则放弃 failover 换号），该判定不得被心跳污染，否则 compact 请求
 // 一旦在上游等待期间发过心跳，上游 429/5xx 就不再换号（#3887 加固审计）。
@@ -173,6 +173,10 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 	if c == nil || c.Writer == nil {
 		return -1
+	}
+	queueHeartbeatBytes := 0
+	if value, ok := c.Get(GatewayStreamHeartbeatBytesKey); ok {
+		queueHeartbeatBytes, _ = value.(int)
 	}
 	streamKeepaliveBytes := 0
 	if value, ok := c.Get(openAIStreamKeepaliveBytesKey); ok {
@@ -191,7 +195,7 @@ func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 	if size < 0 {
 		return size
 	}
-	keepaliveBytes := compactKeepaliveBytes + streamKeepaliveBytes
+	keepaliveBytes := queueHeartbeatBytes + compactKeepaliveBytes + streamKeepaliveBytes
 	if keepaliveBytes <= 0 {
 		return size
 	}
