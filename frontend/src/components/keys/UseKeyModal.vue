@@ -61,7 +61,7 @@
               {{ t('keys.useKeyModal.openai.authModeTitle') }}
             </p>
             <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('keys.useKeyModal.openai.authModeDescription') }}
+              {{ t(usesRecommendedCodexHttpConfig ? 'keys.useKeyModal.openai.httpApiKeyDescription' : 'keys.useKeyModal.openai.authModeDescription') }}
             </p>
           </div>
           <div
@@ -106,7 +106,7 @@
             class="mt-3 flex items-start gap-2 border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800 dark:border-amber-500 dark:bg-amber-950/30 dark:text-amber-200"
           >
             <Icon name="exclamationCircle" size="sm" class="mt-0.5 flex-shrink-0" />
-            <p>{{ t('keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
+            <p>{{ t(usesRecommendedCodexHttpConfig ? 'keys.useKeyModal.openai.httpApiKeyNotice' : 'keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
           </div>
         </div>
 
@@ -320,6 +320,9 @@ const activeTab = ref<string>('unix')
 const activeClientTab = ref<string>('claude')
 type CodexAuthMode = 'legacy' | 'api-key'
 const codexAuthMode = ref<CodexAuthMode>('api-key')
+const usesRecommendedCodexHttpConfig = computed(() =>
+  props.platform === 'openai' && activeClientTab.value === 'codex' && codexAuthMode.value === 'api-key'
+)
 type CodexModelManifestState = 'idle' | 'loading' | 'ready' | 'error'
 const codexModelManifestState = ref<CodexModelManifestState>('idle')
 const codexModelManifestContent = ref('')
@@ -1025,6 +1028,10 @@ ${keyword('$env:')}${variable('GEMINI_MODEL')}${operator('=')}${string(`"${model
 }
 
 function generateOpenAIFiles(baseUrl: string, apiKey: string): FileConfig[] {
+  if (codexAuthMode.value === 'api-key') {
+    return generateOpenAIHttpApiKeyFiles(baseUrl, apiKey)
+  }
+
   const isWindows = activeTab.value === 'windows'
   const configDir = isWindows ? '%userprofile%\\.codex' : '~/.codex'
 
@@ -1047,9 +1054,56 @@ ${codexModelCatalogMode.value === 'remote' ? `model_catalog_url = "${escapeTomlB
 ${generateCodexProviderAuthConfig(apiKey)}
 
 [features]
-${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}${codexAuthMode.value === 'api-key' ? 'image_generation = true\n' : ''}goals = true`
+${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}goals = true`
 
   return buildOpenAICodexFileConfigs(configDir, configContent, apiKey)
+}
+
+function generateOpenAIHttpApiKeyFiles(baseUrl: string, apiKey: string): FileConfig[] {
+  const isWindows = activeTab.value === 'windows'
+  const configDir = isWindows ? '%userprofile%\\.codex' : '~/.codex'
+  const model = selectCodexCatalogModel('gpt-6.1-sol')
+  const environment = isWindows
+    ? `$env:SUB2API_API_KEY="${apiKey}"`
+    : `export SUB2API_API_KEY="${apiKey}"`
+  const configContent = `model_provider = "OpenAI"
+model = "${model}"
+review_model = "${model}"
+web_search = "cached"
+check_for_update_on_startup = false
+${codexReasoningEffortTomlLine(model)}${codexLocalCatalogToml.value}
+
+[analytics]
+enabled = false
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "${baseUrl}"
+${codexModelCatalogMode.value === 'remote' ? `model_catalog_url = "${escapeTomlBasicString(buildCodexModelCatalogUrl(baseUrl))}"\n` : ''}wire_api = "responses"
+requires_openai_auth = false
+env_key = "SUB2API_API_KEY"
+supports_websockets = false
+supports_standalone_web_search = true
+
+[model_providers.OpenAI.capabilities]
+remote_compaction = "v2"
+
+[features]
+${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}runtime_agent_instances = false
+image_generation = false
+goals = true
+
+[features.async_compaction]
+enabled = false`
+
+  return [
+    { path: isWindows ? 'PowerShell' : 'Terminal', content: environment },
+    {
+      path: `${configDir}/config.toml`,
+      content: configContent,
+      hint: t('keys.useKeyModal.openai.configTomlHint')
+    }
+  ]
 }
 
 function generateCodexProviderAuthConfig(apiKey: string): string {

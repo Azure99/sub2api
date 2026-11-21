@@ -168,6 +168,8 @@ export default {
       openai: {
         description: '将以下配置文件添加到 Codex CLI 配置目录中。',
         authModeTitle: 'Codex 认证模式',
+        httpApiKeyDescription: 'Codex 0.170.0 的普通 HTTP 配置使用环境变量认证，默认 cached 搜索，可改为 live 或 disabled。纯 API Key 配置不提供内置 image_gen。',
+        httpApiKeyNotice: '先在启动 Codex 的终端设置 SUB2API_API_KEY，再保存 config.toml 并新建会话。客户端在完全网络权限下可能将 cached 搜索提升为 live。此配置关闭 analytics、启动更新、runtime 和后台压缩，保留前台 V2 压缩。',
         authModeDescription: '配置默认启用实时联网搜索；API Key 模式支持 Codex 原生生图，旧版客户端可选择兼容模式。',
         authModeLegacy: '兼容模式',
         authModeApiKey: 'API Key 模式（推荐）',

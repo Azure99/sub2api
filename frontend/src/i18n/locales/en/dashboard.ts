@@ -168,6 +168,8 @@ export default {
       openai: {
         description: 'Add the following configuration files to your Codex CLI config directory.',
         authModeTitle: 'Codex authentication mode',
+        httpApiKeyDescription: 'The Codex 0.170.0 HTTP setup authenticates through an environment variable and defaults to cached search. Choose live or disabled as needed. Pure API-key setup does not provide built-in image_gen.',
+        httpApiKeyNotice: 'Set SUB2API_API_KEY in the terminal that starts Codex, then save config.toml and start a new conversation. Full network permissions can promote cached search to live. This setup disables analytics, startup updates, runtime and background compaction while retaining foreground V2 compaction.',
         authModeDescription: 'The configuration enables live web search. API Key mode supports native Codex image generation by default. Choose compatibility mode for older clients.',
         authModeLegacy: 'Compatibility mode',
         authModeApiKey: 'API Key Mode (recommended)',

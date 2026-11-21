@@ -466,7 +466,7 @@ describe('UseKeyModal', () => {
     expect(claudeConfig).toContain('ANTHROPIC_BASE_URL="https://example.com"')
   })
 
-  it('defaults to API Key Mode with native image generation in OpenAI Codex config', async () => {
+  it('defaults to the Codex 170 HTTP API-key setup', async () => {
     const wrapper = mount(UseKeyModal, {
       props: {
         show: true,
@@ -495,19 +495,33 @@ describe('UseKeyModal', () => {
     expect(apiKeyMode.attributes('aria-checked')).toBe('true')
     expect(configToml).toBeDefined()
     expect(configToml).toContain('requires_openai_auth = false')
-    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "live"')
-    expect(configToml).toContain('experimental_bearer_token = "sk-test"')
-    expect(configToml).toContain('http_headers = { "x-openai-actor-authorization" = "local-image-extension" }')
+    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "cached"')
+    expect(configToml).toContain('env_key = "SUB2API_API_KEY"')
+    expect(codeBlocks).toContain('export SUB2API_API_KEY="sk-test"')
+    expect(configToml).not.toContain('sk-test')
+    expect(configToml).not.toContain('experimental_bearer_token')
+    expect(configToml).not.toContain('x-openai-actor-authorization')
     expect(configToml).toContain('model_catalog_url = "https://example.com/v1/models"')
     expect(configToml).not.toContain('model_catalog_json')
-    expect(configToml).not.toContain('env_key')
-    expect(configToml?.split('[features]\n')[1]).toContain('image_generation = true')
+    expect(configToml).toContain('image_generation = false')
+    expect(configToml).toContain('supports_websockets = false')
+    expect(configToml).toContain('supports_standalone_web_search = true')
+    expect(configToml).toContain('[model_providers.OpenAI.capabilities]\nremote_compaction = "v2"')
+    expect(configToml).toContain('check_for_update_on_startup = false')
+    expect(configToml).toContain('[analytics]\nenabled = false')
+    expect(configToml).toContain('runtime_agent_instances = false')
+    expect(configToml).toContain('[features.async_compaction]\nenabled = false')
+    expect(configToml).not.toContain('disable_response_storage')
+    expect(configToml).not.toContain('windows_wsl_setup_acknowledged')
+    expect(configToml).not.toContain('network_access')
+    expect(configToml).not.toContain('otel')
+    expect(configToml).not.toContain('plugins')
     expect(codeBlocks).not.toContain('{\n  "OPENAI_API_KEY": "sk-test"\n}')
     expect(wrapper.text()).not.toContain('auth.json')
 
     const restartNotice = wrapper.get('[data-testid="codex-api-key-restart-notice"]')
     expect(restartNotice.text()).toContain(
-      'keys.useKeyModal.openai.authModeApiKeyRestartNotice'
+      'keys.useKeyModal.openai.httpApiKeyNotice'
     )
 
     await wrapper.get('[data-testid="codex-auth-mode-legacy"]').trigger('click')
@@ -657,7 +671,7 @@ describe('UseKeyModal', () => {
     await nextTick()
 
     expect(wrapper.get('[data-testid="codex-auth-mode-api-key"]').attributes('aria-checked')).toBe('true')
-    expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).toContain('x-openai-actor-authorization')
+    expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).toContain('env_key = "SUB2API_API_KEY"')
   })
 
   it('renders GPT-5.4 mini entry in OpenCode config', async () => {
@@ -1081,6 +1095,12 @@ describe('UseKeyModal', () => {
         expect(configToml).not.toContain('model_catalog_json')
         expect(configToml).toContain('requires_openai_auth = false')
         expect(configToml).not.toContain('client_version')
+        if (transport === 'keys.useKeyModal.cliTabs.codexCli') {
+          const shellCommand = os === 'Windows'
+            ? '$env:SUB2API_API_KEY="sk-openai-test"'
+            : 'export SUB2API_API_KEY="sk-openai-test"'
+          expect(wrapper.findAll('pre code').map((code) => code.text())).toContain(shellCommand)
+        }
         expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(true)
 
         await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')

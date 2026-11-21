@@ -756,6 +756,8 @@ Simple Mode is designed for individual developers or internal teams who want qui
 
 ---
 
+For the Codex 0.170.0 HTTP API-key setup, device OAuth account requirements, and single-direction upgrade steps, see the [Codex device HTTP guide](docs/CODEX_DEVICE_HTTP.md).
+
 ## OpenAI Image Output Formats
 
 On `/v1/images/generations` and `/v1/images/edits`, OAuth / Setup Token requests use the Codex-native Images endpoints when the mapped upstream model is a supported GPT Image 1.5, 2, 2.5, or 2.6 model. Models before 2.6 can fall back to Responses if the native endpoint returns 404 or 405.
