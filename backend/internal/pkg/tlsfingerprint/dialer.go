@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/proxy"
@@ -36,6 +37,8 @@ type Profile struct {
 type Dialer struct {
 	profile    *Profile
 	baseDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+	// TLSHandshakeTimeout limits only the TLS handshake. Zero leaves it to ctx.
+	TLSHandshakeTimeout time.Duration
 }
 
 // HTTPProxyDialer creates TLS connections through HTTP/HTTPS proxies with custom fingerprints.
@@ -43,6 +46,11 @@ type Dialer struct {
 type HTTPProxyDialer struct {
 	profile  *Profile
 	proxyURL *url.URL
+	// BaseDialer controls TCP establishment to the proxy; nil uses net.Dialer{}.
+	BaseDialer *net.Dialer
+	// ConnectTimeout limits CONNECT write/read, independently of TCP and TLS.
+	ConnectTimeout      time.Duration
+	TLSHandshakeTimeout time.Duration
 }
 
 // SOCKS5ProxyDialer creates TLS connections through SOCKS5 proxies with custom fingerprints.
@@ -50,6 +58,9 @@ type HTTPProxyDialer struct {
 type SOCKS5ProxyDialer struct {
 	profile  *Profile
 	proxyURL *url.URL
+	// BaseDialer controls TCP establishment to the proxy; nil uses proxy.Direct.
+	BaseDialer          *net.Dialer
+	TLSHandshakeTimeout time.Duration
 }
 
 // Default TLS fingerprint values captured from Claude Code (Node.js 24.x)
@@ -160,7 +171,11 @@ func (d *SOCKS5ProxyDialer) DialTLSContext(ctx context.Context, network, addr st
 		proxyAddr = net.JoinHostPort(d.proxyURL.Hostname(), "1080") // Default SOCKS5 port
 	}
 
-	socksDialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, proxy.Direct)
+	var forwardDialer proxy.Dialer = proxy.Direct
+	if d.BaseDialer != nil {
+		forwardDialer = d.BaseDialer
+	}
+	socksDialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, forwardDialer)
 	if err != nil {
 		slog.Debug("tls_fingerprint_socks5_dialer_failed", "error", err)
 		return nil, fmt.Errorf("create SOCKS5 dialer: %w", err)
@@ -168,15 +183,18 @@ func (d *SOCKS5ProxyDialer) DialTLSContext(ctx context.Context, network, addr st
 
 	// Step 2: Establish SOCKS5 tunnel to target
 	slog.Debug("tls_fingerprint_socks5_establishing_tunnel", "target", addr)
-	conn, err := socksDialer.Dial("tcp", addr)
+	conn, err := socksDialer.(proxy.ContextDialer).DialContext(ctx, "tcp", addr)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		slog.Debug("tls_fingerprint_socks5_connect_failed", "error", err)
 		return nil, fmt.Errorf("SOCKS5 connect: %w", err)
 	}
 	slog.Debug("tls_fingerprint_socks5_tunnel_established")
 
 	// Step 3: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.TLSHandshakeTimeout)
 }
 
 // DialTLSContext establishes a TLS connection through HTTP proxy with the configured fingerprint.
@@ -197,7 +215,10 @@ func (d *HTTPProxyDialer) DialTLSContext(ctx context.Context, network, addr stri
 		}
 	}
 
-	dialer := &net.Dialer{}
+	dialer := d.BaseDialer
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		slog.Debug("tls_fingerprint_http_proxy_connect_failed", "error", err)
@@ -221,33 +242,57 @@ func (d *HTTPProxyDialer) DialTLSContext(ctx context.Context, network, addr stri
 		req.Header.Set("Proxy-Authorization", "Basic "+auth)
 	}
 
-	slog.Debug("tls_fingerprint_http_proxy_sending_connect", "target", addr)
-	if err := req.Write(conn); err != nil {
+	if err := establishHTTPProxyTunnel(ctx, conn, req, d.ConnectTimeout); err != nil {
 		_ = conn.Close()
+		return nil, err
+	}
+	slog.Debug("tls_fingerprint_http_proxy_tunnel_established")
+
+	// Step 4: Perform TLS handshake on the tunnel with utls fingerprint
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.TLSHandshakeTimeout)
+}
+
+func establishHTTPProxyTunnel(ctx context.Context, conn net.Conn, req *http.Request, timeout time.Duration) (err error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(cancelDone)
+	})
+	defer func() {
+		// A successful tunnel belongs to the TLS handshake next. If cancellation
+		// already started closing it, wait for that close and return its cause.
+		if !stopCancel() {
+			<-cancelDone
+			err = ctx.Err()
+		}
+	}()
+
+	slog.Debug("tls_fingerprint_http_proxy_sending_connect", "target", req.Host)
+	if err := req.Write(conn); err != nil {
 		slog.Debug("tls_fingerprint_http_proxy_write_failed", "error", err)
-		return nil, fmt.Errorf("write CONNECT request: %w", err)
+		return fmt.Errorf("write CONNECT request: %w", err)
 	}
 
 	// Step 3: Read CONNECT response
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
-		_ = conn.Close()
 		slog.Debug("tls_fingerprint_http_proxy_read_response_failed", "error", err)
-		return nil, fmt.Errorf("read CONNECT response: %w", err)
+		return fmt.Errorf("read CONNECT response: %w", err)
 	}
 	// CONNECT response has no body; do not defer resp.Body.Close() as it wraps the
 	// same conn that will be used for the TLS handshake.
 
 	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
 		slog.Debug("tls_fingerprint_http_proxy_connect_failed_status", "status_code", resp.StatusCode, "status", resp.Status)
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+		return fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
 	}
-	slog.Debug("tls_fingerprint_http_proxy_tunnel_established")
-
-	// Step 4: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return nil
 }
 
 // DialTLSContext establishes a TLS connection with the configured fingerprint.
@@ -263,13 +308,13 @@ func (d *Dialer) DialTLSContext(ctx context.Context, network, addr string) (net.
 	slog.Debug("tls_fingerprint_tcp_connected", "addr", addr)
 
 	// Perform TLS handshake with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.TLSHandshakeTimeout)
 }
 
 // performTLSHandshake performs the uTLS handshake on an established connection.
 // It builds a ClientHello spec from the profile, applies it, and completes the handshake.
 // On failure, conn is closed and an error is returned.
-func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string) (net.Conn, error) {
+func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string, timeout time.Duration) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
@@ -283,6 +328,11 @@ func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, a
 		return nil, fmt.Errorf("apply TLS preset: %w", err)
 	}
 
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)

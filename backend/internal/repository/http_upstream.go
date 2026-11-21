@@ -66,6 +66,8 @@ const (
 	// defaultUpstreamTLSHandshakeTimeout: TLS 握手超时（10秒）
 	// 与建连超时同量级，避免 TCP 已连通但对端不推进握手时无限等待
 	defaultUpstreamTLSHandshakeTimeout = 10 * time.Second
+	// Match Go net/http's CONNECT phase limit for custom Codex proxy dialing.
+	defaultUpstreamHTTPProxyConnectTimeout = time.Minute
 	// defaultMaxUpstreamClients: 默认最大客户端缓存数量
 	// 超出后会淘汰最久未使用的客户端
 	defaultMaxUpstreamClients = 5000
@@ -161,9 +163,10 @@ type openAIHTTP2FallbackState struct {
 // 7. 代理变更时清空旧连接池，避免复用错误代理
 // 8. 账号并发数与连接池上限对应（账号隔离策略下）
 type httpUpstreamService struct {
-	cfg     *config.Config                  // 全局配置
-	mu      sync.RWMutex                    // 保护 clients map 的读写锁
-	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	cfg        *config.Config                  // 全局配置
+	mu         sync.RWMutex                    // 保护 clients map 的读写锁
+	clients    map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	openAIJars map[int64]http.CookieJar        // Device state survives transport eviction.
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
 }
@@ -565,6 +568,9 @@ func (s *httpUpstreamService) acquireClientWithTLS(proxyURL string, accountID in
 // TLS 指纹客户端使用独立的缓存键，与普通客户端隔离
 func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile, upstreamProfile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool) (*upstreamClientEntry, error) {
 	isolation := s.getIsolationMode()
+	if upstreamProfile == service.HTTPUpstreamProfileOpenAI {
+		isolation = config.ConnectionPoolIsolationAccountProxy
+	}
 	proxyKey, parsedProxy, err := normalizeProxyURL(proxyURL)
 	if err != nil {
 		return nil, err
@@ -572,8 +578,8 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, upstreamProfile)
 	// TLS 指纹客户端使用独立的缓存键，加 "tls:" 前缀
-	cacheKey := "tls:" + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault)
-	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls"
+	cacheKey := "tls:" + string(upstreamProfile) + ":" + profile.Name + ":" + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault)
+	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls:" + profile.Name
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
@@ -631,8 +637,24 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 
 	client := &http.Client{Transport: transport}
+	if upstreamProfile == service.HTTPUpstreamProfileOpenAI {
+		transport.DisableCompression = true
+		client.Jar, err = s.openAIJarLocked(accountID)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+	}
 	if s.shouldValidateResolvedIP() {
 		client.CheckRedirect = s.redirectChecker
+	}
+	if profile == tlsfingerprint.Codex0170 {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return errors.New("Codex TLS profile does not allow an HTTPS redirect to plaintext HTTP")
+			}
+			return s.redirectChecker(req, via)
+		}
 	}
 
 	entry := &upstreamClientEntry{
@@ -1472,11 +1494,27 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		ForceAttemptHTTP2: false,
 	}
 
+	// Custom DialTLSContext bypasses net/http's TCP, CONNECT and TLS limits.
+	// Restore their budgets and route-specific socket options for Codex.
+	var baseDialer *net.Dialer
+	var dialContext func(context.Context, string, string) (net.Conn, error)
+	var tlsHandshakeTimeout, connectTimeout time.Duration
+	if profile == tlsfingerprint.Codex0170 {
+		baseDialer = newUpstreamDialer()
+		if proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5") || strings.EqualFold(proxyURL.Scheme, "socks5h")) {
+			baseDialer = proxyutil.NewSOCKS5ForwardDialer()
+		}
+		dialContext = baseDialer.DialContext
+		tlsHandshakeTimeout = defaultUpstreamTLSHandshakeTimeout
+		connectTimeout = defaultUpstreamHTTPProxyConnectTimeout
+	}
+
 	// 根据代理类型选择合适的 TLS 指纹 Dialer
 	if proxyURL == nil {
 		// 直连：使用 TLSFingerprintDialer
 		slog.Debug("tls_fingerprint_transport_direct")
-		dialer := tlsfingerprint.NewDialer(profile, nil)
+		dialer := tlsfingerprint.NewDialer(profile, dialContext)
+		dialer.TLSHandshakeTimeout = tlsHandshakeTimeout
 		transport.DialTLSContext = dialer.DialTLSContext
 	} else {
 		scheme := strings.ToLower(proxyURL.Scheme)
@@ -1485,8 +1523,13 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 			// SOCKS5 代理：使用 SOCKS5ProxyDialer
 			slog.Debug("tls_fingerprint_transport_socks5", "proxy", proxyURL.Host)
 			socks5Dialer := tlsfingerprint.NewSOCKS5ProxyDialer(profile, proxyURL)
+			socks5Dialer.BaseDialer = baseDialer
+			socks5Dialer.TLSHandshakeTimeout = tlsHandshakeTimeout
 			transport.DialTLSContext = socks5Dialer.DialTLSContext
 		case "https":
+			if profile == tlsfingerprint.Codex0170 {
+				return nil, errors.New("Codex device transport does not support HTTPS proxies; TLS fingerprint fallback is disabled")
+			}
 			// The fingerprint dialer emits a plaintext CONNECT preface and cannot
 			// establish TLS to an HTTPS proxy. Keep proxy routing via net/http.
 			return buildUpstreamTransport(settings, proxyURL, upstreamProtocolModeDefault)
@@ -1494,8 +1537,14 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 			// HTTP/HTTPS 代理：使用 HTTPProxyDialer（CONNECT 隧道）
 			slog.Debug("tls_fingerprint_transport_http_connect", "proxy", proxyURL.Host)
 			httpDialer := tlsfingerprint.NewHTTPProxyDialer(profile, proxyURL)
+			httpDialer.BaseDialer = baseDialer
+			httpDialer.ConnectTimeout = connectTimeout
+			httpDialer.TLSHandshakeTimeout = tlsHandshakeTimeout
 			transport.DialTLSContext = httpDialer.DialTLSContext
 		default:
+			if profile == tlsfingerprint.Codex0170 {
+				return nil, fmt.Errorf("Codex device transport does not support proxy scheme %q; TLS fingerprint fallback is disabled", scheme)
+			}
 			// 未知代理类型，回退到普通代理配置（无 TLS 指纹）
 			slog.Debug("tls_fingerprint_transport_unknown_scheme_fallback", "scheme", scheme)
 			if err := proxyutil.ConfigureTransportProxy(transport, proxyURL); err != nil {
