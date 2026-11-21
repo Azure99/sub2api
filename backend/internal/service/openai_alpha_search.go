@@ -30,8 +30,14 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if s == nil || c == nil || account == nil {
 		return nil, fmt.Errorf("service, context, and account are required")
 	}
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+	identitySource, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
+	if err != nil {
 		return nil, err
+	}
+	if account.IsShadow() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIPassthroughEnabled() {
+		identitySource = snapshotOAuthRefreshAccount(identitySource)
+		c.Set(codexAccountIdentitySourceContextKey, identitySource)
+		ctx = withOpenAIShadowAttemptCredentials(ctx, account, identitySource)
 	}
 	modelResult := gjson.GetBytes(body, "model")
 	requestedModel := strings.TrimSpace(modelResult.String())
@@ -51,6 +57,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
 	}
 
@@ -425,6 +434,11 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 	}
 
 	account.ApplyHeaderOverrides(req.Header)
+	if isOpenAINativeDeviceClient(c, account) {
+		// Codex 0.170.0 SearchClient uses the default Accept and sends no Version.
+		req.Header.Set("Accept", "*/*")
+		req.Header.Del("Version")
+	}
 	stripOpenAIAlphaSearchResponsesHeaders(req.Header)
 	return req, nil
 }

@@ -1693,14 +1693,13 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, account, s.proxyRepo)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "openai_privacy_proxy_failed: account_id=%d err=%v", account.ID, err)
+		return PrivacyModeFailed
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}
@@ -1727,14 +1726,13 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, account, s.proxyRepo)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "openai_privacy_proxy_failed: account_id=%d err=%v", account.ID, err)
+		return PrivacyModeFailed
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}

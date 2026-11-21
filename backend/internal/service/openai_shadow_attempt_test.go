@@ -158,3 +158,58 @@ func TestDeviceShadowParentOffTokenReturnsKeepAttemptSource(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceAlphaSearchShadowAttemptKeepsAuthenticationTogether(t *testing.T) {
+	for _, parentMode := range []string{"device", "off"} {
+		for _, test := range []struct {
+			name        string
+			cacheHit    bool
+			replacement bool
+			rotate      bool
+		}{
+			{name: "stable warm cache", cacheHit: true},
+			{name: "replacement warm cache", cacheHit: true, replacement: true},
+			{name: "replacement cold cache", replacement: true},
+			{name: "same owner rotation", rotate: true},
+		} {
+			t.Run(parentMode+"/"+test.name, func(t *testing.T) {
+				parent := deviceRefreshAccount()
+				parent.Extra[codexFingerprintModeExtraKey] = parentMode
+				parent.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+				current := snapshotOAuthRefreshAccount(parent)
+				if test.replacement {
+					current.Credentials["chatgpt_account_id"] = "owner-B"
+					current.Credentials["chatgpt_user_id"] = "user-B"
+					current.Credentials["access_token"] = "owner-B-at"
+				} else if test.rotate {
+					current.Credentials["access_token"] = "rotated-owner-A-at"
+				}
+				repo := &shadowAttemptRepository{first: parent, current: current}
+				shadow := &Account{ID: 932, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+					Extra: map[string]any{codexFingerprintModeExtraKey: "device"}}
+				cache := newOpenAITokenCacheStub()
+				if test.cacheHit {
+					cache.tokens[OpenAITokenCacheKey(parent)] = parent.GetOpenAIAccessToken()
+				}
+				upstream := &httpUpstreamRecorder{resp: encodingHTTP(http.StatusOK, `{"output":"search result","results":[]}`)}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, httpUpstream: upstream,
+					openAITokenProvider: NewOpenAITokenProvider(repo, cache, nil)}
+				c, _ := newTurnStateTestContext(t, 7, "session")
+				c.Request.URL.Path = "/v1/alpha/search"
+				c.Request.Header.Set("User-Agent", "codex_cli_rs/0.170.0")
+				c.Request.Header.Set("Originator", "codex_cli_rs")
+				_, err := svc.ForwardAlphaSearch(context.Background(), c, shadow,
+					[]byte(`{"model":"gpt-6-sol","commands":{"search_query":[{"q":"test query"}]}}`))
+				if test.replacement {
+					require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged)
+					require.Nil(t, upstream.lastReq, "a replacement owner must be rejected before alpha/search sends")
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, upstream.lastReq)
+				require.Equal(t, "Bearer "+current.GetOpenAIAccessToken(), upstream.lastReq.Header.Get("Authorization"))
+				require.Equal(t, parent.GetChatGPTAccountID(), upstream.lastReq.Header.Get("ChatGPT-Account-ID"))
+			})
+		}
+	}
+}

@@ -1302,6 +1302,10 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	credentialAccount.ApplyHeaderOverrides(req.Header)
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	if account.GetCodexFingerprintMode() == codexFingerprintDevice && !credentialAccount.IsOpenAIAgentIdentity() {
+		req = req.WithContext(context.WithValue(req.Context(), openAIModelsDeviceContextKey{}, true))
+		enforceCodexIdentityHeadersWithUA(req.Header, "")
+	}
 	return req, nil
 }
 
@@ -1396,7 +1400,12 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	return dedupeAndSortModelIDs(models), body, nil
 }
 
+type openAIModelsDeviceContextKey struct{}
+
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if req.Context().Value(openAIModelsDeviceContextKey{}) == true {
+		return doOpenAIDeviceUpstream(s.httpUpstream, req, proxyURL, account)
+	}
 	if s.tlsFPProfileService == nil {
 		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}

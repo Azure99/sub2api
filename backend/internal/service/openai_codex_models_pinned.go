@@ -124,7 +124,7 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 //     naming the failed account IDs is logged.
 func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Context, group *Group, clientVersion string) (*OpenAIModelsResponse, *Account, error) {
 	results, err := s.fetchPinnedOpenAIModels(ctx, group, func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
-		manifest, err := s.FetchCodexModelsManifest(ctx, account, clientVersion, "")
+		manifest, err := s.fetchCodexModelsManifest(ctx, account, clientVersion, "", true)
 		if err != nil {
 			return nil, err
 		}
@@ -151,6 +151,18 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Contex
 		return results[0].response, results[0].account, nil
 	}
 	return &OpenAIModelsResponse{Body: merged, ETag: codexModelsManifestBodyETag(merged)}, results[0].account, nil
+}
+
+// validatePinnedDeviceModelCredentials checks the bearer snapshot only when a pinned fetch runs.
+func validatePinnedDeviceModelCredentials(selected, credential *Account) error {
+	if selected.GetCodexFingerprintMode() != codexFingerprintDevice || !selected.IsShadow() ||
+		!credential.IsOpenAIOAuth() || credential.IsOpenAIAgentIdentity() {
+		return nil
+	}
+	if !credential.IsActive() {
+		return infraerrors.New(http.StatusServiceUnavailable, "OPENAI_PINNED_MODELS_CREDENTIAL_UNAVAILABLE", "pinned model catalog credentials are unavailable")
+	}
+	return nil
 }
 
 type pinnedOpenAIModelsResult struct {

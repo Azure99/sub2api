@@ -17,6 +17,10 @@ import (
 // API keys use the standard endpoint; OAuth reuses the authenticated, cached
 // Codex source. Account mappings and group policy are applied after this cache.
 func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
+	return s.fetchOpenAIModelsList(ctx, account, false)
+}
+
+func (s *OpenAIGatewayService) fetchOpenAIModelsList(ctx context.Context, account *Account, pinned bool) (*OpenAIModelsResponse, error) {
 	if s == nil || account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_MODELS_ACCOUNT_REQUIRED", "OpenAI account is required")
 	}
@@ -29,7 +33,7 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 		if s.settingService != nil {
 			clientVersion = s.settingService.GetOpenAICodexClientVersion(ctx)
 		}
-		response, err := s.FetchCodexModelsManifest(ctx, account, clientVersion, "")
+		response, err := s.fetchCodexModelsManifest(ctx, account, clientVersion, "", pinned)
 		if err != nil {
 			return nil, err
 		}
@@ -296,17 +300,21 @@ func ApplyPinnedCodexModelsMapping(response *OpenAIModelsResponse, account *Acco
 // FetchPinnedOpenAIModelsList includes explicitly enabled scheduler fallback.
 // An authoritative empty catalog is success, including after group filtering.
 func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, group *Group, maxAccountSwitches int, ifNoneMatch string) (*OpenAIModelsResponse, *Account, error) {
-	fetch := func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
-		response, err := s.FetchOpenAIModelsList(ctx, account)
+	fetch := func(ctx context.Context, account *Account, pinned bool) (*OpenAIModelsResponse, error) {
+		response, err := s.fetchOpenAIModelsList(ctx, account, pinned)
 		if err != nil {
 			return nil, err
 		}
 		response.Body, err = projectAccountModelsBody(response.Body, account, group, false)
 		return response, err
 	}
-	results, err := s.fetchPinnedOpenAIModels(ctx, group, fetch)
+	results, err := s.fetchPinnedOpenAIModels(ctx, group, func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
+		return fetch(ctx, account, true)
+	})
 	if err != nil && ctx.Err() == nil && group != nil && group.CodexModelsManifestConfig.FallbackToScheduler {
-		results, err = s.fetchScheduledOpenAIModels(ctx, group, maxAccountSwitches, fetch)
+		results, err = s.fetchScheduledOpenAIModels(ctx, group, maxAccountSwitches, func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
+			return fetch(ctx, account, false)
+		})
 	}
 	if err != nil {
 		return nil, nil, err
