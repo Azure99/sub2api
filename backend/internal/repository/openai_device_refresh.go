@@ -52,8 +52,8 @@ func (r *accountRepository) UpdateOpenAIDeviceRefreshIfUnchanged(ctx context.Con
 	return true, nil
 }
 
-// This is the whitespace set used by strings.TrimSpace in authentication and fingerprint mode checks.
-const openAIDeviceRefreshModeWhitespaceSQL = `U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'`
+// This is the strings.TrimSpace whitespace set used for authentication mode, fingerprint mode and workspace comparisons.
+const openAIDeviceRefreshWhitespaceSQL = `U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'`
 
 // All refresh state writes compare the authentication tuple actually used by
 // the attempt. Reauthorization and proxy changes win over late provider results.
@@ -62,17 +62,24 @@ const openAIDeviceRefreshModeWhitespaceSQL = `U&'\0009\000A\000B\000C\000D\0020\
 const openAIDeviceRefreshMatchSQL = `
  a.id = $2 AND a.deleted_at IS NULL AND a.platform = 'openai' AND a.type = 'oauth'
  AND a.parent_account_id IS NULL
- AND BTRIM(a.extra->>'codex_fingerprint_mode', ` + openAIDeviceRefreshModeWhitespaceSQL + `) = 'device'
- AND LOWER(BTRIM(COALESCE(a.credentials->>'auth_mode', ''), ` + openAIDeviceRefreshModeWhitespaceSQL + `)) NOT IN ('personalaccesstoken', 'personal_access_token')
- AND LOWER(BTRIM(COALESCE(a.credentials->>'openai_auth_mode', ''), ` + openAIDeviceRefreshModeWhitespaceSQL + `)) NOT IN ('personalaccesstoken', 'personal_access_token')
- AND (TRANSLATE(BTRIM(COALESCE(a.credentials->>'auth_mode', ''), ` + openAIDeviceRefreshModeWhitespaceSQL + `), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = 'agentidentity')
-   = (TRANSLATE(BTRIM(COALESCE($3::jsonb->>'auth_mode', ''), ` + openAIDeviceRefreshModeWhitespaceSQL + `), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = 'agentidentity')
+ AND BTRIM(a.extra->>'codex_fingerprint_mode', ` + openAIDeviceRefreshWhitespaceSQL + `) = 'device'
+ AND LOWER(BTRIM(COALESCE(a.credentials->>'auth_mode', ''), ` + openAIDeviceRefreshWhitespaceSQL + `)) NOT IN ('personalaccesstoken', 'personal_access_token')
+ AND LOWER(BTRIM(COALESCE(a.credentials->>'openai_auth_mode', ''), ` + openAIDeviceRefreshWhitespaceSQL + `)) NOT IN ('personalaccesstoken', 'personal_access_token')
+ AND (TRANSLATE(BTRIM(COALESCE(a.credentials->>'auth_mode', ''), ` + openAIDeviceRefreshWhitespaceSQL + `), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = 'agentidentity')
+   = (TRANSLATE(BTRIM(COALESCE($3::jsonb->>'auth_mode', ''), ` + openAIDeviceRefreshWhitespaceSQL + `), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = 'agentidentity')
  AND a.proxy_id IS NOT DISTINCT FROM $4
  AND a.credentials->'access_token' IS NOT DISTINCT FROM $3::jsonb->'access_token'
  AND a.credentials->'refresh_token' IS NOT DISTINCT FROM $3::jsonb->'refresh_token'
  AND a.credentials->'id_token' IS NOT DISTINCT FROM $3::jsonb->'id_token'
  AND a.credentials->'chatgpt_account_id' IS NOT DISTINCT FROM $3::jsonb->'chatgpt_account_id'
  AND a.credentials->'chatgpt_user_id' IS NOT DISTINCT FROM $3::jsonb->'chatgpt_user_id'
+ AND COALESCE(
+  NULLIF(BTRIM(a.credentials->>'chatgpt_account_id', ` + openAIDeviceRefreshWhitespaceSQL + `), ''),
+  BTRIM(COALESCE(a.credentials->>'organization_id', ''), ` + openAIDeviceRefreshWhitespaceSQL + `)
+ ) = COALESCE(
+  NULLIF(BTRIM($3::jsonb->>'chatgpt_account_id', ` + openAIDeviceRefreshWhitespaceSQL + `), ''),
+  BTRIM(COALESCE($3::jsonb->>'organization_id', ''), ` + openAIDeviceRefreshWhitespaceSQL + `)
+ )
 `
 
 func (r *accountRepository) SetOpenAIDeviceRefreshErrorIfUnchanged(ctx context.Context, snapshot *service.Account, reason string) (bool, error) {

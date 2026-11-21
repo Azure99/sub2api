@@ -20,11 +20,12 @@ type openAIResultRuntimeEntries map[string]openAIResultRuntimeEntry
 
 func openAIRefreshRuntimeScope(account *Account) string {
 	source := &OpenAIResultSource{Selected: account, Credential: account}
-	fields := make([]string, 0, 5)
+	fields := make([]string, 0, 6)
 	for _, key := range []string{"access_token", "refresh_token", "id_token", "chatgpt_account_id", "chatgpt_user_id"} {
 		value, _ := json.Marshal(account.Credentials[key])
 		fields = append(fields, string(value))
 	}
+	fields = append(fields, openAIQuotaWorkspaceID(account))
 	return "refresh:" + openAIResultScope(source, fields)
 }
 

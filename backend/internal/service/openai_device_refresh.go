@@ -46,7 +46,7 @@ func confirmedOpenAIRefreshUser(account *Account) string {
 }
 
 func retainDeviceRefreshOwner(info *OpenAITokenInfo, account *Account) error {
-	selected := strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
+	selected := openAIQuotaWorkspaceID(account)
 	user := confirmedOpenAIRefreshUser(account)
 	mismatch := func() error {
 		return infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_REFRESH_OWNER_MISMATCH", "refreshed credentials name a different user; refresh token may already have rotated, reauthorize this account")
@@ -77,7 +77,12 @@ func retainDeviceRefreshOwner(info *OpenAITokenInfo, account *Account) error {
 		}
 	}
 	if selected != "" {
-		info.ChatGPTAccountID = selected
+		// An organization-only selection must stay organization-only: adding
+		// a primary ID would also change the Responses request header.
+		info.ChatGPTAccountID = strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
+		if info.ChatGPTAccountID == "" {
+			info.OrganizationID = account.GetCredential("organization_id")
+		}
 	}
 	if user != "" {
 		info.ChatGPTUserID = user
@@ -202,7 +207,9 @@ func sameOpenAIRefreshOwnerAndProxy(before, after *Account) bool {
 	if before.IsOpenAIAgentIdentity() != after.IsOpenAIAgentIdentity() {
 		return false
 	}
-	if before.GetChatGPTAccountID() != after.GetChatGPTAccountID() || confirmedOpenAIRefreshUser(before) != confirmedOpenAIRefreshUser(after) {
+	if before.GetChatGPTAccountID() != after.GetChatGPTAccountID() ||
+		openAIQuotaWorkspaceID(before) != openAIQuotaWorkspaceID(after) ||
+		confirmedOpenAIRefreshUser(before) != confirmedOpenAIRefreshUser(after) {
 		return false
 	}
 	if (before.ProxyID == nil) != (after.ProxyID == nil) {
@@ -232,7 +239,7 @@ func sameOpenAIDeviceAuthentication(source, current *Account) bool {
 			return false
 		}
 	}
-	return true
+	return openAIQuotaWorkspaceID(source) == openAIQuotaWorkspaceID(current)
 }
 
 // finishDeviceRefresh preserves the existing management metadata/privacy work,

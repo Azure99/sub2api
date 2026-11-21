@@ -79,8 +79,7 @@ func MatchOpenAIResultSource(expected *OpenAIResultSource, selected, credential 
 		return matchOpenAIResultOwnerFact(expected.Credential, credential)
 	}
 	return expected.Credential.GetOpenAIAccessToken() == credential.GetOpenAIAccessToken() &&
-		sameOpenAIRefreshOwnerAndProxy(expected.Credential, credential) &&
-		openAIQuotaWorkspaceID(expected.Credential) == openAIQuotaWorkspaceID(credential)
+		sameOpenAIRefreshOwnerAndProxy(expected.Credential, credential)
 }
 
 func matchOpenAIResultTuple(before, after *Account) bool {

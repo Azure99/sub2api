@@ -179,7 +179,7 @@ func TestDeviceRefreshMetadataStopsWhenSourceChanges(t *testing.T) {
 
 func TestDeviceATOnlyRefreshRunsMetadataOnceWhileSourceIsCurrent(t *testing.T) {
 	for _, opaque := range []bool{false, true} {
-		for _, mutation := range []string{"unchanged", "owner after check", "read failure after check"} {
+		for _, mutation := range []string{"unchanged", "owner after check", "organization after check", "read failure after check"} {
 			name := map[bool]string{false: "matching claims", true: "opaque AT"}[opaque] + "/" + mutation
 			t.Run(name, func(t *testing.T) {
 				ctx := context.Background()
@@ -187,6 +187,10 @@ func TestDeviceATOnlyRefreshRunsMetadataOnceWhileSourceIsCurrent(t *testing.T) {
 				delete(original.Credentials, "refresh_token")
 				if !opaque {
 					original.Credentials["access_token"] = metadataRefreshJWT("owner-A", "user-A")
+				}
+				if mutation == "organization after check" {
+					delete(original.Credentials, "chatgpt_account_id")
+					original.Credentials["organization_id"] = "org-A"
 				}
 				original.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
 				original.Extra["privacy_mode"] = "training_on"
@@ -209,6 +213,12 @@ func TestDeviceATOnlyRefreshRunsMetadataOnceWhileSourceIsCurrent(t *testing.T) {
 							replacement.Credentials["refresh_token"] = "replacement-refresh"
 							replacement.Credentials["chatgpt_account_id"] = "owner-B"
 							replacement.Credentials["chatgpt_user_id"] = "user-B"
+							repo.accountsByID[original.ID] = replacement
+							repo.mu.Unlock()
+						case "organization after check":
+							repo.mu.Lock()
+							replacement := snapshotOAuthRefreshAccount(repo.accountsByID[original.ID])
+							replacement.Credentials["organization_id"] = "org-B"
 							repo.accountsByID[original.ID] = replacement
 							repo.mu.Unlock()
 						case "read failure after check":
@@ -248,6 +258,10 @@ func TestDeviceATOnlyRefreshRunsMetadataOnceWhileSourceIsCurrent(t *testing.T) {
 					require.Equal(t, "OPENAI_OAUTH_REFRESH_STATE_CHANGED", infraerrors.Reason(err))
 					require.Equal(t, "replacement-access", current.GetOpenAIAccessToken())
 					require.Equal(t, "replacement-refresh", current.GetOpenAIRefreshToken())
+				} else if mutation == "organization after check" {
+					require.Equal(t, "OPENAI_OAUTH_REFRESH_STATE_CHANGED", infraerrors.Reason(err))
+					require.Equal(t, "org-B", current.GetCredential("organization_id"))
+					require.Equal(t, original.GetOpenAIAccessToken(), current.GetOpenAIAccessToken())
 				} else {
 					require.NoError(t, err)
 					require.Equal(t, original.GetOpenAIAccessToken(), updated.GetOpenAIAccessToken())
