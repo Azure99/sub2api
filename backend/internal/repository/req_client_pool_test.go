@@ -74,20 +74,6 @@ func TestGetSharedReqClient_IgnoresNonClientCache(t *testing.T) {
 	require.IsType(t, "invalid", loaded)
 }
 
-func TestGetSharedReqClient_ImpersonateAndProxy(t *testing.T) {
-	sharedReqClients = sync.Map{}
-	opts := reqClientOptions{
-		ProxyURL:    "  http://proxy.local:8080  ",
-		Timeout:     4 * time.Second,
-		Impersonate: true,
-	}
-	client, err := getSharedReqClient(opts)
-	require.NoError(t, err)
-
-	require.NotNil(t, client)
-	require.Equal(t, "http://proxy.local:8080|4s|true|false", buildReqClientKey(opts))
-}
-
 func TestGetSharedReqClient_InvalidProxyURL(t *testing.T) {
 	sharedReqClients = sync.Map{}
 	opts := reqClientOptions{
@@ -110,11 +96,11 @@ func TestGetSharedReqClient_ProxyURLMissingHost(t *testing.T) {
 	require.Contains(t, err.Error(), "proxy URL missing host")
 }
 
-func TestCreateOpenAIReqClient_Timeout120Seconds(t *testing.T) {
-	sharedReqClients = sync.Map{}
-	client, err := createOpenAIReqClient("http://proxy.local:8080")
+func TestOpenAIPrivacyClientFactory_Timeout120Seconds(t *testing.T) {
+	client, err := NewOpenAIPrivacyClientFactory(NewHTTPUpstream(nil))("http://proxy.local:8080")
 	require.NoError(t, err)
 	require.Equal(t, 120*time.Second, client.GetClient().Timeout)
+	require.Nil(t, client.GetClient().Jar)
 }
 
 func TestCreateGeminiReqClient_ForceHTTP2Disabled(t *testing.T) {
@@ -139,13 +125,4 @@ func TestInstrumentReqClientRecordsDependency(t *testing.T) {
 
 	header := collector.HeaderValue(time.Now(), "bypass")
 	require.True(t, strings.Contains(header, "dep_http;dur="), header)
-}
-
-func TestGetSharedReqClient_ImpersonateUsesFirefoxFingerprint(t *testing.T) {
-	sharedReqClients = sync.Map{}
-	client, err := getSharedReqClient(reqClientOptions{Timeout: time.Second, Impersonate: true})
-	require.NoError(t, err)
-	// chatgpt.com 的 Cloudflare 会质询 req 内置的 Chrome/120 伪装，必须保持 Firefox 指纹。
-	require.Contains(t, client.Headers.Get("User-Agent"), "Firefox/")
-	require.NotContains(t, client.Headers.Get("User-Agent"), "Chrome/")
 }

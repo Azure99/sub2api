@@ -864,6 +864,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		var err error
 		shortCircuit := false
 		credentialsPersisted := false
+		deviceRefreshSucceeded := false
 
 		// 优先使用统一 API（带分布式锁 + DB 重读保护）
 		if s.refreshAPI != nil && executor != nil {
@@ -890,6 +891,16 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				shortCircuit = true
 			} else {
 				credentialsPersisted = result.NewCredentials != nil
+				if result.DeviceRefreshSource != nil {
+					deviceRefreshSucceeded = true
+					// Bind cleanup to the successful CAS and the cooldown observed
+					// before this attempt. Durable rereads may already describe a new
+					// authorization or a newer cooldown, including the same owner's.
+					account = deviceRefreshSavedSource(result)
+					if openaiRefresher, ok := refresher.(*OpenAITokenRefresher); ok {
+						openaiRefresher.openaiOAuthService.finishDeviceRefresh(attemptCtx, account, result.Account)
+					}
+				}
 				_ = result.NewCredentials // 统一 API 已设置 _token_version 并更新 DB，无需重复操作
 			}
 		} else {
@@ -948,7 +959,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				s.postRefreshStateSyncWithCleanup(ctx, account)
 				return nil
 			}
-			s.postRefreshActions(ctx, account)
+			if deviceRefreshSucceeded {
+				s.postDeviceRefreshActions(ctx, account)
+			} else {
+				s.postRefreshActions(ctx, account)
+			}
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -986,13 +1001,23 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		if isNonRetryableRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
 			isGrokOAuth := account.IsGrokOAuth()
-			if !isGrokOAuth {
+			conditionalFailure := isGrokOAuth || account.IsOpenAIDeviceRefresh()
+			if !conditionalFailure {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
 			persistentlyBlocked := false
 			var setErr error
-			if isGrokOAuth {
+			if account.IsOpenAIDeviceRefresh() {
+				conditionalRepo, ok := s.accountRepo.(openAIDeviceRefreshStateRepository)
+				if !ok {
+					return &providerConfigurationRefreshError{err: errors.New("OpenAI device refresh state repository is not configured")}
+				}
+				persistentlyBlocked, setErr = conditionalRepo.SetOpenAIDeviceRefreshErrorIfUnchanged(ctx, account, errorMsg)
+				if setErr == nil && !persistentlyBlocked {
+					return errRefreshSkipped
+				}
+			} else if isGrokOAuth {
 				conditionalRepo, ok := s.accountRepo.(GrokOAuthRefreshMutationRepository)
 				if !ok {
 					return &providerConfigurationRefreshError{
@@ -1020,16 +1045,16 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 					"account_id", account.ID,
 					"error", setErr,
 				)
-				if isGrokOAuth {
+				if conditionalFailure {
 					return &providerCycleContainmentRefreshError{
-						err: fmt.Errorf("failed to conditionally persist Grok OAuth refresh failure: %w", setErr),
+						err: fmt.Errorf("failed to conditionally persist OAuth refresh failure: %w", setErr),
 					}
 				}
-			} else if isGrokOAuth && persistentlyBlocked {
+			} else if conditionalFailure && persistentlyBlocked {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			cacheInvalidationFailed := false
-			if account.Type == AccountTypeOAuth && (!isGrokOAuth || persistentlyBlocked) {
+			if account.Type == AccountTypeOAuth && (!conditionalFailure || persistentlyBlocked) {
 				if s.cacheInvalidator == nil {
 					cacheInvalidationFailed = true
 				} else if invalidateErr := s.cacheInvalidator.InvalidateToken(ctx, account); invalidateErr != nil {
@@ -1086,6 +1111,21 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 	reason := "token refresh retry exhausted"
 	if lastErr != nil {
 		reason += ": " + logredact.RedactText(lastErr.Error())
+	}
+	if account.IsOpenAIDeviceRefresh() {
+		conditionalRepo, ok := s.accountRepo.(openAIDeviceRefreshStateRepository)
+		if !ok {
+			return &providerConfigurationRefreshError{err: errors.New("OpenAI device refresh state repository is not configured")}
+		}
+		applied, setErr := conditionalRepo.SetOpenAIDeviceRefreshCooldownIfUnchanged(ctx, account, until, reason)
+		if setErr != nil {
+			return &providerCycleContainmentRefreshError{err: fmt.Errorf("failed to conditionally persist OpenAI device refresh cooldown: %w", setErr)}
+		}
+		if !applied {
+			return errRefreshSkipped
+		}
+		s.notifyAccountSchedulingBlocked(account, until, "token_refresh_retry_exhausted")
+		return lastErr
 	}
 	if account.IsGrokOAuth() {
 		conditionalRepo, ok := s.accountRepo.(GrokOAuthRefreshMutationRepository)
@@ -1158,6 +1198,10 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）
 func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) {
+	if account.IsOpenAIDeviceRefresh() {
+		s.postRefreshStateSync(ctx, account)
+		return
+	}
 	s.clearAntigravityForceTokenRefresh(ctx, account, "success")
 
 	// Antigravity 账户：如果之前是因为缺少 project_id 而标记为 error，现在成功获取到了，清除错误状态
@@ -1227,6 +1271,11 @@ func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account 
 		} else {
 			slog.Debug("token_refresh.token_cache_invalidated", "account_id", account.ID)
 		}
+	}
+	// Device persistence atomically enqueues the scheduler outbox event.
+	// Re-publishing an earlier returned snapshot can overwrite reauthorization.
+	if account.IsOpenAIDeviceRefresh() {
+		return
 	}
 	// 同步更新调度器缓存，确保调度获取的 Account 对象包含最新的 credentials
 	if s.schedulerCache != nil {
@@ -1410,6 +1459,9 @@ func isNonRetryableRefreshError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if infraerrors.Reason(err) == "OPENAI_OAUTH_REFRESH_OWNER_MISMATCH" {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	nonRetryable := []string{
 		"invalid_grant",             // refresh_token 已失效
@@ -1456,14 +1508,13 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		return
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, account, s.proxyRepo)
+	if err != nil {
+		slog.Warn("token_refresh.openai_privacy_proxy_failed", "account_id", account.ID, "error", err)
+		return
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return
 	}

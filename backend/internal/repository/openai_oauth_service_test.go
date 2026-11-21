@@ -2,15 +2,19 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -37,7 +41,7 @@ func (s *OpenAIOAuthServiceSuite) TearDownTest() {
 
 func (s *OpenAIOAuthServiceSuite) setupServer(handler http.HandlerFunc) {
 	s.srv = newLocalTestServer(s.T(), handler)
-	s.svc = &openaiOAuthService{tokenURL: s.srv.URL}
+	s.svc = &openaiOAuthService{tokenURL: s.srv.URL, clientFactory: NewOpenAIPrivacyClientFactory(NewHTTPUpstream(nil))}
 }
 
 func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
@@ -350,7 +354,7 @@ func (s *OpenAIOAuthServiceSuite) TestRefreshToken_NonSuccessStatus() {
 }
 
 func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
-	client := NewOpenAIOAuthClient()
+	client := NewOpenAIOAuthClient(NewOpenAIPrivacyClientFactory(NewHTTPUpstream(nil)))
 	svc, ok := client.(*openaiOAuthService)
 	require.True(t, ok)
 	require.Equal(t, openai.TokenURL, svc.tokenURL)
@@ -358,4 +362,41 @@ func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
 
 func TestOpenAIOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(OpenAIOAuthServiceSuite))
+}
+
+func TestDeviceRefreshUsesNativeJSONAndCallerDeadline(t *testing.T) {
+	for _, scheduled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "forced", true: "proactive_expiry"}[scheduled], func(t *testing.T) {
+			client := &openaiOAuthService{tokenURL: "https://auth.openai.com/oauth/token"}
+			client.clientFactory = func(string) (*req.Client, error) {
+				httpClient := req.C()
+				httpClient.GetClient().Transport = req.HttpRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+					require.Equal(t, "application/json", request.Header.Get("Content-Type"))
+					body, err := io.ReadAll(request.Body)
+					require.NoError(t, err)
+					var payload map[string]string
+					require.NoError(t, json.Unmarshal(body, &payload))
+					require.Equal(t, map[string]string{"grant_type": "refresh_token", "refresh_token": "synthetic-refresh", "client_id": openai.ClientID, "refresh_reason": map[bool]string{false: "forced", true: "proactive_expiry"}[scheduled]}, payload)
+					deadline, ok := request.Context().Deadline()
+					require.True(t, ok)
+					require.Positive(t, time.Until(deadline))
+					require.LessOrEqual(t, time.Until(deadline), 2*time.Second, "45-second endpoint cap must preserve a shorter caller")
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}`)), Request: request}, nil
+				})
+				return httpClient, nil
+			}
+			account := &service.Account{ID: 41, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Extra: map[string]any{"codex_fingerprint_mode": "device"}, Credentials: map[string]any{"refresh_token": "synthetic-refresh", "expires_at": time.Now().Add(-time.Hour).Format(time.RFC3339)}}
+			oauth := service.NewOpenAIOAuthService(nil, client)
+			defer oauth.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if scheduled {
+				_, err := service.NewOpenAITokenRefresher(oauth, nil).Refresh(ctx, account)
+				require.NoError(t, err)
+			} else {
+				_, err := oauth.RefreshAccountToken(ctx, account)
+				require.NoError(t, err)
+			}
+		})
+	}
 }

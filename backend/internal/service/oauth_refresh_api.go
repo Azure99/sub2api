@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 )
 
 // OAuthRefreshExecutor 各平台实现的 OAuth 刷新执行器
@@ -103,10 +105,11 @@ func (m *contextMutex) Unlock() {
 
 // OAuthRefreshResult 统一刷新结果
 type OAuthRefreshResult struct {
-	Refreshed      bool           // 实际执行了刷新
-	NewCredentials map[string]any // 刷新后的 credentials（nil 表示未刷新）
-	Account        *Account       // 成功时为最新 account；刷新错误时为实际尝试的凭据快照
-	LockHeld       bool           // 锁被其他 worker 持有（未执行刷新）
+	Refreshed           bool           // 实际执行了刷新
+	NewCredentials      map[string]any // 刷新后的 credentials（nil 表示未刷新）
+	Account             *Account       // 成功时为最新 account；刷新错误时为实际尝试的凭据快照
+	LockHeld            bool           // 锁被其他 worker 持有（未执行刷新）
+	DeviceRefreshSource *Account       // 仅成功 device token CAS 返回本次实际尝试的快照
 }
 
 func snapshotOAuthRefreshAccount(account *Account) *Account {
@@ -183,29 +186,17 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	requestPath := isOAuthRefreshRequestPath(ctx)
 	cacheKey := executor.CacheKey(account)
 
-	// 0. 获取进程内互斥锁（防止同一进程内的并发刷新竞争）
-	localMu := api.getLocalLock(cacheKey)
-	if err := localMu.Lock(ctx); err != nil {
-		return nil, fmt.Errorf("oauth refresh local lock: %w", err)
-	}
-	defer localMu.Unlock()
-
-	// 1. 获取分布式锁
-	if api.tokenCache != nil {
-		acquired, lockErr := api.tokenCache.AcquireRefreshLock(ctx, cacheKey, api.lockTTL)
-		if lockErr != nil {
-			// Redis 错误，降级为无锁刷新（进程内互斥锁仍生效）
-			slog.Warn("oauth_refresh_lock_failed_degraded",
-				"account_id", account.ID,
-				"cache_key", cacheKey,
-				"error", lockErr,
-			)
-		} else if !acquired {
-			// 锁被其他 worker 持有
-			return &OAuthRefreshResult{LockHeld: true}, nil
-		} else {
-			defer api.releaseRefreshLock(ctx, cacheKey)
+	// Scoped administration takes this same guard before its authorization
+	// transaction locks the row. Reusing it avoids reversing the lock order.
+	if held, _ := ctx.Value(openAIRefreshHeldGuardKey{}).(*openAIRefreshHeldGuard); held == nil || held.api != api || held.accountID != account.ID {
+		release, busy, err := api.acquireRefreshGuard(ctx, cacheKey)
+		if err != nil {
+			return nil, err
 		}
+		if busy {
+			return &OAuthRefreshResult{LockHeld: true}, nil
+		}
+		defer release()
 	}
 
 	// 2. 从 DB 重读最新 account（锁保护下，确保使用最新的 refresh_token）
@@ -225,7 +216,12 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if freshAccount.ID != account.ID {
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)
 	}
-	if !freshAccount.IsActive() {
+	if account.IsOpenAIDeviceRefresh() && !sameOpenAIDeviceRefreshContext(account, freshAccount) {
+		return nil, &providerCycleContainmentRefreshError{err: errOpenAIDeviceRefreshStateChanged}
+	}
+	forcedRT, forced := ctx.Value(openAIRefreshForceContextKey{}).(string)
+	forced = forced && freshAccount.IsOpenAIDeviceRefresh()
+	if !freshAccount.IsActive() && !forced {
 		if requestPath {
 			return nil, fmt.Errorf("%w: account is not active", errOAuthRefreshAccountStateChanged)
 		}
@@ -246,8 +242,13 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		return &OAuthRefreshResult{Account: freshAccount}, nil
 	}
 
+	// An explicit device refresh shares this lock and the caller's observed RT.
+	// A waiting duplicate must not rotate the replacement token a second time.
+	if forced && freshAccount.GetOpenAIRefreshToken() != forcedRT {
+		return &OAuthRefreshResult{Account: freshAccount}, nil
+	}
 	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）
-	if !executor.NeedsRefresh(freshAccount, refreshWindow) {
+	if !forced && !executor.NeedsRefresh(freshAccount, refreshWindow) {
 		return &OAuthRefreshResult{
 			Account: freshAccount,
 		}, nil
@@ -255,6 +256,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 
 	// 4. 执行平台特定刷新逻辑
 	attemptedAccount := snapshotOAuthRefreshAccount(freshAccount)
+	var deviceRefreshSource *Account
 	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// A provider implementation may ignore cancellation and return late
@@ -336,7 +338,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 				)
 				return &OAuthRefreshResult{Account: currentAccount}, nil
 			}
-			durableAccount, readErr := api.loadGrokDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID)
+			durableAccount, readErr := api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID)
 			if readErr != nil || durableAccount == nil {
 				if readErr == nil {
 					readErr = fmt.Errorf("account not found after Grok OAuth success CAS")
@@ -350,6 +352,32 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			// while the provider call was in flight. Return the durable row so
 			// post-refresh cache publication cannot restore that stale snapshot.
 			freshAccount = durableAccount
+		} else if freshAccount.IsOpenAIDeviceRefresh() {
+			conditional, ok := api.accountRepo.(openAIDeviceRefreshSuccessRepository)
+			if !ok {
+				return nil, errors.New("device refresh conditional repository is not configured")
+			}
+			applied, updateErr := conditional.UpdateOpenAIDeviceRefreshIfUnchanged(ctx, freshAccount.ID, attemptedAccount.Credentials, attemptedAccount.ProxyID, newCredentials, nil)
+			if updateErr != nil {
+				return nil, &providerCycleContainmentRefreshError{err: updateErr}
+			}
+			if !applied {
+				return nil, &providerCycleContainmentRefreshError{err: errOpenAIDeviceRefreshStateChanged}
+			}
+			deviceRefreshSource = attemptedAccount
+			if dbent.TxFromContext(ctx) != nil {
+				// This is only the transaction's snapshot. Cache invalidation and
+				// metadata must wait for the scoped authorization commit.
+				freshAccount, updateErr = api.accountRepo.GetByID(ctx, freshAccount.ID)
+			} else {
+				freshAccount, updateErr = api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID)
+			}
+			if updateErr != nil {
+				return nil, &providerCycleContainmentRefreshError{err: updateErr}
+			}
+			if attemptedAccount.IsOpenAIAgentIdentity() != freshAccount.IsOpenAIAgentIdentity() {
+				return nil, &providerCycleContainmentRefreshError{err: errOpenAIDeviceRefreshStateChanged}
+			}
 		} else if updateErr := persistAccountCredentials(ctx, api.accountRepo, freshAccount, newCredentials); updateErr != nil {
 			slog.Error("oauth_refresh_update_failed",
 				"account_id", freshAccount.ID,
@@ -366,10 +394,38 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}
 
 	return &OAuthRefreshResult{
-		Refreshed:      true,
-		NewCredentials: newCredentials,
-		Account:        freshAccount,
+		Refreshed:           true,
+		NewCredentials:      newCredentials,
+		Account:             freshAccount,
+		DeviceRefreshSource: deviceRefreshSource,
 	}, nil
+}
+
+// acquireRefreshGuard keeps the existing local-then-Redis order. The caller
+// releases both after persistence, or after an outer scoped transaction commits.
+func (api *OAuthRefreshAPI) acquireRefreshGuard(ctx context.Context, cacheKey string) (release func(), busy bool, err error) {
+	local := api.getLocalLock(cacheKey)
+	if err := local.Lock(ctx); err != nil {
+		return nil, false, fmt.Errorf("oauth refresh local lock: %w", err)
+	}
+	redisHeld := false
+	if api.tokenCache != nil {
+		acquired, lockErr := api.tokenCache.AcquireRefreshLock(ctx, cacheKey, api.lockTTL)
+		if lockErr != nil {
+			slog.Warn("oauth_refresh_lock_failed_degraded", "cache_key", cacheKey, "error", lockErr)
+		} else if !acquired {
+			local.Unlock()
+			return nil, true, nil
+		} else {
+			redisHeld = true
+		}
+	}
+	return func() {
+		if redisHeld {
+			api.releaseRefreshLock(ctx, cacheKey)
+		}
+		local.Unlock()
+	}, false, nil
 }
 
 func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey string) {
@@ -384,7 +440,7 @@ func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey 
 	}
 }
 
-func (api *OAuthRefreshAPI) loadGrokDurableAccountAfterPersist(parent context.Context, cacheKey string, accountID int64) (*Account, error) {
+func (api *OAuthRefreshAPI) loadDurableAccountAfterPersist(parent context.Context, cacheKey string, accountID int64) (*Account, error) {
 	cleanupParent := context.Background()
 	if parent != nil {
 		cleanupParent = context.WithoutCancel(parent)
@@ -421,6 +477,9 @@ func (api *OAuthRefreshAPI) tryRecoverFromRefreshRace(ctx context.Context, usedA
 	}
 	reReadAccount, err := api.accountRepo.GetByID(ctx, usedAccount.ID)
 	if err != nil || reReadAccount == nil {
+		return nil, false
+	}
+	if usedAccount.IsOpenAIDeviceRefresh() && usedAccount.IsOpenAIAgentIdentity() != reReadAccount.IsOpenAIAgentIdentity() {
 		return nil, false
 	}
 	usedRT := usedAccount.GetCredential("refresh_token")

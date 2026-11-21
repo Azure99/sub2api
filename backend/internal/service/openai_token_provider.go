@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -140,13 +141,29 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		return "", errors.New("not an openai oauth account")
 	}
 
+	originalAccount := account
+	device := account.IsOpenAIDeviceRefresh()
+	sourceBound := device
+	if attempt, ok := ctx.Value(openAIShadowAttemptCredentialsKey{}).(openAIShadowCredentials); ok && attempt.parent.ID == account.ID {
+		originalAccount = attempt.parent
+		sourceBound = true
+	}
+	sameSource := func(current *Account) bool {
+		if device {
+			return sameOpenAIDeviceRefreshContext(originalAccount, current)
+		}
+		return current != nil && !current.IsShadow() && current.IsOpenAIOAuth() && sameOpenAIRefreshOwnerAndProxy(originalAccount, current)
+	}
 	cacheKey := OpenAITokenCacheKey(account)
 
 	// 1) Try cache first.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
-			slog.Debug("openai_token_cache_hit", "account_id", account.ID)
-			return token, nil
+			expiresAt := originalAccount.GetCredentialAsTime("expires_at")
+			if !sourceBound || (token == originalAccount.GetOpenAIAccessToken() && expiresAt != nil && time.Until(*expiresAt) > openAITokenRefreshSkew) {
+				slog.Debug("openai_token_cache_hit", "account_id", account.ID)
+				return token, nil
+			}
 		} else if err != nil {
 			slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
 		}
@@ -175,6 +192,12 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 
 		result, err := p.refreshAPI.RefreshIfNeeded(ctx, account, p.executor, openAITokenRefreshSkew)
 		if err != nil {
+			if account.IsOpenAIDeviceRefresh() && (ctx.Err() != nil ||
+				(expiresAt != nil && !time.Now().Before(*expiresAt)) ||
+				infraerrors.Reason(err) == "OPENAI_OAUTH_REFRESH_OWNER_MISMATCH" ||
+				isProviderScopedTerminalRefreshError(err)) {
+				return "", err
+			}
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
 				return "", err
 			}
@@ -182,6 +205,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			p.metrics.refreshFailure.Add(1)
 			refreshFailed = true
 		} else if result.LockHeld {
+			if device {
+				return "", infraerrors.New(409, "OPENAI_REFRESH_BUSY", "another worker is refreshing this account")
+			}
 			if p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache {
 				p.metrics.lockContention.Add(1)
 				p.metrics.touchNow()
@@ -189,13 +215,20 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 				if waitErr != nil {
 					return "", waitErr
 				}
-				if strings.TrimSpace(token) != "" {
+				if strings.TrimSpace(token) != "" && !sourceBound {
 					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
 					return token, nil
 				}
 			}
 		} else if result.Refreshed {
 			p.metrics.refreshSuccess.Add(1)
+			if device {
+				source := deviceRefreshSavedSource(result)
+				if result.DeviceRefreshSource != nil {
+					originalAccount = source
+				}
+				result.Account = p.openAIOAuthService.finishDeviceRefresh(ctx, source, result.Account)
+			}
 			account = result.Account
 			expiresAt = account.GetCredentialAsTime("expires_at")
 		} else {
@@ -220,50 +253,70 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			if waitErr != nil {
 				return "", waitErr
 			}
-			if strings.TrimSpace(token) != "" {
+			if strings.TrimSpace(token) != "" && !sourceBound {
 				slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
 				return token, nil
 			}
 		}
 	}
 
+	if sourceBound && !sameSource(account) {
+		return "", errOpenAIDeviceRefreshStateChanged
+	}
 	accessToken := account.GetCredential("access_token")
 	if strings.TrimSpace(accessToken) == "" {
 		return "", errors.New("access_token not found in credentials")
 	}
 
-	// 3) Populate cache with TTL.
+	// 3) Select the durable token before checking expiry or publishing it.
+	// A cache update after lock contention is only a signal: the cached bearer
+	// itself does not identify the owner of this device shadow attempt.
+	isStale := false
 	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
+		var latestAccount *Account
+		latestAccount, isStale = CheckTokenVersion(ctx, account, p.accountRepo)
+		if sourceBound && latestAccount != nil {
+			if !sameSource(latestAccount) {
+				return "", errOpenAIDeviceRefreshStateChanged
+			}
+			// Admin reauthorization does not necessarily increase _token_version.
+			// Compare the token too, using the read already made by the version check.
+			isStale = isStale || latestAccount.GetOpenAIAccessToken() != accessToken
+			expiresAt = latestAccount.GetCredentialAsTime("expires_at")
+		}
 		if isStale && latestAccount != nil {
 			slog.Debug("openai_token_version_stale_use_latest", "account_id", account.ID)
 			accessToken = latestAccount.GetOpenAIAccessToken()
 			if strings.TrimSpace(accessToken) == "" {
 				return "", errors.New("access_token not found after version check")
 			}
-		} else {
-			ttl := 30 * time.Minute
-			if refreshFailed {
-				if p.refreshPolicy.FailureTTL > 0 {
-					ttl = p.refreshPolicy.FailureTTL
-				} else {
-					ttl = time.Minute
-				}
-				slog.Debug("openai_token_cache_short_ttl", "account_id", account.ID, "reason", "refresh_failed")
-			} else if expiresAt != nil {
-				until := time.Until(*expiresAt)
-				switch {
-				case until > openAITokenCacheSkew:
-					ttl = until - openAITokenCacheSkew
-				case until > 0:
-					ttl = until
-				default:
-					ttl = time.Minute
-				}
+		}
+	}
+	if sourceBound && expiresAt != nil && !time.Now().Before(*expiresAt) {
+		return "", errors.New("openai device access_token is expired")
+	}
+	if p.tokenCache != nil && !isStale {
+		ttl := 30 * time.Minute
+		if refreshFailed {
+			if p.refreshPolicy.FailureTTL > 0 {
+				ttl = p.refreshPolicy.FailureTTL
+			} else {
+				ttl = time.Minute
 			}
-			if err := p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl); err != nil {
-				slog.Warn("openai_token_cache_set_failed", "account_id", account.ID, "error", err)
+			slog.Debug("openai_token_cache_short_ttl", "account_id", account.ID, "reason", "refresh_failed")
+		} else if expiresAt != nil {
+			until := time.Until(*expiresAt)
+			switch {
+			case until > openAITokenCacheSkew:
+				ttl = until - openAITokenCacheSkew
+			case until > 0:
+				ttl = until
+			default:
+				ttl = time.Minute
 			}
+		}
+		if err := p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl); err != nil {
+			slog.Warn("openai_token_cache_set_failed", "account_id", account.ID, "error", err)
 		}
 	}
 
@@ -280,16 +333,30 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account
 	if p == nil || p.accountRepo == nil || account == nil {
 		return
 	}
+	bgCtx := context.Background()
+	if account.IsOpenAIDeviceRefresh() {
+		bounded, cancel := context.WithTimeout(bgCtx, defaultTokenRefreshCleanupTimeout)
+		defer cancel()
+		bgCtx = bounded
+		repository, ok := p.accountRepo.(openAIDeviceRefreshStateRepository)
+		if !ok {
+			slog.Error("openai_token_provider.state_repository_missing", "account_id", account.ID)
+			return
+		}
+		applied, err := repository.SetOpenAIDeviceRefreshErrorIfUnchanged(bgCtx, account, reason)
+		if err != nil {
+			slog.Warn("openai_token_provider.set_error_failed", "account_id", account.ID, "error", err)
+			return
+		}
+		if !applied {
+			return
+		}
+	} else if err := p.accountRepo.SetError(bgCtx, account.ID, reason); err != nil {
+		slog.Warn("openai_token_provider.set_error_failed", "account_id", account.ID, "error", err)
+		return
+	}
 	if p.runtimeBlocker != nil {
 		p.runtimeBlocker.BlockAccountScheduling(account, time.Time{}, "missing_refresh_token")
-	}
-	bgCtx := context.Background()
-	if err := p.accountRepo.SetError(bgCtx, account.ID, reason); err != nil {
-		slog.Warn("openai_token_provider.set_error_failed",
-			"account_id", account.ID,
-			"error", err,
-		)
-		return
 	}
 	if p.tokenCache != nil {
 		cacheKey := OpenAITokenCacheKey(account)

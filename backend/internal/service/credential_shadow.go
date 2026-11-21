@@ -14,6 +14,9 @@ func resolveCredentialAccount(ctx context.Context, repo AccountRepository, accou
 	if account == nil || !account.IsShadow() {
 		return account, nil
 	}
+	if attempt := openAIShadowAttemptCredentials(ctx, account); attempt != nil {
+		return attempt, nil
+	}
 	parent, err := repo.GetByID(ctx, *account.ParentAccountID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve spark shadow parent %d: %w", *account.ParentAccountID, err)
@@ -30,4 +33,43 @@ func resolveCredentialAccount(ctx context.Context, repo AccountRepository, accou
 		return nil, fmt.Errorf("spark shadow parent %d is not OpenAI OAuth", parent.ID)
 	}
 	return parent, nil
+}
+
+// A selected device HTTP attempt shares one parent snapshot across token,
+// identity headers and replay ownership. The local shadow still selects egress
+// and row identity. The key is scoped to that shadow so failover cannot reuse it.
+type openAIShadowAttemptCredentialsKey struct{}
+
+type openAIShadowCredentials struct {
+	shadowID int64
+	parent   *Account
+}
+
+func withOpenAIShadowAttemptCredentials(ctx context.Context, shadow, parent *Account) context.Context {
+	return context.WithValue(ctx, openAIShadowAttemptCredentialsKey{}, openAIShadowCredentials{shadow.ID, parent})
+}
+
+func openAIShadowAttemptCredentials(ctx context.Context, account *Account) *Account {
+	attempt, ok := ctx.Value(openAIShadowAttemptCredentialsKey{}).(openAIShadowCredentials)
+	if !ok || account == nil || !account.IsShadow() || attempt.shadowID != account.ID || attempt.parent.ID != *account.ParentAccountID {
+		return nil
+	}
+	return attempt.parent
+}
+
+func (s *OpenAIGatewayService) validateOpenAIShadowAttemptCredentials(ctx context.Context, shadow *Account) error {
+	observed := openAIShadowAttemptCredentials(ctx, shadow)
+	if observed == nil {
+		return nil
+	}
+	// Read directly: resolveCredentialAccount deliberately returns the staged
+	// parent, and token-provider cache hits do not perform a durable owner check.
+	current, err := s.accountRepo.GetByID(ctx, observed.ID)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.IsShadow() || !current.IsOpenAIOAuth() || !sameOpenAIRefreshOwnerAndProxy(observed, current) {
+		return errOpenAIDeviceRefreshStateChanged
+	}
+	return nil
 }

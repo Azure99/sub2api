@@ -118,6 +118,13 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 // Refresh 执行token刷新
 // 保留原有credentials中的所有字段，只更新token相关字段
 func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
+	reason := "scheduled"
+	if account.GetCredentialAsTime("expires_at") != nil {
+		reason = "proactive_expiry"
+	}
+	if ctx.Value(openAIRefreshReasonContextKey{}) == nil {
+		ctx = context.WithValue(ctx, openAIRefreshReasonContextKey{}, reason)
+	}
 	tokenInfo, err := r.openaiOAuthService.RefreshAccountToken(ctx, account)
 	if err != nil {
 		return nil, err

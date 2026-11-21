@@ -166,6 +166,7 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 	fields := map[string]json.RawMessage{}
 	action := ""
 	var run func(context.Context, *service.Account) (*service.Account, error)
+	var refreshLockAccount *service.Account
 	switch {
 	case path == base && c.Request.Method == "POST":
 		id = 0
@@ -198,7 +199,15 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 			return
 		}
 
+		if a.IsOpenAIDeviceRefresh() {
+			refreshLockAccount = a
+		}
 		run = func(txctx context.Context, a *service.Account) (*service.Account, error) {
+			if a.IsOpenAIDeviceRefresh() && refreshLockAccount == nil {
+				// Device mode changed after the initial read. Retry with the
+				// refresh guard acquired before this authorization transaction.
+				return nil, infraerrors.New(409, "OPENAI_OAUTH_REFRESH_STATE_CHANGED", "account refresh mode changed; retry the operation")
+			}
 			updated, _, err := h.refreshSingleAccount(txctx, a)
 			if err != nil {
 				code := infraerrors.Code(err)
@@ -216,7 +225,18 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		response.Error(c, 400, "账户 ID 无效")
 		return
 	}
-	a, err := api.ScopedAdminWrite(ctx, id, action, fields, run)
+	var a *service.Account
+	write := func(writeCtx context.Context) error {
+		var err error
+		a, err = api.ScopedAdminWrite(writeCtx, id, action, fields, run)
+		return err
+	}
+	var err error
+	if refreshLockAccount != nil {
+		err = h.openaiOAuthService.WithDeviceRefreshLock(ctx, refreshLockAccount, write)
+	} else {
+		err = write(ctx)
+	}
 	if err != nil {
 		scopedAdminAccountError(c, err)
 		return

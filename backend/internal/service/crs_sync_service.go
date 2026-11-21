@@ -705,6 +705,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Credentials = credentials
 		if proxyID != nil {
 			existing.ProxyID = proxyID
+			existing.Proxy = nil
 		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
@@ -719,16 +720,16 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 🔄 Refresh OAuth token after update
-		if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
-			_ = persistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
-		}
-
 		// 母账号 proxy 经 CRS 改动后同步到其 spark 影子,避免影子保留旧 proxy 出现出站漂移(外审第8轮)。
 		// 影子 proxy 恒继承母账号(创建即继承、AdminService 编辑也传播)。best-effort:母账号本身已成功
 		// 更新,影子传播失败仅记录告警,不回退该条目状态。
 		if perr := propagateAccountProxyToShadows(ctx, s.accountRepo, existing.ID, existing.ProxyID); perr != nil {
 			slog.Warn("crs_sync_propagate_proxy_to_shadows_failed", "account_id", existing.ID, "error", perr)
+		}
+
+		// 🔄 Refresh OAuth token after update
+		if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
+			_ = persistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
 		}
 
 		item.Action = "updated"
@@ -1446,6 +1447,16 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 		}
 	case PlatformOpenAI:
 		if s.openaiOAuthService == nil {
+			return nil
+		}
+		if account.IsOpenAIDeviceRefresh() {
+			updated, refreshErr := s.openaiOAuthService.RefreshDeviceAccount(ctx, account)
+			if refreshErr != nil {
+				slog.Warn("crs_openai_device_refresh_failed", "account_id", account.ID, "error", refreshErr)
+			} else {
+				*account = *updated
+			}
+			// The coordinator already conditionally persisted this rotation.
 			return nil
 		}
 		tokenInfo, refreshErr := s.openaiOAuthService.RefreshAccountToken(ctx, account)
