@@ -72,7 +72,7 @@ func TestOpenAIShadowAuxiliaryCallsUseSelectedModeProxy(t *testing.T) {
 					}
 				}
 
-				_, err = quota.QueryUsage(t.Context(), shadow.ID)
+				usage, err := quota.QueryUsage(t.Context(), shadow.ID)
 
 				require.NoError(t, err)
 				require.Equal(t, []string{expectedProxy}, proxyCalls, "usage and reset-credit details must share the client configured with the selected proxy")
@@ -80,6 +80,10 @@ func TestOpenAIShadowAuxiliaryCallsUseSelectedModeProxy(t *testing.T) {
 					headers := <-captured
 					require.Equal(t, "Bearer "+parent.GetOpenAIAccessToken(), headers.Get("Authorization"))
 					require.Equal(t, parent.GetChatGPTAccountID(), headers.Get("ChatGPT-Account-ID"))
+				}
+				if mode == "device" {
+					require.Equal(t, shadow.ID, usage.resultSource.Selected.ID)
+					require.Equal(t, parent.ID, usage.resultSource.Credential.ID)
 				}
 
 				_, err = quota.QueryReferralEligibility(t.Context(), shadow.ID)

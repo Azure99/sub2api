@@ -143,7 +143,13 @@ func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context
 	if account.Type != AccountTypeOAuth || !account.IsOpenAIOAuthLike() {
 		return nil, nil
 	}
-	token, _, err := s.GetAccessToken(ctx, account)
+	var token string
+	if account.IsOpenAIDeviceRefresh() && !account.IsOpenAIAgentIdentity() && s.openAITokenProvider != nil {
+		// Keep the bearer and identity learned by its refresh on the same snapshot.
+		token, account, err = s.openAITokenProvider.GetAccessTokenWithSource(ctx, account)
+	} else {
+		token, _, err = s.GetAccessToken(ctx, account)
+	}
 	if err != nil {
 		return nil, err
 	}

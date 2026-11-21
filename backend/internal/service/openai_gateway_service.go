@@ -237,8 +237,9 @@ type OpenAIUsage struct {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
-	RequestID  string
-	ResponseID string
+	ResultSource *OpenAIResultSource
+	RequestID    string
+	ResponseID   string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
@@ -404,19 +405,28 @@ type openAIWSRetryMetrics struct {
 }
 
 type accountWriteThrottle struct {
-	minInterval time.Duration
-	mu          sync.Mutex
-	lastByID    map[int64]time.Time
+	minInterval  time.Duration
+	mu           sync.Mutex
+	lastBySource map[accountWriteKey]time.Time
+}
+
+type accountWriteKey struct {
+	id    int64
+	scope string
 }
 
 func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
-		minInterval: minInterval,
-		lastByID:    make(map[int64]time.Time),
+		minInterval:  minInterval,
+		lastBySource: make(map[accountWriteKey]time.Time),
 	}
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
+	return t.AllowSource(id, "", now)
+}
+
+func (t *accountWriteThrottle) AllowSource(id int64, scope string, now time.Time) bool {
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -424,16 +434,17 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if last, ok := t.lastByID[id]; ok && now.Sub(last) < t.minInterval {
+	key := accountWriteKey{id: id, scope: scope}
+	if last, ok := t.lastBySource[key]; ok && now.Sub(last) < t.minInterval {
 		return false
 	}
-	t.lastByID[id] = now
+	t.lastBySource[key] = now
 
-	if len(t.lastByID) > 4096 {
+	if len(t.lastBySource) > 4096 {
 		cutoff := now.Add(-4 * t.minInterval)
-		for accountID, writtenAt := range t.lastByID {
+		for accountID, writtenAt := range t.lastBySource {
 			if writtenAt.Before(cutoff) {
-				delete(t.lastByID, accountID)
+				delete(t.lastBySource, accountID)
 			}
 		}
 	}
@@ -496,6 +507,7 @@ type OpenAIGatewayService struct {
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
+	openaiResultRuntime                 sync.Map // account ID -> scoped entries, protected by account mutex
 	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockLocks      sync.Map // key: int64(accountID), value: *sync.Mutex
 	openaiAccountRuntimeBlockGeneration sync.Map // key: int64(accountID), value: uint64

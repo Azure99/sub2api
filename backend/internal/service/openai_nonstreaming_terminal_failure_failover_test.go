@@ -14,7 +14,7 @@ import (
 )
 
 // issue #5281：stream=false 时上游仍可能回 SSE（其他 sub2api 实例、部分 OpenAI 兼容
-// 上游），容量/限流错误经 HTTP 200 的终止事件回传。handleSSEToJSON 与
+// 上游），容量/限流错误经 HTTP 200 的终止事件回传。handleSSEToJSONForSource 与
 // handlePassthroughSSEToJSON 把所有终止事件塞进固定 502，而几百行外的流式读取器对
 // 同一帧走 openAIStreamFailedEventShouldFailover / openAIStreamErrorEventShouldFailover
 // 判定并换号——同一个上游、同一个事件，只因请求上的 stream 标志而结果相反。
@@ -71,7 +71,7 @@ func TestNonStreamingSSEToJSON_CapacityFailedEventFailsOver(t *testing.T) {
 	body := sseTerminalBody("response.failed",
 		`{"type":"response.failed","error":{"message":"Selected model is at capacity. Please try a different model.","type":"invalid_request_error"}}`)
 
-	result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
+	result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -96,7 +96,7 @@ func TestNonStreamingSSEToJSON_UnclassifiedFailedEventFailsOver(t *testing.T) {
 	// 前提：流式分类器对同一帧的裁决就是「换号」。翻转不是新政策，是补齐。
 	require.True(t, openAIStreamFailedEventShouldFailover(payload, "upstream rejected request"))
 
-	result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
+	result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -134,7 +134,7 @@ func TestNonStreamingSSEToJSON_NonRetryableFailedEventStillWritesProtocolError(t
 			c, rec := newNonStreamingFailoverContext(t)
 			svc := newNonStreamingFailoverService()
 
-			result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
+			result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c,
 				newNonStreamingFailoverAccount(), sseTerminalBody("response.failed", tc.data), "model", "model")
 
 			require.Nil(t, result)
@@ -160,7 +160,7 @@ func TestNonStreamingSSEToJSON_BareErrorEventUsesConservativeClassifier(t *testi
 		require.True(t, openAIStreamFailedEventShouldFailover([]byte(data), "upstream rejected request"))
 		require.False(t, openAIStreamErrorEventShouldFailover([]byte(data), "upstream rejected request"))
 
-		result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
+		result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c,
 			newNonStreamingFailoverAccount(), sseTerminalBody("error", data), "model", "model")
 
 		require.Nil(t, result)
@@ -175,7 +175,7 @@ func TestNonStreamingSSEToJSON_BareErrorEventUsesConservativeClassifier(t *testi
 		svc := newNonStreamingFailoverService()
 		data := `{"type":"error","error":{"message":"Temporary upstream failure, please retry"}}`
 
-		result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
+		result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c,
 			newNonStreamingFailoverAccount(), sseTerminalBody("error", data), "model", "model")
 
 		require.Nil(t, result)
@@ -219,7 +219,7 @@ func TestNonStreamingSSEToJSON_MatchesStreamingClassifierVerdict(t *testing.T) {
 
 			c, _ := newNonStreamingFailoverContext(t)
 			svc := newNonStreamingFailoverService()
-			_, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
+			_, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c,
 				newNonStreamingFailoverAccount(), sseTerminalBody("response.failed", data), "model", "model")
 
 			var failoverErr *UpstreamFailoverError
@@ -238,7 +238,7 @@ func TestNonStreamingSSEToJSON_CommittedResponseKeepsProtocolError(t *testing.T)
 	body := sseTerminalBody("response.failed",
 		`{"type":"response.failed","error":{"message":"Selected model is at capacity. Please try a different model.","type":"invalid_request_error"}}`)
 
-	result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
+	result, err := svc.handleSSEToJSONForSource(nil, newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), body, "model", "model")
 
 	require.Nil(t, result)
 	require.Error(t, err)

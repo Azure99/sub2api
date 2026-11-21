@@ -83,6 +83,51 @@ func TestDeviceHTTPEntriesRejectUnknownTurnStateAtSocket(t *testing.T) {
 	}
 }
 
+func TestDeviceShadowMessagesTurnStateOwnerAtSocket(t *testing.T) {
+	for _, scenario := range []string{"same_parent_rotated_token", "parent_new_owner", "parent_rebound"} {
+		t.Run(scenario, func(t *testing.T) {
+			response := openAICompatSSECompletedResponse("resp-shadow-owner", "gpt-5.4")
+			response.Header.Set("x-codex-turn-state", "parent-A-state")
+			gateway, _, received := newDeviceHeaderSocketGateway(t, response)
+			parent := deviceHeaderAccount(601, "11111111-1111-4111-8111-111111111111")
+			parent.Credentials["chatgpt_account_id"] = "workspace-A"
+			parent.Credentials["chatgpt_user_id"] = "user-A"
+			repo := &codexAccountIdentityRepoStub{account: parent}
+			gateway.accountRepo = repo
+			shadow := deviceHeaderAccount(602, "22222222-2222-4222-8222-222222222222")
+			parentID := parent.ID
+			shadow.ParentAccountID = &parentID
+			shadow.Credentials = nil
+			body := `{"model":"gpt-5.4","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hello"}]}`
+			forward := func() deviceHeaderWireRequest {
+				c, _ := deviceHeaderContext(nil, "/v1/messages", body, http.Header{})
+				result, err := gateway.ForwardAsAnthropic(context.Background(), c, shadow, []byte(body), "owner-shadow-key", "gpt-5.4")
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				return receiveDeviceHeaderRequest(t, received)
+			}
+			require.Empty(t, forward().headers.Get("x-codex-turn-state"))
+			current := snapshotOAuthRefreshAccount(parent)
+			current.Credentials["access_token"] = "current-parent-synthetic-token"
+			if scenario != "same_parent_rotated_token" {
+				current.Credentials["chatgpt_user_id"] = "user-B"
+			}
+			if scenario == "parent_rebound" {
+				current.ID = 603
+				parentID = current.ID
+			}
+			repo.account = current
+			wire := forward()
+			require.Equal(t, "Bearer current-parent-synthetic-token", wire.headers.Get("Authorization"))
+			if scenario == "same_parent_rotated_token" {
+				require.Equal(t, "parent-A-state", wire.headers.Get("x-codex-turn-state"))
+			} else {
+				require.Empty(t, wire.headers.Get("x-codex-turn-state"), "shadow state must be checked against the actual parent owner used by this request")
+			}
+		})
+	}
+}
+
 func TestDeviceMessagesInternalTurnStateDoesNotAuthorizeClientEcho(t *testing.T) {
 	response := openAICompatSSECompletedResponse("resp-internal-state", "gpt-5.4")
 	response.Header.Set(openAICodexTurnStateHeader, "internal-only-state")

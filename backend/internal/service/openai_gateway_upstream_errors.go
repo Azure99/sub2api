@@ -447,7 +447,21 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	shouldDisable bool,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
-	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
+	return s.newOpenAIAccountFailoverErrorWithSource(nil, account, statusCode, responseHeaders, classificationHeaders, responseBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
+}
+
+func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithSource(
+	source *OpenAIResultSource,
+	account *Account,
+	statusCode int,
+	responseHeaders http.Header,
+	classificationHeaders http.Header,
+	responseBody []byte,
+	upstreamMsg string,
+	shouldDisable bool,
+	retryableOnSameAccount bool,
+) *UpstreamFailoverError {
+	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountForSource(source, account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,
 		responseHeaders,
@@ -460,7 +474,7 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		failoverErr.RetryableOnSameAccount = false
 	}
 	if oauth429Retry {
-		failoverErr.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
+		failoverErr.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadlineForSource(source, account)
 		failoverErr.SameAccountRetryDelay = openAIOAuth429SameAccountRetryDelay(responseHeaders, failoverErr.SameAccountRetryDeadline)
 	}
 	return failoverErr
@@ -575,14 +589,20 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 }
 
 func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {
-	if len(canonicalModel) > 0 {
-		return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody, canonicalModel[0])
-	}
-	return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody)
+	return s.handleFailoverSideEffectsForSource(ctx, nil, resp, account, responseBody, canonicalModel...)
 }
 
-func (s *OpenAIGatewayService) handleErrorResponse(
+func (s *OpenAIGatewayService) handleFailoverSideEffectsForSource(ctx context.Context, source *OpenAIResultSource, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {
+	return s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, responseBody, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestBody []byte, requestedModel ...string) (*OpenAIForwardResult, error) {
+	return s.handleErrorResponseForSource(ctx, nil, resp, c, account, requestBody, requestedModel...)
+}
+
+func (s *OpenAIGatewayService) handleErrorResponseForSource(
 	ctx context.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
@@ -597,6 +617,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 400 cyber 不可 failover（shouldFailoverUpstreamError(400)=false）。
 	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
+			ResultSource:   source,
 			Code:           code,
 			Message:        cyberMsg,
 			Body:           truncateString(string(body), 4096),
@@ -673,7 +694,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
-		s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel...)
+		s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, body, requestedModel...)
 		return nil, newOpenAIUpstreamFailoverError(
 			resp.StatusCode,
 			resp.Header,
@@ -743,7 +764,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, body, reqModel)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -777,7 +798,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 走到这里说明 shouldFailoverOpenAIUpstreamResponse 已判定该 400 不可 failover，
 	// 即 server_is_overloaded / at capacity 这类可重试的 400 不会到达此处。
 	//
-	// 兄弟路径早已这么做：handleCompatErrorResponse（ChatCompletions / Anthropic）
+	// 兄弟路径早已这么做：handleCompatErrorResponseForSource（ChatCompletions / Anthropic）
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
@@ -835,12 +856,13 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 // the compat paths (Chat Completions and Anthropic Messages).
 type compatErrorWriter func(c *gin.Context, statusCode int, errType, message string)
 
-// handleCompatErrorResponse is the shared non-failover error handler for the
+// handleCompatErrorResponseForSource is the shared non-failover error handler for the
 // Chat Completions and Anthropic Messages compat paths. It mirrors the logic of
 // handleErrorResponse (passthrough rules, ShouldHandleErrorCode, rate-limit
 // tracking, secondary failover) but delegates the final error write to the
 // format-specific writer function.
-func (s *OpenAIGatewayService) handleCompatErrorResponse(
+func (s *OpenAIGatewayService) handleCompatErrorResponseForSource(
+	source *OpenAIResultSource,
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
@@ -856,6 +878,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// handleOpenAIAccountUpstreamError（避免自定义 temp-unschedulable 规则误冷却）。
 	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
+			ResultSource:   source,
 			Code:           code,
 			Message:        cyberMsg,
 			Body:           truncateString(string(body), 4096),
@@ -940,8 +963,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if len(requestedModel) > 0 {
 		modelForCooldown = requestedModel[0]
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(
-		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForCooldown,
+	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(
+		c.Request.Context(), source, account, resp.StatusCode, resp.Header, body, modelForCooldown,
 	)
 	kind := "http_error"
 	if shouldDisable {

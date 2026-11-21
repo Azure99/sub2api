@@ -114,7 +114,7 @@ func TestAccountTestService_ClineDefaultTestModel(t *testing.T) {
 		svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 		c, recorder := newTestContext()
 
-		err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
+		_, err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
 
 		require.NoError(t, err, tc)
 		require.Len(t, upstream.requests, 1, tc)

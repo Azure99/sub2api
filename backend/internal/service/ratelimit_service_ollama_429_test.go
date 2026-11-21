@@ -13,7 +13,7 @@ import (
 )
 
 // This file unit-tests the Ollama Cloud usage 429 branch added to
-// RateLimitService.handle429 (see ratelimit_service_ollama_429.go): early
+// RateLimitService.handle429ForSource (see ratelimit_service_ollama_429.go): early
 // platform diversion, immediate never-shrink cooldown (Retry-After vs seconds
 // fallback), scheduling rejection / scheduler-absent runtime notification, and,
 // for the async probe callback, that a stale result can never overwrite a newer
@@ -256,7 +256,7 @@ func TestHandle429_OllamaEarlyBranchAcrossPlatforms(t *testing.T) {
 			scheduler := newOllama429SchedulerStub(true)
 			svc, _ := ollama429Fixture(t, repo, scheduler)
 
-			svc.handle429(context.Background(), acct, http.Header{}, nil)
+			svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 
 			require.Equal(t, 1, scheduler.count(), "real-Ollama %s account must schedule a probe", platform)
 			require.Greater(t, len(repo.ifLaterWrites), 0, "immediate never-shrink cooldown must be applied")
@@ -271,7 +271,7 @@ func TestHandle429_NonOllamaUnchanged(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 
 	require.Zero(t, scheduler.count(), "non-Ollama account must not schedule an Ollama probe")
 	require.Zero(t, repo.casUpdated)
@@ -284,7 +284,7 @@ func TestHandle429_OllamaUsesValidRetryAfter(t *testing.T) {
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
 	before := time.Now()
-	svc.handle429(context.Background(), acct, http.Header{"Retry-After": []string{"120"}}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{"Retry-After": []string{"120"}}, nil)
 	after := time.Now()
 
 	require.Equal(t, 1, scheduler.count())
@@ -301,7 +301,7 @@ func TestHandle429_OllamaFallsBackToSecondsCooldown(t *testing.T) {
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
 	before := time.Now()
-	svc.handle429(context.Background(), acct, http.Header{}, nil) // no Retry-After
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil) // no Retry-After
 	after := time.Now()
 
 	require.Equal(t, 1, scheduler.count())
@@ -318,7 +318,7 @@ func TestHandle429_OllamaScheduleRejectedStillCooled(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(false) // queue full / service stopped
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 
 	require.Zero(t, scheduler.count())
 	require.Greater(t, len(repo.ifLaterWrites), 0, "immediate cooldown must still be applied when scheduling is rejected")
@@ -334,7 +334,7 @@ func TestHandle429_OllamaDoesNotShrinkConfirmedLongCooldown(t *testing.T) {
 
 	// A 429 with no useful Retry-After arrives while a +1h reset is already set;
 	// the 5s fallback must not shrink it.
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 
 	reset := repo.currentReset(acct.ID)
 	require.NotNil(t, reset)
@@ -348,7 +348,7 @@ func TestOllamaProbeCallback_ValidUpdatesDBAndMemory(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, blocker := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil) // schedules; immediate 5s
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil) // schedules; immediate 5s
 	require.Equal(t, 1, scheduler.count())
 
 	probeReset := time.Now().Add(2 * time.Hour)
@@ -371,7 +371,7 @@ func TestOllamaProbeCallback_DuplicateNoDoubleUpdate(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, blocker := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	probeReset := time.Now().Add(2 * time.Hour)
 	scheduler.fire(acct.ID, probeReset)
 	require.Equal(t, 1, repo.casUpdated)
@@ -391,7 +391,7 @@ func TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, blocker := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil) // schedules gen @5s
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil) // schedules gen @5s
 	require.Equal(t, 1, scheduler.count())
 
 	// An admin / newer policy re-arms the account to a fresh SHORT cooldown.
@@ -421,7 +421,7 @@ func TestOllamaProbeCallback_AdminClearSkips(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, blocker := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	// Admin clears the rate limit entirely.
 	repo.mutate(acct.ID, func(a *Account) {
 		a.RateLimitedAt = nil
@@ -443,7 +443,7 @@ func TestOllamaProbeCallback_KeySwapSkips(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil) // captures fingerprint of k1
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil) // captures fingerprint of k1
 	// The api_key is swapped to another key (still on ollama.com).
 	repo.mutate(acct.ID, func(a *Account) { a.Credentials["api_key"] = "ollama429-key-2" })
 
@@ -462,7 +462,7 @@ func TestOllamaProbeCallback_ResetAlreadyPastSkips(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	repo.mutate(acct.ID, func(a *Account) {
 		// keep same reset/state, just ensure callback reset is in the past
 	})
@@ -482,7 +482,7 @@ func TestOllamaProbeCallback_SnapshotPersistBumpStillApplies(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, blocker := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	require.Equal(t, 1, scheduler.count())
 
 	repo.bumpVersion(acct.ID) // simulate updateSnapshot persisting the snapshot
@@ -509,7 +509,7 @@ func TestOllamaProbeCallback_NeverShortensCooldownFloor(t *testing.T) {
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
 	before := time.Now()
-	svc.handle429(context.Background(), acct, http.Header{"Retry-After": []string{"120"}}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{"Retry-After": []string{"120"}}, nil)
 	after := time.Now()
 	floor := repo.currentReset(acct.ID)
 	require.NotNil(t, floor)
@@ -530,7 +530,7 @@ func TestOllamaProbeCallback_DisabledSkips(t *testing.T) {
 	scheduler := newOllama429SchedulerStub(true)
 	svc, _ := ollama429Fixture(t, repo, scheduler)
 
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	repo.mutate(acct.ID, func(a *Account) { a.Status = StatusDisabled })
 
 	scheduler.fire(acct.ID, time.Now().Add(2*time.Hour))
@@ -546,7 +546,7 @@ func TestHandle429_OllamaSchedulerAbsentStillNotifiesRuntime(t *testing.T) {
 	// No probe scheduler injected.
 
 	before := time.Now()
-	svc.handle429(context.Background(), acct, http.Header{}, nil)
+	svc.handle429ForSource(context.Background(), nil, acct, http.Header{}, nil)
 	after := time.Now()
 
 	// Immediate cooldown applied and runtime scheduling announced even without a
@@ -649,7 +649,7 @@ func (r *ollama429LinkRepo) casUpdatedCount() int {
 }
 
 // TestOllama429RealProbeLinkage_SnapshotPersistThenWriteBack drives the full real
-// chain: handle429 schedules the async probe on a real started
+// chain: handle429ForSource schedules the async probe on a real started
 // OllamaCloudUsageService; the probe fetches an exhausted settings page, persists
 // its snapshot (which advances UpdatedAt through the link repo, mirroring the
 // production TimeMixin bump), and the exhaustion callback then writes the reset
@@ -694,7 +694,7 @@ func TestOllama429RealProbeLinkage_SnapshotPersistThenWriteBack(t *testing.T) {
 	rlSvc.SetAccountRuntimeBlocker(blocker)
 	rlSvc.SetOllamaCloudUsageProbeScheduler(usageSvc)
 
-	rlSvc.handle429(context.Background(), account, http.Header{}, nil)
+	rlSvc.handle429ForSource(context.Background(), nil, account, http.Header{}, nil)
 	require.Greater(t, len(repo.linkIfLater), 0, "immediate cooldown must be applied")
 
 	// The real probe coordinator (async) fetches, persists (bumping UpdatedAt),

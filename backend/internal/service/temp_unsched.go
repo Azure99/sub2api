@@ -45,3 +45,9 @@ type TimeoutCounterCache interface {
 	// GetTimeoutCountTTL 获取计数器剩余过期时间
 	GetTimeoutCountTTL(ctx context.Context, accountID int64) (time.Duration, error)
 }
+
+// OpenAIResultTimeoutCounterCache keeps each timeout operation in one source scope.
+type OpenAIResultTimeoutCounterCache interface {
+	IncrementTimeoutCountForScope(context.Context, int64, string, int) (int64, error)
+	ResetTimeoutCountForScope(context.Context, int64, string) error
+}

@@ -25,24 +25,24 @@ const (
 //
 // 返回值约定：仅当上游返回 2xx（一次真实成功的搜索）时返回非 nil 的
 // *OpenAIForwardResult（WebSearchCalls=1，供按次计费）；上游错误被原样透传
-// 给客户端时返回 (nil, nil)，不产生计费。
-func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+// 给客户端时返回 nil result，不产生计费。来源单独返回供调度报告使用。
+func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, *OpenAIResultSource, error) {
 	if s == nil || c == nil || account == nil {
-		return nil, fmt.Errorf("service, context, and account are required")
+		return nil, nil, fmt.Errorf("service, context, and account are required")
 	}
 	identitySource, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if account.IsShadow() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIPassthroughEnabled() {
 		identitySource = snapshotOAuthRefreshAccount(identitySource)
 		c.Set(codexAccountIdentitySourceContextKey, identitySource)
-		ctx = withOpenAIShadowAttemptCredentials(ctx, account, identitySource)
+		ctx = withOpenAIAttemptCredentials(ctx, account, identitySource)
 	}
 	modelResult := gjson.GetBytes(body, "model")
 	requestedModel := strings.TrimSpace(modelResult.String())
 	if modelResult.Type != gjson.String || requestedModel == "" {
-		return nil, fmt.Errorf("model is required")
+		return nil, nil, fmt.Errorf("model is required")
 	}
 
 	upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestedModel))
@@ -51,24 +51,33 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	}
 	sanitizedBody, err := sanitizeOpenAIAlphaSearchBody(body)
 	if err != nil {
-		return nil, fmt.Errorf("sanitize alpha search request body: %w", err)
+		return nil, nil, fmt.Errorf("sanitize alpha search request body: %w", err)
 	}
 	body = sanitizedBody
 
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, source, err := s.getOpenAIResultToken(ctx, account)
 	if err != nil {
-		return nil, err
+		return nil, source, err
+	}
+	if source != nil && account.IsShadow() {
+		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
-		return nil, err
+		return nil, source, err
 	}
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	if err := s.ensureOpenAIAlphaSearchAuthMetadata(ctx, account, token, proxyURL); err != nil {
-		return nil, err
+	source, err = s.ensureOpenAIAlphaSearchAuthMetadata(ctx, source, account, token, proxyURL)
+	if err != nil {
+		return nil, source, err
+	}
+	if source != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 
@@ -77,25 +86,26 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	// 拒绝为 no_matching_rule。对 PAT 账号使用等价的 hosted web_search
 	// Responses 路径兜底，避免把可用账号误判为搜索不可用。
 	if account.IsOpenAIPersonalAccessToken() {
-		return s.forwardAlphaSearchViaResponsesWebSearch(ctx, c, account, body, token, proxyURL, requestedModel, upstreamModel)
+		result, err := s.forwardAlphaSearchViaResponsesWebSearch(ctx, source, c, account, body, token, proxyURL, requestedModel, upstreamModel)
+		return result, source, err
 	}
 
 	req, err := s.buildOpenAIAlphaSearchRequest(ctx, c, account, body, token)
 	if err != nil {
-		return nil, err
+		return nil, source, err
 	}
 
 	upstreamStart := time.Now()
 	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+		return nil, source, s.handleOpenAIUpstreamTransportErrorForSource(ctx, source, c, account, err, true)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
-		return nil, fmt.Errorf("read alpha search response: %w", err)
+		return nil, source, fmt.Errorf("read alpha search response: %w", err)
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -110,21 +120,21 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 			// 真正的凭据失效由普通 Responses 请求或 whoami 校验判定。
 			shouldDisable := false
 			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode) {
-				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
+				shouldDisable = s.handleFailoverSideEffectsForSource(ctx, source, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
 			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
+				return nil, source, s.newOpenAIAccountFailoverErrorWithSource(source, account, resp.StatusCode, resp.Header, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
 			}
 			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMessage, respBody) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
+				return nil, source, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
 			}
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+			return nil, source, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
 		}
 	}
 
 	if !account.IsShadow() {
-		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
+		s.updateCodexUsageSnapshotForSource(ctx, source, account.ID, ParseCodexRateLimitHeaders(resp.Header))
 	}
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := resp.Header.Get("Content-Type")
@@ -134,20 +144,22 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	c.Data(resp.StatusCode, contentType, respBody)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		// 非 2xx（错误/重定向）已原样透传给客户端：不是一次成功的搜索，不计费。
-		return nil, nil
+		return nil, source, nil
 	}
 	return &OpenAIForwardResult{
+		ResultSource:    source,
 		RequestID:       strings.TrimSpace(resp.Header.Get("x-request-id")),
 		UpstreamHeaders: resp.Header,
 		Model:           requestedModel,
 		UpstreamModel:   upstreamModel,
 		Duration:        time.Since(upstreamStart),
 		WebSearchCalls:  1,
-	}, nil
+	}, source, nil
 }
 
 func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	ctx context.Context,
+	source *OpenAIResultSource,
 	c *gin.Context,
 	account *Account,
 	alphaBody []byte,
@@ -173,7 +185,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+		return nil, s.handleOpenAIUpstreamTransportErrorForSource(ctx, source, c, account, err, true)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -189,11 +201,11 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 			// 仍按 alpha/search 工具请求处理：PAT 的工具链路失败不能直接永久置错。
 			shouldDisable := false
 			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode) {
-				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
+				shouldDisable = s.handleFailoverSideEffectsForSource(ctx, source, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
 			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
+				return nil, s.newOpenAIAccountFailoverErrorWithSource(source, account, resp.StatusCode, resp.Header, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
 			}
 			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMessage, respBody) {
 				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
@@ -213,7 +225,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 
 	if !account.IsShadow() {
-		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
+		s.updateCodexUsageSnapshotForSource(ctx, source, account.ID, ParseCodexRateLimitHeaders(resp.Header))
 	}
 	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(respBody)
 	if err != nil {
@@ -221,6 +233,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 	c.Data(http.StatusOK, "application/json", alphaRespBody)
 	return &OpenAIForwardResult{
+		ResultSource:     source,
 		RequestID:        strings.TrimSpace(resp.Header.Get("x-request-id")),
 		UpstreamHeaders:  resp.Header,
 		Model:            requestedModel,
@@ -509,36 +522,54 @@ func sanitizeOpenAIAlphaSearchBody(body []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.Context, account *Account, token string, proxyURL string) error {
+func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.Context, source *OpenAIResultSource, account *Account, token string, proxyURL string) (*OpenAIResultSource, error) {
 	if s == nil || account == nil || !account.IsOpenAIPersonalAccessToken() {
-		return nil
+		return source, nil
 	}
 	if strings.TrimSpace(account.GetChatGPTAccountID()) != "" {
-		return nil
+		return source, nil
 	}
 	var oauthService *OpenAIOAuthService
 	if s.openAITokenProvider != nil {
 		oauthService = s.openAITokenProvider.openAIOAuthService
 	}
 	if oauthService == nil {
-		return nil
+		return source, nil
 	}
 	tokenInfo, err := oauthService.ValidateCodexPersonalAccessToken(ctx, token, proxyURL)
 	if err != nil {
-		return fmt.Errorf("validate Codex PAT metadata for alpha/search: %w", err)
+		return nil, fmt.Errorf("validate Codex PAT metadata for alpha/search: %w", err)
+	}
+	updates := oauthService.BuildAccountCredentials(tokenInfo)
+	if source != nil {
+		write, err := s.accountRepo.(OpenAIResultRepository).MergeOpenAIResultPATMetadata(ctx, source, updates)
+		if err != nil {
+			return nil, fmt.Errorf("persist Codex PAT metadata for alpha/search: %w", err)
+		}
+		if !write.Matched {
+			return nil, fmt.Errorf("Codex PAT credentials changed during alpha/search metadata validation")
+		}
+		credential := snapshotOAuthRefreshAccount(source.Credential)
+		credentials := shallowCopyMap(credential.Credentials)
+		for key, value := range updates {
+			credentials[key] = value
+		}
+		credential.Credentials = NormalizeOpenAIPersonalAccessTokenCredentials(credential, tokenInfo, credentials)
+		account.Credentials = shallowCopyMap(credential.Credentials)
+		return &OpenAIResultSource{Selected: snapshotOAuthRefreshAccount(account), Credential: credential}, nil
 	}
 	credentials := shallowCopyMap(account.Credentials)
-	for key, value := range oauthService.BuildAccountCredentials(tokenInfo) {
+	for key, value := range updates {
 		credentials[key] = value
 	}
 	credentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, credentials)
 	account.Credentials = shallowCopyMap(credentials)
 	if s.accountRepo != nil {
 		if err := persistAccountCredentials(ctx, s.accountRepo, account, credentials); err != nil {
-			return fmt.Errorf("persist Codex PAT metadata for alpha/search: %w", err)
+			return nil, fmt.Errorf("persist Codex PAT metadata for alpha/search: %w", err)
 		}
 	}
-	return nil
+	return source, nil
 }
 
 // isOpenAIAlphaSearchEndpointUnsupported 识别「API key 上游没有实现

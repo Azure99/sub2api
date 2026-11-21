@@ -40,7 +40,7 @@ func TestAccountTestFailureLogAttribution(t *testing.T) {
 			}
 			svc := &AccountTestService{accountRepo: repo}
 			if background {
-				result, err := svc.RunTestBackground(ctx, 77, "test-model")
+				result, _, err := svc.RunTestBackground(ctx, 77, "test-model")
 				require.NoError(t, err)
 				require.Equal(t, "failed", result.Status)
 				require.NotEmpty(t, result.ErrorMessage)
@@ -48,7 +48,7 @@ func TestAccountTestFailureLogAttribution(t *testing.T) {
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest("POST", "/accounts/77/test", nil).WithContext(ctx)
-				err := svc.TestAccountConnection(c, 77, "test-model", "private prompt", "")
+				_, err := svc.TestAccountConnection(c, 77, "test-model", "private prompt", "")
 				require.Error(t, err)
 				require.Contains(t, rec.Body.String(), `"type":"error"`)
 			}

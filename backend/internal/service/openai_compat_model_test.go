@@ -1970,9 +1970,9 @@ func TestHandleAnthropicBufferedStreamingResponse_OverridesUpstreamContentType(t
 		responseHeaderFilter: compileResponseHeaderFilter(cfg),
 	}
 
-	result, err := svc.handleAnthropicBufferedStreamingResponse(
-		resp, c, &Account{}, "claude-sonnet-4-5", "gpt-5.4", "gpt-5.4", time.Now(),
-	)
+	result, err := svc.handleAnthropicBufferedStreamingResponseForSource(nil,
+		resp, c, &Account{}, "claude-sonnet-4-5", "gpt-5.4", "gpt-5.4", time.Now())
+
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))

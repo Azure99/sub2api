@@ -156,7 +156,7 @@ func TestHandleErrorResponse_MatchesCompatSiblingForDeterministic400(t *testing.
 	writeError := func(_ *gin.Context, statusCode int, errType, message string) {
 		compatStatus, compatType, compatMsg = statusCode, errType, message
 	}
-	_, compatErr := svc.handleCompatErrorResponse(
+	_, compatErr := svc.handleCompatErrorResponseForSource(nil,
 		newOpenAIUpstreamErrorResponse(http.StatusBadRequest, openAIInvalidFunctionParametersBody),
 		compatCtx, newOpenAIUpstreamErrorTestAccount(), writeError,
 	)

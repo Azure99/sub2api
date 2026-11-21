@@ -265,9 +265,13 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}
 	if refreshErr != nil {
 		// 竞争恢复：invalid_grant 可能是另一个 worker 已消费了旧 refresh_token
-		// 重新读取 DB，如果 refresh_token 已更新则说明是竞争，返回成功
+		// 重新读取 DB，采用可恢复的轮换账号或保留已观察到的来源变化错误。
 		if isInvalidGrantError(refreshErr) {
-			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, freshAccount); recovered {
+			recoveredAccount, recoveryErr := api.tryRecoverFromRefreshRace(ctx, freshAccount)
+			if recoveryErr != nil {
+				return nil, recoveryErr
+			}
+			if recoveredAccount != nil {
 				if requestPath && recoveredAccount.Platform == PlatformGrok {
 					if eligibilityErr := grokOAuthRequestAccountEligibilityError(recoveredAccount); eligibilityErr != nil {
 						return nil, withGrokCredentialFailureSnapshot(eligibilityErr, recoveredAccount)
@@ -338,7 +342,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 				)
 				return &OAuthRefreshResult{Account: currentAccount}, nil
 			}
-			durableAccount, readErr := api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID)
+			durableAccount, readErr := api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID, nil)
 			if readErr != nil || durableAccount == nil {
 				if readErr == nil {
 					readErr = fmt.Errorf("account not found after Grok OAuth success CAS")
@@ -370,7 +374,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 				// metadata must wait for the scoped authorization commit.
 				freshAccount, updateErr = api.accountRepo.GetByID(ctx, freshAccount.ID)
 			} else {
-				freshAccount, updateErr = api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID)
+				freshAccount, updateErr = api.loadDurableAccountAfterPersist(ctx, cacheKey, freshAccount.ID, attemptedAccount)
 			}
 			if updateErr != nil {
 				return nil, &providerCycleContainmentRefreshError{err: updateErr}
@@ -440,7 +444,7 @@ func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey 
 	}
 }
 
-func (api *OAuthRefreshAPI) loadDurableAccountAfterPersist(parent context.Context, cacheKey string, accountID int64) (*Account, error) {
+func (api *OAuthRefreshAPI) loadDurableAccountAfterPersist(parent context.Context, cacheKey string, accountID int64, cleanupSource *Account) (*Account, error) {
 	cleanupParent := context.Background()
 	if parent != nil {
 		cleanupParent = context.WithoutCancel(parent)
@@ -452,7 +456,13 @@ func (api *OAuthRefreshAPI) loadDurableAccountAfterPersist(parent context.Contex
 	// pre-rotation credential document. Trigger deletion at the commit boundary,
 	// even if the attempt/parent context was canceled immediately after CAS.
 	if api.tokenCache != nil {
-		if err := api.tokenCache.DeleteAccessToken(ctx, cacheKey); err != nil {
+		var err error
+		if cleanupSource != nil {
+			err = NewCompositeTokenCacheInvalidator(api.tokenCache).InvalidateOpenAITokenIfCurrent(ctx, cleanupSource)
+		} else {
+			err = api.tokenCache.DeleteAccessToken(ctx, cacheKey)
+		}
+		if err != nil {
 			slog.Warn("oauth_refresh_post_persist_cache_delete_failed",
 				"account_id", accountID,
 				"cache_key", cacheKey,
@@ -464,34 +474,46 @@ func (api *OAuthRefreshAPI) loadDurableAccountAfterPersist(parent context.Contex
 	return api.accountRepo.GetByID(ctx, accountID)
 }
 
+// Metadata completion only rereads the durable row. Its token remains valid;
+// the pre-rotation token was conditionally cleared at the persistence boundary.
+func (api *OAuthRefreshAPI) loadDurableAccountAfterMetadata(parent context.Context, accountID int64) (*Account, error) {
+	cleanupParent := context.Background()
+	if parent != nil {
+		cleanupParent = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithTimeout(cleanupParent, defaultRefreshPostPersistCleanupTimeout)
+	defer cancel()
+	return api.accountRepo.GetByID(ctx, accountID)
+}
+
 // isInvalidGrantError 检查错误是否为 invalid_grant
 func isInvalidGrantError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "invalid_grant")
 }
 
 // tryRecoverFromRefreshRace 在 invalid_grant 错误后尝试竞争恢复
-// 重新读取 DB，如果 refresh_token 已改变（说明另一个 worker 成功刷新），则返回更新后的 account
-func (api *OAuthRefreshAPI) tryRecoverFromRefreshRace(ctx context.Context, usedAccount *Account) (*Account, bool) {
+// RT 已变化时返回当前账号；device 来源变化作为终止错误保留。
+func (api *OAuthRefreshAPI) tryRecoverFromRefreshRace(ctx context.Context, usedAccount *Account) (*Account, error) {
 	if api.accountRepo == nil {
-		return nil, false
+		return nil, nil
 	}
 	reReadAccount, err := api.accountRepo.GetByID(ctx, usedAccount.ID)
 	if err != nil || reReadAccount == nil {
-		return nil, false
+		return nil, nil
 	}
-	if usedAccount.IsOpenAIDeviceRefresh() && usedAccount.IsOpenAIAgentIdentity() != reReadAccount.IsOpenAIAgentIdentity() {
-		return nil, false
+	if usedAccount.IsOpenAIDeviceRefresh() && !sameOpenAIDeviceRefreshContext(usedAccount, reReadAccount) {
+		return nil, &providerCycleContainmentRefreshError{err: errOpenAIDeviceRefreshStateChanged}
 	}
 	usedRT := usedAccount.GetCredential("refresh_token")
 	currentRT := reReadAccount.GetCredential("refresh_token")
 	if usedRT == "" || currentRT == "" {
-		return nil, false
+		return nil, nil
 	}
 	// refresh_token 不同 → 另一个 worker 已成功刷新
 	if usedRT != currentRT {
-		return reReadAccount, true
+		return reReadAccount, nil
 	}
-	return nil, false
+	return nil, nil
 }
 
 // MergeCredentials 将旧 credentials 中不存在于新 map 的字段保留到新 map 中

@@ -800,7 +800,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 					}
 					if hasOpenAIQuotaObservation(updates) {
 						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+						s.persistOpenAICodexProbeSnapshotForSource(ctx, quotaUsage.resultSource, account.ID, updates)
 						applyExtraToUsage(usage, account.Extra, now)
 						usage.Source = "active"
 					}
@@ -815,7 +815,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
 					if updates := buildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
 						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+						s.persistOpenAICodexProbeSnapshotForSource(ctx, quotaUsage.resultSource, account.ID, updates)
 						if account.ParentAccountID != nil && adminaccess.RestrictedFromContext(ctx) == nil {
 							notifyOpenAIAutoReset(*account.ParentAccountID)
 						}
@@ -977,6 +977,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	source := openAIAuxResultSource(account, account)
 	var resp *http.Response
 	if account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIAgentIdentity() {
 		enforceCodexIdentityHeadersWithUA(req.Header, "")
@@ -1002,17 +1003,13 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		return nil, err
 	}
 	if hasOpenAIQuotaObservation(updates) {
-		s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+		s.persistOpenAICodexProbeSnapshotForSource(ctx, source, account.ID, updates)
 		return updates, nil
 	}
 	return nil, nil
 }
 
-func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, updates map[string]any) {
-	s.persistOpenAICodexProbeSnapshotContext(context.Background(), accountID, updates)
-}
-
-func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context.Context, accountID int64, updates map[string]any) {
+func (s *AccountUsageService) persistOpenAICodexProbeSnapshotForSource(ctx context.Context, source *OpenAIResultSource, accountID int64, updates map[string]any) {
 	if s == nil || s.accountRepo == nil || accountID <= 0 {
 		return
 	}
@@ -1026,7 +1023,9 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 		if err := scopedAccountIDAccess(updateCtx, s.accountRepo, accountID, "accounts.usage.read", true); err != nil {
 			return
 		}
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil && adminaccess.RestrictedFromContext(ctx) == nil {
+		if matched, err := updateOpenAIAuxResultExtra(updateCtx, s.accountRepo, source, accountID, updates); err != nil {
+			slog.Warn("openai_usage_snapshot_write_failed", "account_id", accountID, "error", err)
+		} else if matched && adminaccess.RestrictedFromContext(ctx) == nil {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()

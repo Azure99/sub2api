@@ -158,7 +158,7 @@ func TestTeamLinkedError_DirectCallSkipsTriggerAccount(t *testing.T) {
 	rl, blocker := newTeamLinkedTestService(repo)
 	trigger := newTeamLinkedAccount(1, "team-A")
 
-	rl.maybeHandleOpenAITeamLinkedError(context.Background(), &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
+	rl.maybeHandleOpenAITeamLinkedError(context.Background(), nil, &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
 
 	require.Equal(t, []int64{2, 6}, repo.setErrorIDs)
 	require.Equal(t, []string{openAITeamLinkedErrorBlockReason, openAITeamLinkedErrorBlockReason}, blocker.reasons)
@@ -169,7 +169,7 @@ func TestTeamLinkedError_MissingTeamIDDoesNothing(t *testing.T) {
 	rl, blocker := newTeamLinkedTestService(repo)
 	trigger := Account{ID: 9, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}
 
-	rl.maybeHandleOpenAITeamLinkedError(context.Background(), &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
+	rl.maybeHandleOpenAITeamLinkedError(context.Background(), nil, &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
 
 	require.Empty(t, repo.setErrorIDs)
 	require.Empty(t, blocker.reasons)
@@ -184,7 +184,7 @@ func TestTeamLinkedError_SetErrorFailureDoesNotAbortRemaining(t *testing.T) {
 	rl, blocker := newTeamLinkedTestService(repo)
 	trigger := newTeamLinkedAccount(1, "team-A")
 
-	rl.maybeHandleOpenAITeamLinkedError(context.Background(), &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
+	rl.maybeHandleOpenAITeamLinkedError(context.Background(), nil, &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
 
 	require.Equal(t, []int64{6}, repo.setErrorIDs)
 	// 进程内熔断先于落库执行，两个账户都已被熔断

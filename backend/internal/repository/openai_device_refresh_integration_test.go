@@ -159,6 +159,29 @@ func TestOpenAIDeviceRefreshWritesRespectCurrentAuthenticationMode(t *testing.T)
 	}
 }
 
+func TestOpenAITokenProviderKeepsPATActiveAfterStaleOAuthFailure(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{
+		Name: "device-stale-OAuth-to-PAT", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "at-synthetic", "chatgpt_account_id": "workspace", "chatgpt_user_id": "user", "expires_at": time.Now().Add(-time.Hour).Format(time.RFC3339)},
+		Extra:       map[string]any{"codex_fingerprint_mode": "device"},
+	})
+	expected, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateCredentials(ctx, account.ID, service.MergeCredentials(expected.Credentials, map[string]any{"auth_mode": service.OpenAIAuthModePersonalAccessToken})))
+
+	_, _, err = service.NewOpenAITokenProvider(repo, nil, nil).GetAccessTokenWithSource(ctx, expected)
+	require.EqualError(t, err, "openai access_token expired and refresh_token is missing")
+	current, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, current.IsOpenAIPersonalAccessToken())
+	require.Equal(t, service.StatusActive, current.Status, "the stale OAuth failure must not disable the current PAT account")
+	require.True(t, current.Schedulable)
+	require.Empty(t, current.ErrorMessage)
+}
+
 // This endpoint consumes the real Forward request after persistence, without
 // involving external credentials or an outbox worker.
 type deviceRotationUpstream struct {

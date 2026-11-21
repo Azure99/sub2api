@@ -649,6 +649,7 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 		h.quotaService,
 		h.rateLimitService,
 		h.adminService.GetAccount,
+		result,
 	)
 	resetResponse.Quota = postResult.Quota
 	resetResponse.CacheRefreshed = postResult.CacheRefreshed

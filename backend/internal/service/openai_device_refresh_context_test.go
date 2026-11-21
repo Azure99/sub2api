@@ -4,16 +4,27 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
 
 func TestDeviceRefreshRereadDoesNotConsumeReplacementSourceRT(t *testing.T) {
 	changes := []struct {
-		name  string
-		apply func(*Account)
+		name         string
+		unknownOwner bool
+		apply        func(*Account)
 	}{
+		{
+			name: "unknown_owner", unknownOwner: true,
+			apply: func(account *Account) {
+				account.Credentials["access_token"] = "replacement-at"
+				account.Credentials["refresh_token"] = "replacement-rt"
+			},
+		},
 		{
 			name: "owner",
 			apply: func(account *Account) {
@@ -43,12 +54,21 @@ func TestDeviceRefreshRereadDoesNotConsumeReplacementSourceRT(t *testing.T) {
 			},
 		},
 	}
-	for _, entry := range []string{"coordinator", "manager", "getter"} {
+	for _, entry := range []string{"coordinator", "manager", "getter", "source_getter"} {
 		for _, change := range changes {
 			t.Run(entry+"/"+change.name, func(t *testing.T) {
 				before := deviceRefreshAccount()
+				if change.unknownOwner {
+					// Admin/CRS imports permit credentials without a user or ID token.
+					delete(before.Credentials, "chatgpt_user_id")
+				}
 				current := snapshotOAuthRefreshAccount(before)
 				change.apply(current)
+				if change.unknownOwner {
+					current = adminUpdatedOpenAITestCredentials(t, before, current.Credentials)
+					require.Empty(t, current.GetChatGPTUserID())
+					require.Empty(t, current.GetCredential("id_token"))
+				}
 				expectedRT := current.GetOpenAIRefreshToken()
 				repo := newDeviceRefreshRepo(current)
 				oauth, client, auxiliaryCalls := deviceRefreshModeOAuth(t, repo)
@@ -58,6 +78,7 @@ func TestDeviceRefreshRereadDoesNotConsumeReplacementSourceRT(t *testing.T) {
 
 				returned, err := deviceRefreshModeEntry(context.Background(), entry, oauth, repo, before)
 
+				t.Logf("token_calls=%d auxiliary_calls=%d returned=%v error=%v", client.calls.Load(), auxiliaryCalls.Load(), returned != nil, err)
 				require.Error(t, err, "a changed refresh source requires a fresh account selection")
 				require.Nil(t, returned)
 				require.Zero(t, client.calls.Load(), "the old selection must not consume the replacement source's RT")
@@ -68,8 +89,56 @@ func TestDeviceRefreshRereadDoesNotConsumeReplacementSourceRT(t *testing.T) {
 	}
 }
 
+func TestDeviceRefreshRaceRecoveryRequiresSameSource(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		unknownOwner bool
+		changeOwner  bool
+	}{
+		{name: "confirmed owner rotation"},
+		{name: "unknown owner replacement", unknownOwner: true},
+		{name: "different confirmed owner", changeOwner: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			before := deviceRefreshAccount()
+			if scenario.unknownOwner {
+				delete(before.Credentials, "chatgpt_user_id")
+			}
+			repo := newDeviceRefreshRepo(snapshotOAuthRefreshAccount(before))
+			oauth, client, auxiliaryCalls := deviceRefreshModeOAuth(t, repo)
+			client.refresh = func(context.Context) (*openai.TokenResponse, error) {
+				current := snapshotOAuthRefreshAccount(before)
+				current.Credentials["access_token"] = "replacement-at"
+				current.Credentials["refresh_token"] = "replacement-rt"
+				current.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+				if scenario.changeOwner {
+					current.Credentials["chatgpt_user_id"] = "replacement-user"
+				}
+				current = adminUpdatedOpenAITestCredentials(t, before, current.Credentials)
+				repo.mu.Lock()
+				repo.accountsByID[before.ID] = current
+				repo.mu.Unlock()
+				return nil, errors.New("invalid_grant: old RT was already consumed")
+			}
+
+			result, err := oauth.deviceRefreshAPI.RefreshIfNeeded(context.Background(), before, NewOpenAITokenRefresher(oauth, repo), time.Hour)
+
+			require.EqualValues(t, 1, client.calls.Load())
+			require.Zero(t, auxiliaryCalls.Load())
+			if scenario.unknownOwner || scenario.changeOwner {
+				require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged, "a changed RT alone cannot prove same-owner race recovery")
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, "replacement-at", result.Account.GetOpenAIAccessToken())
+			}
+		})
+	}
+}
+
 func TestDeviceRefreshRereadAcceptsSameOwnerTokenRotation(t *testing.T) {
-	for _, entry := range []string{"coordinator", "manager", "getter"} {
+	for _, entry := range []string{"coordinator", "manager", "getter", "source_getter"} {
 		t.Run(entry, func(t *testing.T) {
 			before := deviceRefreshAccount()
 			current := snapshotOAuthRefreshAccount(before)

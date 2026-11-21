@@ -95,8 +95,8 @@ func TestHandleOpenAIImagesOAuthResponseError_TextFallbackDoesNotCoolAccount(t *
 	require.NotNil(t, upstreamErr)
 	require.Equal(t, "image_generation_unavailable", upstreamErr.Code)
 
-	err := svc.handleOpenAIImagesOAuthResponseError(
-		context.Background(), c, account, "gpt-image-2", "https://upstream.example/v1/responses",
+	err := svc.handleOpenAIImagesOAuthResponseErrorForSource(
+		nil, context.Background(), c, account, "gpt-image-2", "https://upstream.example/v1/responses",
 		&http.Response{StatusCode: http.StatusOK, Header: http.Header{}},
 		OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c), upstreamErr,
 	)
@@ -122,8 +122,8 @@ func TestHandleOpenAIImagesOAuthResponseError_StructuredUnavailableStillCoolsAcc
 		Message:    "image generation tool is not available for this account",
 	}
 
-	_ = svc.handleOpenAIImagesOAuthResponseError(
-		context.Background(), c, account, "gpt-image-2", "https://upstream.example/v1/responses",
+	_ = svc.handleOpenAIImagesOAuthResponseErrorForSource(
+		nil, context.Background(), c, account, "gpt-image-2", "https://upstream.example/v1/responses",
 		&http.Response{StatusCode: http.StatusOK, Header: http.Header{}},
 		OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c), upstreamErr,
 	)

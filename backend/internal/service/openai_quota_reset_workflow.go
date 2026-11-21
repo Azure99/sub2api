@@ -40,14 +40,37 @@ func RunOpenAIQuotaResetPostProcess(
 	quota openAIQuotaResetWorkflowQuota,
 	recoverer openAIQuotaResetWorkflowRecoverer,
 	loadAccount func(context.Context, int64) (*Account, error),
+	resetResult *OpenAIQuotaResetResult,
 ) OpenAIQuotaResetPostProcessResult {
 	result := OpenAIQuotaResetPostProcessResult{}
 	if recoverer == nil {
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
 		return result
 	}
-	if _, err := recoverer.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{InvalidateToken: true}); err != nil {
-		slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error_code", infraerrors.Reason(err))
+	var recoveryErr error
+	if resetResult == nil {
+		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
+		return result
+	}
+	if resetResult.resultSource != nil {
+		conditional, ok := recoverer.(interface {
+			RecoverAccountAfterSuccessfulTestForSource(context.Context, int64, *OpenAIResultSource, AccountRecoveryOptions) (*OpenAIResultRecovery, error)
+		})
+		if !ok {
+			result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
+			return result
+		}
+		recovered, err := conditional.RecoverAccountAfterSuccessfulTestForSource(ctx, accountID, resetResult.resultSource, AccountRecoveryOptions{InvalidateToken: true})
+		recoveryErr = err
+		if err == nil && !recovered.Matched {
+			result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
+			return result
+		}
+	} else {
+		_, recoveryErr = recoverer.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{InvalidateToken: true})
+	}
+	if recoveryErr != nil {
+		slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error_code", infraerrors.Reason(recoveryErr))
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
 		return result
 	}

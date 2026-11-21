@@ -63,7 +63,7 @@ func TestAccountTestServiceSkipsShadow(t *testing.T) {
 	svc := &AccountTestService{accountRepo: repo}
 	c := newShadowTestGinCtx()
 
-	err := svc.TestAccountConnection(c, 200, "", "", "")
+	_, err := svc.TestAccountConnection(c, 200, "", "", "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "resolve spark shadow parent")
 }

@@ -85,9 +85,54 @@ func TestOpenAIReferralHandlerSentSurvivesRefreshFailure(t *testing.T) {
 	require.Equal(t, "friend@example.com", body.Data.Email)
 	require.True(t, body.Data.RefreshFailed)
 	require.True(t, body.Data.CachePersisted)
-	require.Nil(t, stub.cached, "stale remaining count must be invalidated")
+	require.NotNil(t, stub.cached, "the completed send must provide its source for stale snapshot invalidation")
 	require.True(t, stub.input.Confirmed)
 	require.Equal(t, 1, stub.sends)
+}
+
+func TestOpenAIReferralHandlerCachesFailedAttemptWithoutReturningIt(t *testing.T) {
+	failedAttempt := &service.OpenAIReferralEligibility{}
+	stub := &referralHandlerStub{eligibility: failedAttempt, queryErr: errors.New("upstream unavailable")}
+	rec := referralHandlerRequest(t, stub, "/100/referrals/invite", `{"email":"friend@example.com","program_id":"codex_referral_consumer","confirmed":true}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data openAIReferralSendResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.True(t, body.Data.Sent)
+	require.True(t, body.Data.RefreshFailed)
+	require.True(t, body.Data.CachePersisted)
+	require.Nil(t, body.Data.Eligibility)
+	require.Same(t, failedAttempt, stub.cached, "the failed attempt must reach conditional cache invalidation")
+}
+
+func TestScopedAdminReferralSnapshotProjection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	capacity := 3
+	eligibility := &service.OpenAIReferralEligibility{
+		ShouldShow: true, RemainingSendCapacity: &capacity, AvailableInvites: &capacity,
+		Title: "PRIVATE_TEXT", Description: "PRIVATE_TEXT", Rules: []string{"PRIVATE_TEXT"},
+		Grants: []service.OpenAIReferralGrant{{Recipient: "PRIVATE_RECIPIENT"}},
+	}
+	stub := &referralHandlerStub{eligibility: eligibility}
+	accounts := &scopedStatisticsAccounts{accounts: map[int64]*service.Account{
+		1: {ID: 1, Platform: "openai", Type: "oauth", GroupIDs: []int64{1}},
+	}}
+	h := &OpenAIOAuthHandler{adminService: accounts, referralService: stub}
+	router := gin.New()
+	router.Use(func(c *gin.Context) { statisticsContext(c, "openai.referrals.read") })
+	router.POST("/:id/referrals/refresh", h.RefreshReferrals)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/1/referrals/refresh", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotContains(t, rec.Body.String(), "PRIVATE")
+	require.Contains(t, rec.Body.String(), `"available_invites":3`)
+	require.NotNil(t, stub.cached)
+	require.Empty(t, stub.cached.Title)
+	require.Empty(t, stub.cached.Description)
+	require.Nil(t, stub.cached.Rules)
+	require.Nil(t, stub.cached.Grants)
+	require.Equal(t, "PRIVATE_TEXT", eligibility.Title, "restricting the DTO must not mutate the query result")
 }
 
 func TestOpenAIReferralHandlerRejectsInvalidInput(t *testing.T) {
@@ -113,7 +158,7 @@ func TestOpenAIReferralHandlerInvalidatesCacheAfterRefreshDeadline(t *testing.T)
 				deadline, ok := ctx.Deadline()
 				require.True(t, ok)
 				require.Equal(t, 3*time.Second, time.Until(deadline))
-				require.Nil(t, e, "expired count must be cleared")
+				require.NotNil(t, e, "the completed send must provide its source after the refresh deadline")
 				cached = true
 				return nil
 			},

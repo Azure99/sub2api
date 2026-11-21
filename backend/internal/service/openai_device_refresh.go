@@ -166,7 +166,7 @@ func (s *OpenAIOAuthService) RefreshDeviceAccount(ctx context.Context, account *
 		transactional := dbent.TxFromContext(ctx) != nil
 		AfterAccountCommit(ctx, func(committed context.Context) {
 			if transactional {
-				latest, readErr := s.deviceRefreshAPI.loadDurableAccountAfterPersist(committed, OpenAITokenCacheKey(returned), returned.ID)
+				latest, readErr := s.deviceRefreshAPI.loadDurableAccountAfterPersist(committed, OpenAITokenCacheKey(returned), returned.ID, result.DeviceRefreshSource)
 				if held != nil {
 					held.release()
 				}
@@ -187,11 +187,11 @@ func (s *OpenAIOAuthService) RefreshDeviceAccount(ctx context.Context, account *
 	return result.Account, nil
 }
 
-// A provider returns only a token; Forward keeps its original account snapshot.
-// A recovered token must therefore still belong to that snapshot's owner and
-// egress configuration. A new owner requires a fresh account selection.
+// Refresh may adopt rotated credentials for a confirmed owner on the same proxy.
+// Without a confirmed owner, the original credential tuple must still match.
 func sameOpenAIDeviceRefreshContext(before, after *Account) bool {
-	return after != nil && after.IsOpenAIDeviceRefresh() && sameOpenAIRefreshOwnerAndProxy(before, after)
+	return after != nil && after.IsOpenAIDeviceRefresh() && sameOpenAIRefreshOwnerAndProxy(before, after) &&
+		matchOpenAIResultOwnerFact(before, after)
 }
 
 // Refresh ownership includes the authentication mode and proxy used by the caller.
@@ -309,7 +309,7 @@ func (s *OpenAIOAuthService) finishDeviceRefresh(ctx context.Context, source, kn
 		slog.Warn("openai_refresh_metadata_deadline", "account_id", source.ID, "error", ctx.Err())
 	}
 	// The row may have been reauthorized while metadata was in flight.
-	latest, readErr := s.deviceRefreshAPI.loadDurableAccountAfterPersist(ctx, OpenAITokenCacheKey(source), source.ID)
+	latest, readErr := s.deviceRefreshAPI.loadDurableAccountAfterMetadata(ctx, source.ID)
 	if readErr != nil || latest == nil {
 		slog.Warn("openai_refresh_metadata_reread_failed", "account_id", source.ID, "error", readErr)
 		return knownLatest
@@ -319,12 +319,16 @@ func (s *OpenAIOAuthService) finishDeviceRefresh(ctx context.Context, source, kn
 
 // Device metadata/privacy work runs once in finishDeviceRefresh. Keep the
 // existing cooldown cleanup, but never clear a replacement owner's state.
-func (s *TokenRefreshService) postDeviceRefreshActions(ctx context.Context, account *Account) {
+func (s *TokenRefreshService) postDeviceRefreshActions(ctx context.Context, account, cleanupSource *Account) {
 	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
 		repository, ok := s.accountRepo.(openAIDeviceRefreshStateRepository)
 		if !ok {
 			slog.Error("openai_refresh_cooldown_repository_missing", "account_id", account.ID)
 			return
+		}
+		var clearRuntime func()
+		if scoped, ok := s.runtimeBlocker.(interface{ PrepareOpenAIRefreshSchedulingClear(*Account) func() }); ok {
+			clearRuntime = scoped.PrepareOpenAIRefreshSchedulingClear(account)
 		}
 		applied, err := repository.ClearOpenAIDeviceRefreshCooldownIfUnchanged(ctx, account)
 		if err != nil {
@@ -332,7 +336,11 @@ func (s *TokenRefreshService) postDeviceRefreshActions(ctx context.Context, acco
 			return
 		}
 		if applied {
-			s.notifyAccountSchedulingBlockCleared(account.ID)
+			if clearRuntime != nil {
+				clearRuntime()
+			} else {
+				s.notifyAccountSchedulingBlockCleared(account.ID)
+			}
 			if s.tempUnschedCache != nil {
 				if err := s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID); err != nil {
 					slog.Warn("openai_refresh_cooldown_cache_clear_failed", "account_id", account.ID, "error", err)
@@ -340,5 +348,5 @@ func (s *TokenRefreshService) postDeviceRefreshActions(ctx context.Context, acco
 			}
 		}
 	}
-	s.postRefreshStateSync(ctx, account)
+	s.postRefreshStateSync(ctx, account, cleanupSource)
 }

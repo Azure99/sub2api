@@ -47,3 +47,8 @@ func (c *geminiTokenCache) ReleaseRefreshLock(ctx context.Context, cacheKey stri
 	key := fmt.Sprintf("%s%s", oauthRefreshLockKeyPrefix, cacheKey)
 	return c.rdb.Del(ctx, key).Err()
 }
+
+// DeleteAccessTokenIfEqual leaves a newer published bearer intact.
+func (c *geminiTokenCache) DeleteAccessTokenIfEqual(ctx context.Context, cacheKey, token string) error {
+	return c.rdb.Eval(ctx, `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`, []string{oauthTokenKeyPrefix + cacheKey}, token).Err()
+}

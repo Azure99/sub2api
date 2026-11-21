@@ -127,7 +127,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && !passthroughEnabled {
 		identitySource = snapshotOAuthRefreshAccount(identitySource)
 		c.Set(codexAccountIdentitySourceContextKey, identitySource)
-		ctx = withOpenAIShadowAttemptCredentials(ctx, account, identitySource)
+		ctx = withOpenAIAttemptCredentials(ctx, account, identitySource)
 	}
 	compactPath := isOpenAIResponsesCompactPath(c)
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
@@ -840,10 +840,20 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
 	}
-	// Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	// Only ordinary HTTP results use the explicit source contract.
+	var token string
+	var actualSource *OpenAIResultSource
+	if wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE {
+		token, actualSource, err = s.getOpenAIResultToken(ctx, account)
+	} else {
+		token, _, err = s.GetAccessToken(ctx, account)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if actualSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, actualSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, actualSource.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
@@ -1143,7 +1153,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	finishHTTPInvalidEncryptedContent := func(resp *http.Response, signal *openAIInvalidEncryptedContentSignal) (*OpenAIForwardResult, error) {
 		errorResp, _ := openAIStreamErrorResponse(resp, signal.payload)
-		return s.handleErrorResponse(ctx, errorResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+		return s.handleErrorResponseForSource(ctx, actualSource, errorResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 	}
 	for {
 		if preserveNativeInput && compactModelFallbackRetried && originalVerbosity != "" {
@@ -1209,7 +1219,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
-			return nil, s.newOpenAIFirstOutputTimeoutError(
+			return nil, s.newOpenAIFirstOutputTimeoutErrorForSource(
+				actualSource,
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffortValue,
 				firstOutputTimeout, "response_headers", nil,
@@ -1225,7 +1236,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 			// a failover so the handler switches to a healthy account, and temporarily
 			// unschedule the account on durable faults (e.g. rejected proxy credentials).
-			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+			return nil, s.handleOpenAIUpstreamTransportErrorForSource(ctx, actualSource, c, account, err, false)
 		}
 		if headerGuard != nil {
 			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
@@ -1309,18 +1320,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					Detail:             upstreamDetail,
 				})
 
-				shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, respBody, upstreamModel)
-				return nil, s.newOpenAIAccountFailoverError(
-					account,
+				shouldDisable := s.handleFailoverSideEffectsForSource(ctx, actualSource, resp, account, respBody, upstreamModel)
+				return nil, s.newOpenAIAccountFailoverErrorWithSource(
+					actualSource, account,
 					resp.StatusCode,
-					resp.Header,
+					resp.Header, resp.Header,
 					respBody,
 					upstreamMsg,
 					shouldDisable,
 					!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 				)
 			}
-			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+			return s.handleErrorResponseForSource(ctx, actualSource, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
 		defer func() { _ = resp.Body.Close() }()
 
@@ -1344,7 +1355,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		searchCount := 0
 		var imageOutputSizes []string
 		if reqStream {
-			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
+			streamResult, err := s.handleStreamingResponseWithReasoningForSource(actualSource, ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
 				if streamResult != nil && streamResult.invalidEncryptedContent != nil {
 					canRetry := !openAIStreamClientOutputStarted(c, false)
@@ -1386,13 +1397,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 							Kind:               "failover",
 							Message:            signal.message,
 						})
-						shouldDisable := s.handleFailoverSideEffects(ctx, compactResp, account, compactBody, upstreamModel)
-						return nil, s.newOpenAIAccountFailoverError(
-							account, compactResp.StatusCode, compactResp.Header, compactBody, signal.message, shouldDisable,
+						shouldDisable := s.handleFailoverSideEffectsForSource(ctx, actualSource, compactResp, account, compactBody, upstreamModel)
+						return nil, s.newOpenAIAccountFailoverErrorWithSource(
+							actualSource, account, compactResp.StatusCode, compactResp.Header, compactResp.Header, compactBody, signal.message, shouldDisable,
 							!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(compactResp.StatusCode) || isOpenAITransientProcessingError(compactResp.StatusCode, signal.message, compactBody)),
 						)
 					}
-					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+					return s.handleErrorResponseForSource(ctx, actualSource, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
 				return nil, err
 			}
@@ -1403,7 +1414,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = streamResult.imageOutputSizes
 			searchCount = streamResult.searchCount
 		} else {
-			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			nonStreamResult, err := s.handleNonStreamingResponseForSource(actualSource, ctx, resp, c, account, originalModel, upstreamModel)
 			if err != nil {
 				if signal, ok := err.(*openAIInvalidEncryptedContentSignal); ok {
 					if retry, recoveryErr := recoverHTTPInvalidEncryptedContent(true); recoveryErr != nil {
@@ -1441,7 +1452,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+				s.updateCodexUsageSnapshotForSource(ctx, actualSource, account.ID, snapshot)
 			}
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
@@ -1452,6 +1463,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 
 		forwardResult := &OpenAIForwardResult{
+			ResultSource:                  actualSource,
 			RequestID:                     resp.Header.Get("x-request-id"),
 			UpstreamHeaders:               resp.Header,
 			ResponseID:                    responseID,

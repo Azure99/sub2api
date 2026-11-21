@@ -24,7 +24,10 @@ func (s *OpenAIGatewayService) usesOpenAIHTTPDeviceTurnState(ctx context.Context
 		account.IsOpenAIPassthroughEnabled() || GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
 		return false
 	}
-	credential := openAICodexTurnStateCredential(c, account)
+	credential := openAIAttemptCredentials(ctx, account)
+	if credential == nil {
+		credential = openAICodexTurnStateCredential(c, account)
+	}
 	return !credential.IsOpenAIAgentIdentity()
 }
 
@@ -36,11 +39,16 @@ type openAICodexTurnStateOrigin struct {
 	expiresAt time.Time
 }
 
-// Shadows retain their local device boundary while reading the resolved owner.
+// Use the already captured identity source, including at response commitment
+// where c.Request.Context may not carry the forwarding attempt's credentials.
 func openAICodexTurnStateCredential(c *gin.Context, account *Account) *Account {
-	if account.IsShadow() && c != nil {
+	if c != nil {
+		credentialID := account.ID
+		if account.IsShadow() {
+			credentialID = *account.ParentAccountID
+		}
 		if value, ok := c.Get(codexAccountIdentitySourceContextKey); ok {
-			if source, ok := value.(*Account); ok && source != nil {
+			if source, ok := value.(*Account); ok && source != nil && source.ID == credentialID {
 				account = source
 			}
 		}

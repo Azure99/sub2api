@@ -30,23 +30,32 @@ func (r *shadowAttemptRepository) GetByID(context.Context, int64) (*Account, err
 
 func TestDeviceShadowAttemptKeepsAuthenticationAndReplayOwnerTogether(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		parentMode  string
-		cachedToken string
-		cacheHit    bool
-		replacement bool
-		rotate      bool
+		name         string
+		parentMode   string
+		cachedToken  string
+		cacheHit     bool
+		replacement  bool
+		rotate       bool
+		unknownOwner bool
+		parentPAT    bool
+		changeMode   bool
 	}{
 		{name: "replacement without token cache", replacement: true},
 		{name: "replacement on token cache hit", replacement: true, cacheHit: true},
 		{name: "same owner token rotation", rotate: true},
 		{name: "same owner token cache hit", cacheHit: true},
 		{name: "stale owner token cache", cachedToken: "previous-owner-at"},
+		{name: "unknown owner replacement on cache hit", unknownOwner: true, replacement: true, cacheHit: true},
+		{name: "unknown owner replacement on version read", unknownOwner: true, replacement: true, cachedToken: "stale-at"},
+		{name: "OAuth to PAT on cache hit", changeMode: true, cacheHit: true},
+		{name: "PAT to OAuth on cache hit", parentPAT: true, changeMode: true, cacheHit: true},
+		{name: "same PAT mode on cache hit", parentPAT: true, cacheHit: true},
 		{name: "parent off replacement without token cache", parentMode: "off", replacement: true},
 		{name: "parent off replacement on token cache hit", parentMode: "off", replacement: true, cacheHit: true},
 		{name: "parent off same owner token rotation", parentMode: "off", rotate: true},
 		{name: "parent off same owner token cache hit", parentMode: "off", cacheHit: true},
 		{name: "parent off stale owner token cache", parentMode: "off", cachedToken: "previous-owner-at"},
+		{name: "parent off unknown replacement on version read", parentMode: "off", unknownOwner: true, replacement: true, cachedToken: "stale-at"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			parent := deviceRefreshAccount()
@@ -54,13 +63,35 @@ func TestDeviceShadowAttemptKeepsAuthenticationAndReplayOwnerTogether(t *testing
 				parent.Extra[codexFingerprintModeExtraKey] = test.parentMode
 			}
 			parent.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+			if test.unknownOwner {
+				delete(parent.Credentials, "chatgpt_user_id")
+			}
+			if test.parentPAT {
+				// Generic management accepts this future expiry on PAT credentials.
+				parent.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+			}
 			current := snapshotOAuthRefreshAccount(parent)
 			if test.replacement {
-				current.Credentials["chatgpt_account_id"] = "owner-B"
-				current.Credentials["chatgpt_user_id"] = "user-B"
+				if !test.unknownOwner {
+					current.Credentials["chatgpt_account_id"] = "owner-B"
+					current.Credentials["chatgpt_user_id"] = "user-B"
+				}
 				current.Credentials["access_token"] = "owner-B-at"
+				current.Credentials["refresh_token"] = "owner-B-rt"
 			} else if test.rotate {
 				current.Credentials["access_token"] = "rotated-owner-A-at"
+			}
+			if test.changeMode {
+				if test.parentPAT {
+					delete(current.Credentials, "auth_mode")
+				} else {
+					current.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+				}
+			} else if test.parentPAT {
+				current.Credentials["auth_mode"] = "  PeRsOnAl_AcCeSs_ToKeN  "
+			}
+			if test.changeMode || test.unknownOwner || test.parentPAT {
+				current = adminUpdatedOpenAITestCredentials(t, parent, current.Credentials)
 			}
 			repo := &shadowAttemptRepository{first: parent, current: current}
 			shadow := &Account{ID: 932, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
@@ -90,9 +121,11 @@ func TestDeviceShadowAttemptKeepsAuthenticationAndReplayOwnerTogether(t *testing
 
 			_, err := svc.Forward(context.Background(), c, shadow,
 				[]byte(`{"model":"gpt-6-sol","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]}`))
-			if test.replacement {
+			if test.replacement || test.changeMode {
+				t.Logf("parent_reads=%d upstream_sent=%v error=%v", repo.reads, upstream.lastReq != nil, err)
+				require.GreaterOrEqual(t, repo.reads, 2, "the changed parent must have been read")
 				require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged)
-				require.Nil(t, upstream.lastReq, "a replacement owner must be rejected before any upstream send")
+				require.Nil(t, upstream.lastReq, "a changed credential source must be rejected before any upstream send")
 				return
 			}
 			require.NoError(t, err)
@@ -140,7 +173,7 @@ func TestDeviceShadowParentOffTokenReturnsKeepAttemptSource(t *testing.T) {
 				}
 				shadow := &Account{ID: 932, ParentAccountID: &original.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 					Extra: map[string]any{codexFingerprintModeExtraKey: "device"}}
-				ctx := withOpenAIShadowAttemptCredentials(context.Background(), shadow, original)
+				ctx := withOpenAIAttemptCredentials(context.Background(), shadow, original)
 				token, err := provider.GetAccessToken(ctx, original)
 				if replacement {
 					require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged)
@@ -166,16 +199,23 @@ func TestDeviceAlphaSearchShadowAttemptKeepsAuthenticationTogether(t *testing.T)
 			cacheHit    bool
 			replacement bool
 			rotate      bool
+			parentPAT   bool
+			changeMode  bool
 		}{
 			{name: "stable warm cache", cacheHit: true},
 			{name: "replacement warm cache", cacheHit: true, replacement: true},
 			{name: "replacement cold cache", replacement: true},
 			{name: "same owner rotation", rotate: true},
+			{name: "OAuth to PAT warm cache", cacheHit: true, changeMode: true},
+			{name: "PAT to OAuth warm cache", cacheHit: true, parentPAT: true, changeMode: true},
 		} {
 			t.Run(parentMode+"/"+test.name, func(t *testing.T) {
 				parent := deviceRefreshAccount()
 				parent.Extra[codexFingerprintModeExtraKey] = parentMode
 				parent.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+				if test.parentPAT {
+					parent.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+				}
 				current := snapshotOAuthRefreshAccount(parent)
 				if test.replacement {
 					current.Credentials["chatgpt_account_id"] = "owner-B"
@@ -183,6 +223,14 @@ func TestDeviceAlphaSearchShadowAttemptKeepsAuthenticationTogether(t *testing.T)
 					current.Credentials["access_token"] = "owner-B-at"
 				} else if test.rotate {
 					current.Credentials["access_token"] = "rotated-owner-A-at"
+				}
+				if test.changeMode {
+					if test.parentPAT {
+						delete(current.Credentials, "auth_mode")
+					} else {
+						current.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+					}
+					current = adminUpdatedOpenAITestCredentials(t, parent, current.Credentials)
 				}
 				repo := &shadowAttemptRepository{first: parent, current: current}
 				shadow := &Account{ID: 932, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
@@ -198,11 +246,13 @@ func TestDeviceAlphaSearchShadowAttemptKeepsAuthenticationTogether(t *testing.T)
 				c.Request.URL.Path = "/v1/alpha/search"
 				c.Request.Header.Set("User-Agent", "codex_cli_rs/0.170.0")
 				c.Request.Header.Set("Originator", "codex_cli_rs")
-				_, err := svc.ForwardAlphaSearch(context.Background(), c, shadow,
+				_, _, err := svc.ForwardAlphaSearch(context.Background(), c, shadow,
 					[]byte(`{"model":"gpt-6-sol","commands":{"search_query":[{"q":"test query"}]}}`))
-				if test.replacement {
+				if test.replacement || test.changeMode {
+					t.Logf("parent_reads=%d upstream_sent=%v error=%v", repo.reads, upstream.lastReq != nil, err)
+					require.GreaterOrEqual(t, repo.reads, 2, "the changed parent must have been read")
 					require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged)
-					require.Nil(t, upstream.lastReq, "a replacement owner must be rejected before alpha/search sends")
+					require.Nil(t, upstream.lastReq, "a changed credential source must be rejected before alpha/search sends")
 					return
 				}
 				require.NoError(t, err)

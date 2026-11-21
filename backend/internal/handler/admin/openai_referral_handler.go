@@ -92,8 +92,9 @@ func (h *OpenAIOAuthHandler) SendReferralInvite(c *gin.Context) {
 	refreshCtx, cancelRefresh := context.WithTimeout(baseCtx, 8*time.Second)
 	eligibility, refreshErr := h.referralService.QueryReferralEligibility(refreshCtx, id)
 	cancelRefresh()
-	if refreshErr != nil {
-		eligibility = nil
+	refreshFailed := refreshErr != nil || eligibility == nil
+	if eligibility == nil {
+		eligibility = result.SnapshotInvalidation()
 	}
 	// Refresh may exhaust its entire deadline. Give persistence (including
 	// invalidating a stale snapshot) a fresh, independent deadline.
@@ -102,12 +103,12 @@ func (h *OpenAIOAuthHandler) SendReferralInvite(c *gin.Context) {
 	eligibility = h.scopedReferralDTO(c, eligibility)
 	cacheErr := h.referralService.CacheReferralSnapshot(cacheCtx, id, eligibility)
 	responseEligibility := eligibility
-	if !h.scopedOpenAIHasPermission(c, id, "openai.referrals.read", true) {
+	if refreshFailed || !h.scopedOpenAIHasPermission(c, id, "openai.referrals.read", true) {
 		responseEligibility = nil
 	}
 	response.Success(c, openAIReferralSendResponse{
 		OpenAIReferralSendResult:      *result,
 		openAIReferralRefreshResponse: openAIReferralRefreshResponse{Eligibility: responseEligibility, CachePersisted: cacheErr == nil},
-		RefreshFailed:                 eligibility == nil,
+		RefreshFailed:                 refreshFailed,
 	})
 }

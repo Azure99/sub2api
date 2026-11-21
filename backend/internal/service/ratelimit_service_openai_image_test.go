@@ -33,7 +33,7 @@ func TestRateLimitService_HandleOpenAIImageRateLimit_ParsesTryAgainCooldown(t *t
 	body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min. Please try again in 2s."}}`)
 
 	before := time.Now()
-	handled := svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body)
+	handled := svc.handleOpenAIImageRateLimitForSource(context.Background(), nil, account, http.StatusTooManyRequests, http.Header{}, body)
 
 	require.True(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1)
@@ -51,7 +51,7 @@ func TestRateLimitService_HandleOpenAIImageRateLimit_DefaultsToOneMinute(t *test
 	body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min."}}`)
 
 	before := time.Now()
-	handled := svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body)
+	handled := svc.handleOpenAIImageRateLimitForSource(context.Background(), nil, account, http.StatusTooManyRequests, http.Header{}, body)
 
 	require.True(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1)
@@ -234,7 +234,7 @@ func TestOpenAIGatewayService_CoolOpenAIImagesOAuthToolUsesConfiguredCooldown(t 
 	}
 
 	before := time.Now()
-	svc.coolOpenAIImagesOAuthTool(context.Background(), &Account{ID: 206, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
+	svc.coolOpenAIImagesOAuthToolForSource(nil, context.Background(), &Account{ID: 206, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
 
 	require.Len(t, accountRepo.modelRateLimitCalls, 1)
 	require.WithinDuration(t, before.Add(7*time.Minute), accountRepo.modelRateLimitCalls[0].resetAt, time.Second)
@@ -307,7 +307,7 @@ func TestRateLimitServiceHandleOpenAIImageCapabilityLoss_IgnoresGenericBadReques
 	account := &Account{ID: 207, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	body := []byte(`{"error":{"message":"Invalid type for input[0].arguments"}}`)
 
-	handled := svc.HandleOpenAIImageCapabilityLoss(context.Background(), account, http.StatusBadRequest, body)
+	handled := svc.handleOpenAIImageCapabilityLossForSource(context.Background(), nil, account, http.StatusBadRequest, body)
 
 	require.False(t, handled)
 	require.Empty(t, repo.modelRateLimitCalls)
@@ -321,7 +321,7 @@ func TestRateLimitServiceHandleOpenAIImageCapabilityLoss_RespectsPlatformAndErro
 		svc := &RateLimitService{accountRepo: repo}
 		account := &Account{ID: 208, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
 
-		handled := svc.HandleOpenAIImageCapabilityLoss(context.Background(), account, http.StatusBadRequest, body)
+		handled := svc.handleOpenAIImageCapabilityLossForSource(context.Background(), nil, account, http.StatusBadRequest, body)
 
 		require.False(t, handled)
 		require.Empty(t, repo.modelRateLimitCalls)
@@ -341,7 +341,7 @@ func TestRateLimitServiceHandleOpenAIImageCapabilityLoss_RespectsPlatformAndErro
 		}
 
 		require.False(t, account.ShouldHandleErrorCode(http.StatusBadRequest))
-		handled := svc.HandleOpenAIImageCapabilityLoss(context.Background(), account, http.StatusBadRequest, body)
+		handled := svc.handleOpenAIImageCapabilityLossForSource(context.Background(), nil, account, http.StatusBadRequest, body)
 
 		require.False(t, handled)
 		require.Empty(t, repo.modelRateLimitCalls)

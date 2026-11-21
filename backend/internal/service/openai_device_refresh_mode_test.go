@@ -20,7 +20,7 @@ import (
 // These entry points receive a previously selected account. A row reread must
 // not let that selection consume credentials belonging to another auth mode.
 func TestDeviceRefreshRereadDoesNotConsumeReplacementModeRT(t *testing.T) {
-	for _, entry := range []string{"coordinator", "manager", "getter"} {
+	for _, entry := range []string{"coordinator", "manager", "getter", "source_getter"} {
 		for _, rotated := range []bool{false, true} {
 			name := entry + "/same_rt"
 			if rotated {
@@ -48,7 +48,7 @@ func TestDeviceRefreshRereadDoesNotConsumeReplacementModeRT(t *testing.T) {
 }
 
 func TestDeviceRefreshDoesNotReturnReplacementModeAfterPersist(t *testing.T) {
-	for _, entry := range []string{"manager", "getter"} {
+	for _, entry := range []string{"manager", "getter", "source_getter"} {
 		t.Run(entry, func(t *testing.T) {
 			before := deviceRefreshAccount()
 			repo := newDeviceRefreshRepo(snapshotOAuthRefreshAccount(before))
@@ -67,7 +67,7 @@ func TestDeviceRefreshDoesNotReturnReplacementModeAfterPersist(t *testing.T) {
 }
 
 func TestDeviceRefreshRaceRecoveryRejectsReplacementMode(t *testing.T) {
-	for _, entry := range []string{"coordinator", "manager", "getter"} {
+	for _, entry := range []string{"coordinator", "manager", "getter", "source_getter"} {
 		t.Run(entry, func(t *testing.T) {
 			before := deviceRefreshAccount()
 			repo := newDeviceRefreshRepo(snapshotOAuthRefreshAccount(before))
@@ -93,7 +93,7 @@ func TestDeviceRefreshRaceRecoveryRejectsReplacementMode(t *testing.T) {
 }
 
 func TestDeviceRefreshPreservesUnchangedAgentIdentityCapability(t *testing.T) {
-	for _, entry := range []string{"coordinator", "manager", "getter"} {
+	for _, entry := range []string{"coordinator", "manager", "getter", "source_getter"} {
 		t.Run(entry, func(t *testing.T) {
 			before := deviceRefreshAccount()
 			before.Credentials["auth_mode"] = "  AgEnTiDeNtItY  "
@@ -168,15 +168,19 @@ func deviceRefreshModeEntry(ctx context.Context, entry string, oauth *OpenAIOAut
 	default:
 		provider := NewOpenAITokenProvider(repo, nil, oauth)
 		provider.SetRefreshAPI(oauth.deviceRefreshAPI, NewOpenAITokenRefresher(oauth, repo))
-		token, err := provider.GetAccessToken(ctx, account)
-		if err != nil {
-			return nil, err
+		if entry == "getter" {
+			token, err := provider.GetAccessToken(ctx, account)
+			if err != nil {
+				return nil, err
+			}
+			current, err := repo.GetByID(ctx, account.ID)
+			if err == nil {
+				current.Credentials["access_token"] = token
+			}
+			return current, err
 		}
-		current, err := repo.GetByID(ctx, account.ID)
-		if err == nil {
-			current.Credentials["access_token"] = token
-		}
-		return current, err
+		_, source, err := provider.GetAccessTokenWithSource(ctx, account)
+		return source, err
 	}
 }
 

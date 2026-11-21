@@ -134,15 +134,14 @@ func TestAnthropicBufferedResponsesReadErrorKeepsExistingBehavior(t *testing.T) 
 		Body:       &openAICompatBufferedReadErrorCloser{err: io.ErrUnexpectedEOF},
 	}
 
-	result, err := (&OpenAIGatewayService{}).handleAnthropicBufferedStreamingResponse(
+	result, err := (&OpenAIGatewayService{}).handleAnthropicBufferedStreamingResponseForSource(nil,
 		resp,
 		c,
 		&Account{ID: 40, Name: "openai-oauth", Platform: PlatformOpenAI},
 		"gpt-5.6-sol",
 		"gpt-5.6-sol",
 		"gpt-5.6-sol",
-		time.Now(),
-	)
+		time.Now())
 
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Equal(t, io.ErrUnexpectedEOF, err, "Messages 路径必须保持原始读取错误，不引入 Chat failover 包装")

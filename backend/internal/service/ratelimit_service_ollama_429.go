@@ -44,7 +44,7 @@ type ollamaCloudUsageRateLimitSetterIfGeneration interface {
 }
 
 // SetOllamaCloudUsageProbeScheduler injects the optional probe scheduler. When
-// nil, handle429 still cools the account and announces runtime scheduling; only
+// nil, handle429ForSource still cools the account and announces runtime scheduling; only
 // the async probe is skipped. Wire calls this once at startup.
 func (s *RateLimitService) SetOllamaCloudUsageProbeScheduler(scheduler ollamaCloudUsageProbeScheduler) {
 	s.ollamaCloudUsageProbe = scheduler

@@ -35,6 +35,23 @@ type OpenAIReferralEligibility struct {
 	ProgramID                    string                `json:"program_id"`
 	AvailableInvites             *int                  `json:"available_invites"`
 	FetchedAt                    int64                 `json:"fetched_at"`
+	resultSource                 *OpenAIResultSource
+	invalidateSnapshot           bool
+}
+
+func (e *OpenAIReferralEligibility) RestrictedDTO() *OpenAIReferralEligibility {
+	return &OpenAIReferralEligibility{
+		ShouldShow:                   e.ShouldShow,
+		RemainingSendCapacity:        e.RemainingSendCapacity,
+		RemainingRewardCapacity:      e.RemainingRewardCapacity,
+		RequiresExplicitConfirmation: e.RequiresExplicitConfirmation,
+		OfferID:                      e.OfferID,
+		ProgramID:                    e.ProgramID,
+		AvailableInvites:             e.AvailableInvites,
+		FetchedAt:                    e.FetchedAt,
+		resultSource:                 e.resultSource,
+		invalidateSnapshot:           e.invalidateSnapshot,
+	}
 }
 
 // referralCapacity follows the desktop's send/reward capacity constraints.
@@ -106,19 +123,19 @@ func referralProgram(a *Account) string {
 	}
 }
 
-func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64, program string) (OpenAIReferralCall, error) {
+func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64, program string) (OpenAIReferralCall, *OpenAIResultSource, error) {
 	if s.referralClient == nil {
-		return OpenAIReferralCall{}, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_REFERRAL_NOT_CONFIGURED", "referral service is unavailable")
+		return OpenAIReferralCall{}, nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_REFERRAL_NOT_CONFIGURED", "referral service is unavailable")
 	}
-	token, accountID, proxy, fedRAMP, err := s.prepareUpstreamCall(ctx, id)
+	token, accountID, proxy, fedRAMP, source, err := s.prepareUpstreamCallForSource(ctx, id)
 	if err != nil {
-		return OpenAIReferralCall{}, err
+		return OpenAIReferralCall{}, nil, err
 	}
-	headers, _, err := s.buildCodexQuotaHeaders(ctx, id, token, accountID, fedRAMP, false)
+	headers, _, err := s.buildCodexQuotaHeaders(ctx, source, id, token, accountID, fedRAMP, false)
 	if err != nil {
-		return OpenAIReferralCall{}, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
+		return OpenAIReferralCall{}, nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
 	}
-	return OpenAIReferralCall{LocalAccountID: id, ProxyURL: proxy, Headers: headers, ProgramID: program}, nil
+	return OpenAIReferralCall{LocalAccountID: id, ProxyURL: proxy, Headers: headers, ProgramID: program}, source, nil
 }
 
 func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id int64) (*OpenAIReferralEligibility, error) {
@@ -130,14 +147,16 @@ func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id in
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	program := referralProgram(account)
-	call, err := s.referralCall(callCtx, id, program)
+	call, source, err := s.referralCall(callCtx, id, program)
 	if err != nil {
 		return nil, err
 	}
 	result, err := s.referralClient.QueryEligibility(callCtx, call)
 	if err != nil {
-		return nil, err
+		// Keep the attempted source so a failed refresh invalidates only its own snapshot.
+		return &OpenAIReferralEligibility{resultSource: source, invalidateSnapshot: true}, err
 	}
+	result.resultSource = source
 	result.ProgramID = program
 	result.AvailableInvites = referralCapacity(result)
 	result.FetchedAt = time.Now().Unix()
@@ -148,7 +167,15 @@ func (s *OpenAIQuotaService) CacheReferralSnapshot(ctx context.Context, id int64
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, id, scopedAccountOperation(ctx, "openai.referrals.read"), true); err != nil {
 		return err
 	}
-	return s.accountRepo.UpdateExtra(ctx, id, map[string]any{openAIReferralSnapshotKey: eligibility})
+	if eligibility == nil {
+		return infraerrors.Conflict("OPENAI_REFERRAL_RESULT_SOURCE_UNAVAILABLE", "the referral query did not produce a source for cache invalidation")
+	}
+	var snapshot any = eligibility
+	if eligibility.invalidateSnapshot {
+		snapshot = nil
+	}
+	_, err := persistOpenAIQuotaResultExtra(ctx, s.accountRepo, eligibility.resultSource, id, map[string]any{openAIReferralSnapshotKey: snapshot})
+	return err
 }
 
 type OpenAIReferralSendRequest struct {
@@ -158,8 +185,14 @@ type OpenAIReferralSendRequest struct {
 }
 
 type OpenAIReferralSendResult struct {
-	Email string `json:"email"`
-	Sent  bool   `json:"sent"`
+	Email        string `json:"email"`
+	Sent         bool   `json:"sent"`
+	resultSource *OpenAIResultSource
+}
+
+// SnapshotInvalidation retains the completed send's source when a follow-up query cannot begin.
+func (r *OpenAIReferralSendResult) SnapshotInvalidation() *OpenAIReferralEligibility {
+	return &OpenAIReferralEligibility{resultSource: r.resultSource, invalidateSnapshot: true}
 }
 
 func (s *OpenAIQuotaService) SendReferralInvite(ctx context.Context, id int64, input OpenAIReferralSendRequest) (*OpenAIReferralSendResult, error) {
@@ -189,12 +222,19 @@ func (s *OpenAIQuotaService) SendReferralInvite(ctx context.Context, id int64, i
 	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	call, err := s.referralCall(callCtx, id, eligibility.ProgramID)
+	call, source, err := s.referralCall(callCtx, id, eligibility.ProgramID)
 	if err != nil {
 		return nil, err
+	}
+	eligibilitySource := eligibility.resultSource
+	if eligibilitySource != nil || source != nil {
+		if eligibilitySource == nil || source == nil ||
+			!MatchOpenAIResultSource(eligibilitySource, source.Selected, source.Credential, true) {
+			return nil, infraerrors.Conflict("OPENAI_REFERRAL_SOURCE_CHANGED", "refresh invitation eligibility before sending from changed account credentials")
+		}
 	}
 	if err := s.referralClient.SendInvite(callCtx, call, email); err != nil {
 		return nil, err
 	}
-	return &OpenAIReferralSendResult{Email: email, Sent: true}, nil
+	return &OpenAIReferralSendResult{Email: email, Sent: true, resultSource: source}, nil
 }

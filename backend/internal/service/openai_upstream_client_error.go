@@ -9,7 +9,7 @@ import (
 )
 
 // openAIUpstreamClientErrorFallbackType 是上游没给 error.type 时的兜底值。
-// 与 handleCompatErrorResponse 对 400 的取值保持一致。
+// 与 handleCompatErrorResponseForSource 对 400 的取值保持一致。
 const openAIUpstreamClientErrorFallbackType = "invalid_request_error"
 
 // openAIUpstreamClientErrorFallbackMessage 是上游连 message 都没给时的兜底文案。

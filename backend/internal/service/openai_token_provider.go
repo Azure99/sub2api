@@ -133,26 +133,55 @@ func (p *OpenAITokenProvider) ensureMetrics() {
 
 // GetAccessToken returns a valid access_token.
 func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Account) (string, error) {
+	token, _, err := p.getAccessToken(ctx, account, false)
+	return token, err
+}
+
+// GetAccessTokenWithSource returns the actual bearer snapshot for supported HTTP results.
+func (p *OpenAITokenProvider) GetAccessTokenWithSource(ctx context.Context, account *Account) (string, *Account, error) {
+	return p.getAccessToken(ctx, account, true)
+}
+
+func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Account, bindResultSource bool) (string, *Account, error) {
 	p.ensureMetrics()
 	if account == nil {
-		return "", errors.New("account is nil")
+		return "", nil, errors.New("account is nil")
 	}
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
-		return "", errors.New("not an openai oauth account")
+		return "", nil, errors.New("not an openai oauth account")
 	}
 
 	originalAccount := account
 	device := account.IsOpenAIDeviceRefresh()
-	sourceBound := device
-	if attempt, ok := ctx.Value(openAIShadowAttemptCredentialsKey{}).(openAIShadowCredentials); ok && attempt.parent.ID == account.ID {
-		originalAccount = attempt.parent
+	patSourceBound := bindResultSource && account.GetCodexFingerprintMode() == codexFingerprintDevice && account.IsOpenAIPersonalAccessToken()
+	sourceBound := device || patSourceBound
+	expiryBound := device
+	// Only shadow selections add the parent-source guard. Direct snapshots carry
+	// the refreshed identity to HTTP consumers without changing provider policy.
+	if attempt, ok := ctx.Value(openAIAttemptCredentialsKey{}).(openAICredentialsSnapshot); ok && attempt.selectedID != account.ID && attempt.credential.ID == account.ID {
+		originalAccount = attempt.credential
 		sourceBound = true
+		expiryBound = true
 	}
 	sameSource := func(current *Account) bool {
+		if bindResultSource && (current == nil || current.IsOpenAIAgentIdentity() != originalAccount.IsOpenAIAgentIdentity() ||
+			current.IsOpenAIPersonalAccessToken() != originalAccount.IsOpenAIPersonalAccessToken()) {
+			return false
+		}
+		if patSourceBound && current.GetCodexFingerprintMode() != codexFingerprintDevice {
+			return false
+		}
 		if device {
 			return sameOpenAIDeviceRefreshContext(originalAccount, current)
 		}
-		return current != nil && !current.IsShadow() && current.IsOpenAIOAuth() && sameOpenAIRefreshOwnerAndProxy(originalAccount, current)
+		return current != nil && !current.IsShadow() && current.IsOpenAIOAuth() &&
+			sameOpenAIRefreshOwnerAndProxy(originalAccount, current) && matchOpenAIResultOwnerFact(originalAccount, current)
+	}
+	sourceSnapshot := func(account *Account) *Account {
+		if bindResultSource {
+			return snapshotOAuthRefreshAccount(account)
+		}
+		return nil
 	}
 	cacheKey := OpenAITokenCacheKey(account)
 
@@ -160,9 +189,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
 			expiresAt := originalAccount.GetCredentialAsTime("expires_at")
-			if !sourceBound || (token == originalAccount.GetOpenAIAccessToken() && expiresAt != nil && time.Until(*expiresAt) > openAITokenRefreshSkew) {
+			if !sourceBound || (token == originalAccount.GetOpenAIAccessToken() && (!expiryBound || (expiresAt != nil && time.Until(*expiresAt) > openAITokenRefreshSkew))) {
 				slog.Debug("openai_token_cache_hit", "account_id", account.ID)
-				return token, nil
+				return token, sourceSnapshot(account), nil
 			}
 		} else if err != nil {
 			slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
@@ -179,8 +208,8 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			const reason = "openai access_token expired and refresh_token is missing"
 			// 永久故障：缺失 refresh_token 时账号无法自愈，必须立即从调度池剔除，
 			// 否则会被反复选中、每次都在 token 阶段直接返回错误，对用户呈现持续 502。
-			p.disableAccountMissingRefreshToken(account, reason)
-			return "", errors.New(reason)
+			p.disableAccountMissingRefreshToken(account, reason, bindResultSource)
+			return "", nil, errors.New(reason)
 		}
 		needsRefresh = false
 	}
@@ -196,28 +225,28 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 				(expiresAt != nil && !time.Now().Before(*expiresAt)) ||
 				infraerrors.Reason(err) == "OPENAI_OAUTH_REFRESH_OWNER_MISMATCH" ||
 				isProviderScopedTerminalRefreshError(err)) {
-				return "", err
+				return "", nil, err
 			}
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
-				return "", err
+				return "", nil, err
 			}
 			slog.Warn("openai_token_refresh_failed", "account_id", account.ID, "error", err)
 			p.metrics.refreshFailure.Add(1)
 			refreshFailed = true
 		} else if result.LockHeld {
 			if device {
-				return "", infraerrors.New(409, "OPENAI_REFRESH_BUSY", "another worker is refreshing this account")
+				return "", nil, infraerrors.New(409, "OPENAI_REFRESH_BUSY", "another worker is refreshing this account")
 			}
 			if p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache {
 				p.metrics.lockContention.Add(1)
 				p.metrics.touchNow()
 				token, waitErr := p.waitForTokenAfterLockRace(ctx, cacheKey)
 				if waitErr != nil {
-					return "", waitErr
+					return "", nil, waitErr
 				}
 				if strings.TrimSpace(token) != "" && !sourceBound {
 					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
-					return token, nil
+					return token, sourceSnapshot(account), nil
 				}
 			}
 		} else if result.Refreshed {
@@ -251,21 +280,21 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			p.metrics.touchNow()
 			token, waitErr := p.waitForTokenAfterLockRace(ctx, cacheKey)
 			if waitErr != nil {
-				return "", waitErr
+				return "", nil, waitErr
 			}
 			if strings.TrimSpace(token) != "" && !sourceBound {
 				slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
-				return token, nil
+				return token, sourceSnapshot(account), nil
 			}
 		}
 	}
 
 	if sourceBound && !sameSource(account) {
-		return "", errOpenAIDeviceRefreshStateChanged
+		return "", nil, errOpenAIDeviceRefreshStateChanged
 	}
 	accessToken := account.GetCredential("access_token")
 	if strings.TrimSpace(accessToken) == "" {
-		return "", errors.New("access_token not found in credentials")
+		return "", nil, errors.New("access_token not found in credentials")
 	}
 
 	// 3) Select the durable token before checking expiry or publishing it.
@@ -277,7 +306,7 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		latestAccount, isStale = CheckTokenVersion(ctx, account, p.accountRepo)
 		if sourceBound && latestAccount != nil {
 			if !sameSource(latestAccount) {
-				return "", errOpenAIDeviceRefreshStateChanged
+				return "", nil, errOpenAIDeviceRefreshStateChanged
 			}
 			// Admin reauthorization does not necessarily increase _token_version.
 			// Compare the token too, using the read already made by the version check.
@@ -286,14 +315,15 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		}
 		if isStale && latestAccount != nil {
 			slog.Debug("openai_token_version_stale_use_latest", "account_id", account.ID)
+			account = latestAccount
 			accessToken = latestAccount.GetOpenAIAccessToken()
 			if strings.TrimSpace(accessToken) == "" {
-				return "", errors.New("access_token not found after version check")
+				return "", nil, errors.New("access_token not found after version check")
 			}
 		}
 	}
-	if sourceBound && expiresAt != nil && !time.Now().Before(*expiresAt) {
-		return "", errors.New("openai device access_token is expired")
+	if expiryBound && expiresAt != nil && !time.Now().Before(*expiresAt) {
+		return "", nil, errors.New("openai device access_token is expired")
 	}
 	if p.tokenCache != nil && !isStale {
 		ttl := 30 * time.Minute
@@ -320,7 +350,7 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		}
 	}
 
-	return accessToken, nil
+	return accessToken, sourceSnapshot(account), nil
 }
 
 // disableAccountMissingRefreshToken 在请求路径上发现 OpenAI OAuth 账号
@@ -329,7 +359,7 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 // （NeedsRefresh 也会因 refresh_token 为空直接跳过），
 // 必须主动剔除以避免账号被持续选中导致用户端反复 502。
 // 使用 background context 是因为请求 context 可能很快结束。
-func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account, reason string) {
+func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account, reason string, bindResultSource bool) {
 	if p == nil || p.accountRepo == nil || account == nil {
 		return
 	}
@@ -356,11 +386,20 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account
 		return
 	}
 	if p.runtimeBlocker != nil {
-		p.runtimeBlocker.BlockAccountScheduling(account, time.Time{}, "missing_refresh_token")
+		if bindResultSource {
+			notifyOpenAIRefreshSchedulingBlocked(p.runtimeBlocker, account, time.Time{}, "missing_refresh_token")
+		} else {
+			p.runtimeBlocker.BlockAccountScheduling(account, time.Time{}, "missing_refresh_token")
+		}
 	}
 	if p.tokenCache != nil {
-		cacheKey := OpenAITokenCacheKey(account)
-		if err := p.tokenCache.DeleteAccessToken(bgCtx, cacheKey); err != nil {
+		var err error
+		if bindResultSource && account.IsOpenAIDeviceRefresh() {
+			err = NewCompositeTokenCacheInvalidator(p.tokenCache).InvalidateOpenAITokenIfCurrent(bgCtx, account)
+		} else {
+			err = p.tokenCache.DeleteAccessToken(bgCtx, OpenAITokenCacheKey(account))
+		}
+		if err != nil {
 			slog.Warn("openai_token_provider.cache_delete_failed",
 				"account_id", account.ID,
 				"error", err,

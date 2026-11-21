@@ -179,7 +179,7 @@ func TestResetCreditShadowRejected(t *testing.T) {
 	repo := &stubQuotaAccountRepo{
 		accounts: map[int64]*Account{200: shadow},
 	}
-	// privacyClientFactory 故意为 nil —— 若流程误到上游则 prepareUpstreamCall 会先在
+	// privacyClientFactory 故意为 nil —— 若流程误到上游则 prepareUpstreamCallForSource 会先在
 	// 配置检查处报错，但我们在此之前就应该拦截并返回 ErrSparkShadowResetNotSupported。
 	svc := &OpenAIQuotaService{accountRepo: repo}
 
@@ -333,7 +333,7 @@ func TestResetCreditAgentIdentityReusesConcurrentlyRecoveredTask(t *testing.T) {
 	require.Equal(t, "task-reset-concurrent", decodeAgentAssertionTask(t, assertions[1]))
 }
 
-// ── Part B: prepareUpstreamCall 影子 resolve ──────────────────────────────
+// ── Part B: prepareUpstreamCallForSource 影子 resolve ──────────────────────────────
 
 // TestPrepareUpstreamCallShadowResolve 验证影子账号（200）QueryUsage 时:
 //   - 不因 chatgpt_account_id 为空而报错
@@ -373,15 +373,15 @@ func TestPrepareUpstreamCallShadowResolve(t *testing.T) {
 	}}
 	tokenProvider := NewOpenAITokenProvider(repo, tokenCache, nil)
 
-	// privacyClientFactory 可以是任意合法工厂；prepareUpstreamCall 在返回前不调用它
+	// privacyClientFactory 可以是任意合法工厂；prepareUpstreamCallForSource 在返回前不调用它
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, func(_ string) (*req.Client, error) {
 		return req.C(), nil
 	}, nil)
 
-	_, chatGPTAccountID, _, _, err := svc.prepareUpstreamCall(ctx, 200)
+	_, chatGPTAccountID, _, _, _, err := svc.prepareUpstreamCallForSource(ctx, 200)
 	require.NoError(t, err, "shadow resolve should succeed; got error: %v", err)
 	require.Equal(t, "org-parent123", chatGPTAccountID,
-		"prepareUpstreamCall should use parent's chatgpt_account_id after shadow resolve")
+		"prepareUpstreamCallForSource should use parent's chatgpt_account_id after shadow resolve")
 }
 
 func TestQueryUsageAgentIdentityUsesAssertionWithoutOAuthToken(t *testing.T) {
@@ -728,7 +728,7 @@ func TestCachePostResetSnapshot(t *testing.T) {
 // 不得旁路进入 prepareUpstreamCall（否则影子账号会借 resolve 路径操作母账号）。
 //
 // 区分方法：privacyClientFactory/tokenProvider 留 nil；
-//   - 旁路路径：prepareUpstreamCall 配置检查先命中，报 "not configured"
+//   - 旁路路径：prepareUpstreamCallForSource 配置检查先命中，报 "not configured"
 //   - 守卫正确关闭：报 "account not found"（来自守卫的 infraerrors）
 func TestResetCreditGetByIDError_FailsClosed(t *testing.T) {
 	// 空 map：GetByID(200) 返回 "account 200 not found"
@@ -740,7 +740,7 @@ func TestResetCreditGetByIDError_FailsClosed(t *testing.T) {
 	_, err := svc.ResetCredit(context.Background(), 200)
 	require.Error(t, err, "GetByID error must propagate; got nil")
 	require.NotContains(t, err.Error(), "not configured",
-		"error reached prepareUpstreamCall config-check — guard did not fail-closed; got: %v", err)
+		"error reached prepareUpstreamCallForSource config-check — guard did not fail-closed; got: %v", err)
 }
 
 // TestQueryUsageShadowResolve_EndToEnd 是端到端补充：通过 httptest 服务真实 /wham/usage

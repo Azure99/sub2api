@@ -1664,7 +1664,12 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 		strings.Contains(combined, "please retry")
 }
 
-func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
+func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(c *gin.Context, account *Account, payload []byte, message string, headers http.Header, canonicalModel ...string) (int, bool) {
+	return s.handleOpenAIStreamTerminalAccountSideEffectsForSource(nil, c, account, payload, message, headers, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForSource(
+	source *OpenAIResultSource,
 	c *gin.Context,
 	account *Account,
 	payload []byte,
@@ -1697,7 +1702,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 			// 只有 OAuth/SetupToken 的 Spark 配额 429 才需要保留 headers 读取明确的 5h/7d reset。
 			accountHeaders = openAIWSSemantic429Headers(account, model, headers)
 		}
-		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, accountHeaders, payload, model)
+		return statusCode, s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, statusCode, accountHeaders, payload, model)
 	default:
 		return statusCode, false
 	}
@@ -1779,7 +1784,12 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, "", responseHeaders...)
 }
 
-func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
+func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(c *gin.Context, account *Account, passthrough bool, upstreamRequestID string, payload []byte, message string, canonicalModel string, responseHeaders ...http.Header) *UpstreamFailoverError {
+	return s.newOpenAIStreamFailoverErrorWithModelForSource(nil, c, account, passthrough, upstreamRequestID, payload, message, canonicalModel, responseHeaders...)
+}
+
+func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelForSource(
+	source *OpenAIResultSource,
 	c *gin.Context,
 	account *Account,
 	passthrough bool,
@@ -1797,7 +1807,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	if len(responseHeaders) > 0 && responseHeaders[0] != nil {
 		headers = responseHeaders[0].Clone()
 	}
-	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payload, message, headers, canonicalModel)
+	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffectsForSource(source, c, account, payload, message, headers, canonicalModel)
 	// 流内 failed 事件承载于 HTTP 200；使用事件的语义状态更新账号健康，
 	// 再由 failover 引擎按 StatusCode/RetryableOnSameAccount 决定恢复策略。
 	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, message)
@@ -1819,7 +1829,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	if statusCode == http.StatusTooManyRequests {
 		classificationHeaders = nil
 	}
-	failoverErr := s.newOpenAIAccountFailoverErrorWithClassificationHeaders(account, statusCode, headers, classificationHeaders, payload, message, shouldDisable, retryableOnSameAccount)
+	failoverErr := s.newOpenAIAccountFailoverErrorWithSource(source, account, statusCode, headers, classificationHeaders, payload, message, shouldDisable, retryableOnSameAccount)
 	if len(payload) > 0 && account != nil {
 		failoverErr.StreamFailedFrame = &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message}
 	}
@@ -1836,7 +1846,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 // verdict to a stream=false request whose upstream answered with SSE anyway
 // (other sub2api instances and several OpenAI-compatible upstreams do this).
 //
-// Both handleSSEToJSON and handlePassthroughSSEToJSON collapsed every terminal
+// Both handleSSEToJSONForSource and handlePassthroughSSEToJSON collapsed every terminal
 // `response.failed` / `error` frame into writeOpenAINonStreamingProtocolError, a
 // fixed 502. The streaming readers sitting a few hundred lines away classify the
 // very same frame with openAIStreamFailedEventShouldFailover /
@@ -1863,7 +1873,12 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 // A nil account means there is nothing to fail over from: newOpenAIStreamFailoverError
 // records ops attribution and account health against it, so those callers keep the
 // protocol-error behaviour.
-func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
+func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminalType string, payload []byte, message string, canonicalModel ...string) *UpstreamFailoverError {
+	return s.nonStreamingTerminalFailureFailoverForSource(nil, c, resp, account, passthrough, terminalType, payload, message, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailoverForSource(
+	source *OpenAIResultSource,
 	c *gin.Context,
 	resp *http.Response,
 	account *Account,
@@ -1889,7 +1904,7 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 		headers = resp.Header
 		upstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 	}
-	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)
+	return s.newOpenAIStreamFailoverErrorWithModelForSource(source, c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
@@ -2421,7 +2436,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 }
 
 // handlePassthroughSSEToJSON converts an SSE response body into a JSON
-// response for the passthrough path. It mirrors handleSSEToJSON while
+// response for the passthrough path. It mirrors handleSSEToJSONForSource while
 // preserving passthrough payloads, except compact-only model remapping may
 // rewrite model fields back to the original requested model.
 func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel string, mappedModel string) (*openaiNonStreamingResultPassthrough, error) {

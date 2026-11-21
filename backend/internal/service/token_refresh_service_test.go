@@ -317,6 +317,10 @@ type tokenCacheInvalidatorStub struct {
 	lastAccount *Account
 }
 
+func (s *tokenCacheInvalidatorStub) InvalidateOpenAITokenIfCurrent(ctx context.Context, account *Account) error {
+	return s.InvalidateToken(ctx, account)
+}
+
 type tokenRefreshRuntimeBlocker struct {
 	blockCalls int
 	clearCalls int

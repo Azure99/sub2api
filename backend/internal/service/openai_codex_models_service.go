@@ -1894,7 +1894,11 @@ func (s *OpenAIGatewayService) handleCodexModelsManifestAccountAuthError(ctx con
 	if headers == nil {
 		headers = http.Header{}
 	}
-	s.handleOpenAIAccountUpstreamError(ctx, account, upstreamErr.statusCode, headers, upstreamErr.body)
+	var source *OpenAIResultSource
+	if account.GetCodexFingerprintMode() == codexFingerprintDevice {
+		source = &OpenAIResultSource{Selected: snapshotOAuthRefreshAccount(account), Credential: snapshotOAuthRefreshAccount(credAccount)}
+	}
+	s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, upstreamErr.statusCode, headers, upstreamErr.body)
 }
 
 func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, request openAIModelsRequest, fetch func(ctx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error), ifNoneMatch string) (*OpenAIModelsResponse, error) {

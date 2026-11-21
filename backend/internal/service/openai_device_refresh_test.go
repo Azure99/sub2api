@@ -206,6 +206,7 @@ func TestDeviceBackgroundOwnerMismatchDoesNotRetry(t *testing.T) {
 				require.Equal(t, 1, repo.stateWrites)
 				require.Equal(t, 1, blocker.blockCalls)
 				require.Equal(t, 1, invalidator.calls)
+				require.Equal(t, original.GetOpenAIAccessToken(), invalidator.lastAccount.GetOpenAIAccessToken())
 			}
 		})
 	}
@@ -247,7 +248,7 @@ func TestDevicePostRefreshHasOnePrivacyAndDurableSchedulerPublisher(t *testing.T
 		privacyCalls++
 		return nil, errors.New("unexpected duplicate privacy")
 	}}
-	svc.postRefreshActions(context.Background(), account)
+	svc.postRefreshActions(context.Background(), account, account)
 	require.Zero(t, privacyCalls)
 	require.Zero(t, cache.setAccountCalls)
 	require.Zero(t, repo.updateExtraCalls)

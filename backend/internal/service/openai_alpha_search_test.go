@@ -78,7 +78,7 @@ func TestForwardAlphaSearchOAuthPreservesWire(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -149,7 +149,7 @@ func TestForwardAlphaSearchPATUsesResponsesWebSearchFallback(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -232,7 +232,7 @@ func TestForwardAlphaSearchPATBackfillsMissingChatGPTAccountMetadata(t *testing.
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -272,7 +272,7 @@ func TestForwardAlphaSearchAPIKeyMapsModelAndPassesThroughError(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.NoError(t, err)
 	// 上游错误透传不是一次成功的搜索：不返回 result、不产生按次计费。
@@ -307,7 +307,7 @@ func TestForwardAlphaSearchReturnsFailoverBeforeWriting(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -353,7 +353,7 @@ func TestForwardAlphaSearchSetupToken429CarriesSameAccountRetryWindow(t *testing
 	}
 	startedAt := time.Now()
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -392,7 +392,7 @@ func TestForwardAlphaSearchAccessStateUsesTypedFailover(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	assertOpenAIAlphaSearchAccessStateFailover(t, err, "req_alpha_access_state")
@@ -428,7 +428,7 @@ func TestForwardAlphaSearchPATFallbackAccessStateUsesTypedFailover(t *testing.T)
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	assertOpenAIAlphaSearchAccessStateFailover(t, err, "req_alpha_pat_access_state")
@@ -483,7 +483,7 @@ func TestForwardAlphaSearchUnauthorizedDoesNotMarkAccountError(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -526,7 +526,7 @@ func TestForwardAlphaSearchPATResponsesFallbackUnauthorizedDoesNotMarkAccountErr
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -574,7 +574,7 @@ func TestForwardAlphaSearchAPIKeyEndpointNotFoundFailsOver(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
@@ -612,7 +612,7 @@ func TestForwardAlphaSearchOAuthNotFoundPassesThrough(t *testing.T) {
 		},
 	}
 
-	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+	result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
 	require.NoError(t, err)
 	require.Nil(t, result)

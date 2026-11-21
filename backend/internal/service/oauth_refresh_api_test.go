@@ -855,9 +855,10 @@ func TestRefreshIfNeeded_InvalidGrantDBRereadFailsOnRecovery(t *testing.T) {
 		Status:      StatusActive,
 		Credentials: map[string]any{"refresh_token": "old-rt"},
 	}
-	repo := &refreshAPIAccountRepoWithRace{
-		refreshAPIAccountRepo: refreshAPIAccountRepo{account: account},
-		raceAccount:           nil, // GetByID returns nil on recovery attempt
+	repo := &refreshAPIAccountRepo{
+		account:                account,
+		getByIDErrAfterCall:    2,
+		getByIDErrAfterCallErr: errors.New("recovery read unavailable"),
 	}
 	cache := &refreshAPICacheStub{lockResult: true}
 	executor := &refreshAPIExecutorStub{
@@ -868,7 +869,9 @@ func TestRefreshIfNeeded_InvalidGrantDBRereadFailsOnRecovery(t *testing.T) {
 	api := NewOAuthRefreshAPI(repo, cache)
 	result, err := api.RefreshIfNeeded(context.Background(), account, executor, 3*time.Minute)
 
-	require.Error(t, err, "should propagate error when recovery DB re-read fails")
+	require.Equal(t, 1, executor.refreshCalls, "the initial lock read must succeed before refreshing")
+	require.Equal(t, 2, repo.getByIDCalls, "the failed read must occur during invalid_grant recovery")
+	require.ErrorIs(t, err, executor.err, "failed recovery reads must preserve the original refresh error")
 	require.NotNil(t, result)
 	require.NotNil(t, result.Account)
 	require.Equal(t, "old-rt", result.Account.GetCredential("refresh_token"))

@@ -39,7 +39,8 @@ func TestTypeSafeAccountTestSendsNativeSystemOneRequest(t *testing.T) {
 	svc, repo, requests, c, rec := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"model":"jev-1.13.0","answers":{"connection_test":{"type":"noul"}},"usage":{"input_tokens":9}}`)
 
 	// The Claude default model must be ignored: TypeSafe only serves jev-latest.
-	require.NoError(t, svc.TestAccountConnection(c, 31, "claude-sonnet-4-5", "", AccountTestModeDefault))
+	_, accountTestErr := svc.TestAccountConnection(c, 31, "claude-sonnet-4-5", "", AccountTestModeDefault)
+	require.NoError(t, accountTestErr)
 
 	require.Len(t, *requests, 1)
 	req := (*requests)[0]
@@ -64,7 +65,8 @@ func TestTypeSafeAccountTestMarksRejectedKey(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			svc, repo, _, c, rec := newTypeSafeAccountTestFixture(t, status, `{"detail":"invalid key"}`)
-			require.Error(t, svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault))
+			_, accountTestErr := svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault)
+			require.Error(t, accountTestErr)
 			require.Equal(t, 1, repo.errorCalls)
 			responseText, errMsg := parseTestSSEOutput(rec.Body.String())
 			require.Empty(t, responseText)
@@ -75,13 +77,15 @@ func TestTypeSafeAccountTestMarksRejectedKey(t *testing.T) {
 
 func TestTypeSafeAccountTestTransientFailureKeepsAccountState(t *testing.T) {
 	svc, repo, _, c, _ := newTypeSafeAccountTestFixture(t, http.StatusServiceUnavailable, `{"detail":"busy"}`)
-	require.Error(t, svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault))
+	_, accountTestErr := svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault)
+	require.Error(t, accountTestErr)
 	require.Zero(t, repo.errorCalls)
 }
 
 func TestTypeSafeAccountTestUsesPromptAsState(t *testing.T) {
 	svc, _, requests, c, _ := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"answers":{}}`)
-	require.NoError(t, svc.TestAccountConnection(c, 31, "", "custom state", AccountTestModeDefault))
+	_, accountTestErr := svc.TestAccountConnection(c, 31, "", "custom state", AccountTestModeDefault)
+	require.NoError(t, accountTestErr)
 	body, err := io.ReadAll((*requests)[0].Body)
 	require.NoError(t, err)
 	var payload struct {

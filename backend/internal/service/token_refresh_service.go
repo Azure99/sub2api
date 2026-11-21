@@ -188,7 +188,7 @@ func (s *TokenRefreshService) notifyAccountSchedulingBlocked(account *Account, u
 	if s == nil || s.runtimeBlocker == nil || account == nil {
 		return
 	}
-	s.runtimeBlocker.BlockAccountScheduling(account, until, reason)
+	notifyOpenAIRefreshSchedulingBlocked(s.runtimeBlocker, account, until, reason)
 }
 
 func (s *TokenRefreshService) notifyAccountSchedulingBlockCleared(accountID int64) {
@@ -865,6 +865,10 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		shortCircuit := false
 		credentialsPersisted := false
 		deviceRefreshSucceeded := false
+		var deviceCleanupSource *Account
+		if account.IsOpenAIDeviceRefresh() {
+			deviceCleanupSource = snapshotOAuthRefreshAccount(account)
+		}
 
 		// 优先使用统一 API（带分布式锁 + DB 重读保护）
 		if s.refreshAPI != nil && executor != nil {
@@ -892,6 +896,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			} else {
 				credentialsPersisted = result.NewCredentials != nil
 				if result.DeviceRefreshSource != nil {
+					deviceCleanupSource = result.DeviceRefreshSource
 					deviceRefreshSucceeded = true
 					// Bind cleanup to the successful CAS and the cooldown observed
 					// before this attempt. Durable rereads may already describe a new
@@ -937,7 +942,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			err = &refreshAttemptTimeoutError{err: cause}
 			shortCircuit = false
 			if credentialsPersisted {
-				s.postRefreshStateSyncWithCleanup(ctx, account)
+				s.postRefreshStateSyncWithCleanup(ctx, account, deviceCleanupSource)
 			}
 		}
 		if shortCircuit {
@@ -947,7 +952,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		if err == nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				if credentialsPersisted {
-					s.postRefreshStateSyncWithCleanup(ctx, account)
+					s.postRefreshStateSyncWithCleanup(ctx, account, deviceCleanupSource)
 				}
 				return ctxErr
 			}
@@ -956,19 +961,19 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				// the internal attempt budget elapsed while bounded detached cleanup
 				// completed; do not convert that success into retry/cooldown/breaker
 				// evidence. Publish cache state with a fresh cleanup context and stop.
-				s.postRefreshStateSyncWithCleanup(ctx, account)
+				s.postRefreshStateSyncWithCleanup(ctx, account, deviceCleanupSource)
 				return nil
 			}
 			if deviceRefreshSucceeded {
-				s.postDeviceRefreshActions(ctx, account)
+				s.postDeviceRefreshActions(ctx, account, deviceCleanupSource)
 			} else {
-				s.postRefreshActions(ctx, account)
+				s.postRefreshActions(ctx, account, deviceCleanupSource)
 			}
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if credentialsPersisted {
-				s.postRefreshStateSyncWithCleanup(ctx, account)
+				s.postRefreshStateSyncWithCleanup(ctx, account, deviceCleanupSource)
 			}
 			return ctxErr
 		}
@@ -1057,7 +1062,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			if account.Type == AccountTypeOAuth && (!conditionalFailure || persistentlyBlocked) {
 				if s.cacheInvalidator == nil {
 					cacheInvalidationFailed = true
-				} else if invalidateErr := s.cacheInvalidator.InvalidateToken(ctx, account); invalidateErr != nil {
+				} else if invalidateErr := s.invalidateRefreshTokenCache(ctx, account, account); invalidateErr != nil {
 					cacheInvalidationFailed = true
 					slog.Warn("token_refresh.invalidate_failed_token_cache_failed",
 						"account_id", account.ID,
@@ -1197,9 +1202,9 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 }
 
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）
-func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) {
+func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account, cleanupSource *Account) {
 	if account.IsOpenAIDeviceRefresh() {
-		s.postRefreshStateSync(ctx, account)
+		s.postRefreshStateSync(ctx, account, cleanupSource)
 		return
 	}
 	s.clearAntigravityForceTokenRefresh(ctx, account, "success")
@@ -1239,7 +1244,7 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			}
 		}
 	}
-	s.postRefreshStateSync(ctx, account)
+	s.postRefreshStateSync(ctx, account, cleanupSource)
 	// OpenAI OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则尝试关闭训练数据共享
 	s.ensureOpenAIPrivacy(ctx, account)
 	// Antigravity OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则调用 setUserSettings
@@ -1250,20 +1255,33 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 	}
 }
 
-func (s *TokenRefreshService) postRefreshStateSyncWithCleanup(parent context.Context, account *Account) {
+func (s *TokenRefreshService) postRefreshStateSyncWithCleanup(parent context.Context, account, cleanupSource *Account) {
 	cleanupParent := context.Background()
 	if parent != nil {
 		cleanupParent = context.WithoutCancel(parent)
 	}
 	ctx, cancel := context.WithTimeout(cleanupParent, defaultTokenRefreshCleanupTimeout)
 	defer cancel()
-	s.postRefreshStateSync(ctx, account)
+	s.postRefreshStateSync(ctx, account, cleanupSource)
 }
 
-func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account *Account) {
+func (s *TokenRefreshService) invalidateRefreshTokenCache(ctx context.Context, account, cleanupSource *Account) error {
+	if !account.IsOpenAIDeviceRefresh() {
+		return s.cacheInvalidator.InvalidateToken(ctx, account)
+	}
+	invalidator, ok := s.cacheInvalidator.(interface {
+		InvalidateOpenAITokenIfCurrent(context.Context, *Account) error
+	})
+	if !ok {
+		return errors.New("OpenAI device refresh token cleanup requires compare-and-delete support")
+	}
+	return invalidator.InvalidateOpenAITokenIfCurrent(ctx, cleanupSource)
+}
+
+func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account, cleanupSource *Account) {
 	// 对所有 OAuth 账号调用缓存失效（InvalidateToken 内部根据平台判断是否需要处理）
 	if s.cacheInvalidator != nil && account.Type == AccountTypeOAuth {
-		if err := s.cacheInvalidator.InvalidateToken(ctx, account); err != nil {
+		if err := s.invalidateRefreshTokenCache(ctx, account, cleanupSource); err != nil {
 			slog.Warn("token_refresh.invalidate_token_cache_failed",
 				"account_id", account.ID,
 				"error", err,

@@ -115,6 +115,10 @@ func isClientCanceledTransportError(ctx context.Context, err error) bool {
 //
 // passthrough tags the Ops error event for the OpenAI passthrough forward path.
 func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, passthrough bool) error {
+	return s.handleOpenAIUpstreamTransportErrorForSource(ctx, nil, c, account, err, passthrough)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportErrorForSource(ctx context.Context, source *OpenAIResultSource, c *gin.Context, account *Account, err error, passthrough bool) error {
 	if isClientCanceledTransportError(ctx, err) {
 		return err
 	}
@@ -151,7 +155,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	}
 
 	if classifyUpstreamTransportError(err).Persistent {
-		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr)
+		s.tempUnscheduleOpenAITransportErrorForSource(ctx, source, account, safeErr)
 	}
 
 	return &UpstreamFailoverError{
@@ -160,7 +164,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	}
 }
 
-// tempUnscheduleOpenAITransportError marks an account temporarily unschedulable
+// tempUnscheduleOpenAITransportErrorForSource marks an account temporarily unschedulable
 // after a durable transport failure, both persistently (DB, survives restart)
 // and in-memory (immediate scheduler effect before the DB/account cache propagates).
 //
@@ -171,7 +175,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 //     accountRepo is nil (in-memory only; no persistence).
 //   - "openai.account_temp_unscheduled_transport_failed" — DB write attempted
 //     but returned an error.
-func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Context, account *Account, safeErr string) {
+func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportErrorForSource(ctx context.Context, source *OpenAIResultSource, account *Account, safeErr string) {
 	if s == nil || account == nil {
 		return
 	}
@@ -184,7 +188,7 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 	// Immediate in-memory block so this process skips the account until the
 	// persisted cooldown is visible on the scheduling Account. Selection is
 	// fail-open: empty snapshot/DB cooldown fields drop a stale local block.
-	s.BlockAccountScheduling(account, until, "transport_error")
+	s.BlockOpenAIResultScheduling(source, account, until, "transport_error", false)
 
 	if s.accountRepo == nil {
 		// No DB configured — block is in-memory only; emit a distinct event so
@@ -202,11 +206,23 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 
 	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)
 	defer cancel()
-	if err := s.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
+	var writeErr error
+	if source != nil {
+		var result OpenAIResultWrite
+		result, writeErr = s.accountRepo.(interface {
+			SetOpenAIResultPenaltyCooldown(context.Context, *OpenAIResultSource, time.Time, string) (OpenAIResultWrite, error)
+		}).SetOpenAIResultPenaltyCooldown(bgCtx, source, until, reason)
+		if writeErr == nil && !result.Matched {
+			return
+		}
+	} else {
+		writeErr = s.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason)
+	}
+	if writeErr != nil {
 		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
 			"openai.account_temp_unscheduled_transport_failed",
 			zap.Int64("account_id", account.ID),
-			zap.Error(err),
+			zap.Error(writeErr),
 		)
 		return
 	}

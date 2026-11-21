@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/imroc/req/v3"
 
@@ -18,10 +19,14 @@ type referralClientStub struct {
 	queryErr, sendErr error
 	calls             []OpenAIReferralCall
 	emails            []string
+	onQuery           func()
 }
 
 func (s *referralClientStub) QueryEligibility(_ context.Context, call OpenAIReferralCall) (*OpenAIReferralEligibility, error) {
 	s.calls = append(s.calls, call)
+	if s.onQuery != nil {
+		s.onQuery()
+	}
 	return s.eligibility, s.queryErr
 }
 func (s *referralClientStub) SendInvite(_ context.Context, call OpenAIReferralCall, email string) error {
@@ -134,4 +139,56 @@ func TestOpenAIReferralSendPreservesUnknownOutcomeWithoutRetry(t *testing.T) {
 	_, err := svc.SendReferralInvite(context.Background(), 100, OpenAIReferralSendRequest{Email: "friend@example.com", ProgramID: openAIReferralConsumer, Confirmed: true})
 	require.ErrorIs(t, err, client.sendErr)
 	require.Len(t, client.emails, 1)
+}
+
+func TestOpenAIReferralSendRequiresStableEligibilitySource(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "token_rotation", "owner_change", "workspace_change", "proxy_change", "unknown_owner_rotation", "device_to_legacy", "legacy_to_device", "both_legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			capacity := 2
+			client := &referralClientStub{eligibility: &OpenAIReferralEligibility{ShouldShow: true, RemainingSendCapacity: &capacity}}
+			svc, repo := referralTestService(t, "plus", client)
+			account := repo.accounts[100]
+			account.Extra = map[string]any{"codex_fingerprint_mode": "device"}
+			account.Credentials["access_token"] = "test-token"
+			account.Credentials["refresh_token"] = "refresh-A"
+			account.Credentials["chatgpt_user_id"] = "owner-A"
+			account.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+			if scenario == "legacy_to_device" || scenario == "both_legacy" {
+				account.Extra["codex_fingerprint_mode"] = "off"
+			}
+			if scenario == "unknown_owner_rotation" {
+				delete(account.Credentials, "chatgpt_user_id")
+			}
+			client.onQuery = func() {
+				switch scenario {
+				case "token_rotation", "unknown_owner_rotation":
+					account.Credentials["access_token"] = "access-B"
+					account.Credentials["refresh_token"] = "refresh-B"
+				case "owner_change", "both_legacy":
+					account.Credentials["chatgpt_user_id"] = "owner-B"
+				case "workspace_change":
+					account.Credentials["chatgpt_account_id"] = "workspace-B"
+				case "proxy_change":
+					proxyID := int64(9)
+					account.ProxyID = &proxyID
+					account.Proxy = &Proxy{ID: proxyID, Protocol: "http", Host: "127.0.0.1", Port: 8888}
+				case "device_to_legacy":
+					account.Extra["codex_fingerprint_mode"] = "off"
+				case "legacy_to_device":
+					account.Extra["codex_fingerprint_mode"] = "device"
+				}
+			}
+			result, err := svc.SendReferralInvite(context.Background(), account.ID, OpenAIReferralSendRequest{Email: "friend@example.com", ProgramID: openAIReferralConsumer, Confirmed: true})
+			switch scenario {
+			case "unchanged", "token_rotation", "both_legacy":
+				require.NoError(t, err)
+				require.True(t, result.Sent)
+				require.Equal(t, []string{"friend@example.com"}, client.emails)
+			default:
+				require.Equal(t, "OPENAI_REFERRAL_SOURCE_CHANGED", infraerrors.Reason(err))
+				require.Nil(t, result)
+				require.Empty(t, client.emails, "changed credentials must stop before sending")
+			}
+		})
+	}
 }

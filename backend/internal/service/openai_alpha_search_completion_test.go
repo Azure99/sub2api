@@ -41,7 +41,7 @@ func TestAlphaSearchFallbackRequiresSuccessfulCompletion(t *testing.T) {
 			service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 			account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
 				Credentials: map[string]any{"access_token": "at-test-token", "auth_mode": OpenAIAuthModePersonalAccessToken, "chatgpt_account_id": "fixture-account"}}
-			result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
+			result, _, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 			require.Error(t, err)
 			require.Nil(t, result, "a failed search must not produce a billable WebSearchCalls result")
 			require.False(t, c.Writer.Written(), "do not write partial content as a successful search")

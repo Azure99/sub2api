@@ -37,6 +37,7 @@ type OpenAIImagesUpstreamError struct {
 	Message           string
 	Param             string
 	UpstreamRequestID string
+	resultSource      *OpenAIResultSource
 
 	// SynthesizedFromModelText marks an error the gateway inferred from the
 	// model's plain-text output instead of reading it off a structured upstream
@@ -44,6 +45,15 @@ type OpenAIImagesUpstreamError struct {
 	// with words instead of an image"), not the account — see
 	// shouldCoolOpenAIImagesToolForError.
 	SynthesizedFromModelText bool
+}
+
+// ResultSource preserves the attempt source for the handler's scheduling report,
+// including terminal user errors that return no billable result.
+func (e *OpenAIImagesUpstreamError) ResultSource() *OpenAIResultSource {
+	if e == nil {
+		return nil
+	}
+	return e.resultSource
 }
 
 func (e *OpenAIImagesUpstreamError) Error() string {
@@ -904,7 +914,7 @@ func openAIImagesUpstreamErrorFromHTTP(statusCode int, header http.Header, body 
 // error into a generic 502 "Upstream request failed" — it surfaces the real
 // upstream status code and error message/type/code/param to the client. This
 // mirrors how the Chat Completions and Messages compat paths use
-// handleCompatErrorResponse.
+// handleCompatErrorResponseForSource.
 //
 // It returns an *OpenAIImagesUpstreamError (already written to the client) so
 // the images handler treats it as a terminal user-facing error rather than
@@ -916,6 +926,23 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 	account *Account,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
+	return s.handleOpenAIImagesErrorResponseForSource(nil, ctx, resp, c, account, requestedModel...)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponseForSource(
+	source *OpenAIResultSource,
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	requestedModel ...string,
+) (result *OpenAIForwardResult, err error) {
+	defer func() {
+		var upstreamErr *OpenAIImagesUpstreamError
+		if errors.As(err, &upstreamErr) {
+			upstreamErr.resultSource = source
+		}
+	}()
 	body := s.readUpstreamErrorBody(resp)
 
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
@@ -962,7 +989,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 
 	// If the account is not configured to handle this status code, fall back to
 	// a generic gateway error without exposing upstream internals (mirrors
-	// handleCompatErrorResponse).
+	// handleCompatErrorResponseForSource).
 	if !account.ShouldHandleErrorCode(resp.StatusCode) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
@@ -997,10 +1024,12 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 	if len(requestedModel) > 0 {
 		modelForCooldown = strings.TrimSpace(requestedModel[0])
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
-	failoverErr := s.newOpenAIAccountFailoverError(
+	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+	failoverErr := s.newOpenAIAccountFailoverErrorWithSource(
+		source,
 		account,
 		resp.StatusCode,
+		resp.Header,
 		resp.Header,
 		body,
 		upstreamMsg,
@@ -1858,9 +1887,17 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx, s.openAIImageDrainTimeout())
 	defer releaseUpstreamCtx()
 
-	token, _, err := s.GetAccessToken(upstreamCtx, account)
+	token, source, err := s.getOpenAIResultToken(upstreamCtx, account)
 	if err != nil {
 		return nil, err
+	}
+
+	if source != nil {
+		upstreamCtx = withOpenAIAttemptCredentials(upstreamCtx, account, source.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+		if err := s.validateOpenAIShadowAttemptCredentials(upstreamCtx, account); err != nil {
+			return nil, err
+		}
 	}
 
 	var responsesBody []byte
@@ -1932,16 +1969,16 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		if direct && !requiresCodexDirectImages(upstreamModel) && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
 			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
 		}
-		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(upstreamCtx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
-			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+			if err := s.recoverAgentIdentityTask(upstreamCtx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
 			return s.forwardOpenAIImagesOAuth(markAgentIdentityTaskRecoveryTried(ctx), c, account, parsed, channelMappedModel)
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		if !direct && isOpenAIImagesMainModelError(resp.StatusCode, respBody) {
-			return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
+			return s.handleOpenAIImagesErrorResponseForSource(source, upstreamCtx, resp, c, account, upstreamModel)
 		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -1958,10 +1995,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
-			return nil, s.newOpenAIAccountFailoverError(
+			shouldDisable := s.handleFailoverSideEffectsForSource(upstreamCtx, source, resp, account, respBody, upstreamModel)
+			return nil, s.newOpenAIAccountFailoverErrorWithSource(
+				source,
 				account,
 				resp.StatusCode,
+				resp.Header,
 				resp.Header,
 				respBody,
 				upstreamMsg,
@@ -1969,7 +2008,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			)
 		}
-		return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
+		return s.handleOpenAIImagesErrorResponseForSource(source, upstreamCtx, resp, c, account, upstreamModel)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -1991,6 +2030,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		if err != nil {
 			if imageCount > 0 {
 				return &OpenAIForwardResult{
+					ResultSource:                  source,
 					RequestID:                     resp.Header.Get("x-request-id"),
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
@@ -2010,7 +2050,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 					ImageOutputSizes:              imageOutputSizes,
 				}, err
 			}
-			return nil, s.handleOpenAIImagesOAuthResponseError(
+			return nil, s.handleOpenAIImagesOAuthResponseErrorForSource(
+				source,
 				upstreamCtx,
 				c,
 				account,
@@ -2028,7 +2069,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 			usage, imageCount, imageOutputSizes, err = s.handleOpenAIImagesOAuthNonStreamingResponse(resp, c, parsed.ResponseFormat, requestModel)
 		}
 		if err != nil {
-			return nil, s.handleOpenAIImagesOAuthResponseError(
+			return nil, s.handleOpenAIImagesOAuthResponseErrorForSource(
+				source,
 				upstreamCtx,
 				c,
 				account,
@@ -2042,6 +2084,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	}
 	imageCount = resolveBillableImageCount(imageCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
 	return &OpenAIForwardResult{
+		ResultSource:                  source,
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,
@@ -2087,7 +2130,7 @@ func shouldCoolOpenAIImagesToolForError(upstreamErr *OpenAIImagesUpstreamError) 
 	return upstreamErr != nil && !upstreamErr.SynthesizedFromModelText
 }
 
-func (s *OpenAIGatewayService) coolOpenAIImagesOAuthTool(ctx context.Context, account *Account) {
+func (s *OpenAIGatewayService) coolOpenAIImagesOAuthToolForSource(source *OpenAIResultSource, ctx context.Context, account *Account) {
 	if s == nil || s.accountRepo == nil || account == nil || account.Platform != PlatformOpenAI {
 		return
 	}
@@ -2103,14 +2146,25 @@ func (s *OpenAIGatewayService) coolOpenAIImagesOAuthTool(ctx context.Context, ac
 		}
 	}
 	resetAt := time.Now().Add(cooldown)
-	if err := s.accountRepo.SetModelRateLimit(stateCtx, account.ID, openAIImageGenerationRateLimitKey, resetAt, openAIImagesOAuthUnavailableReason); err != nil {
+	var err error
+	if source != nil {
+		var write OpenAIResultWrite
+		write, err = s.accountRepo.(OpenAIResultRepository).SetOpenAIResultModelRateLimit(stateCtx, source, openAIImageGenerationRateLimitKey, resetAt, openAIImagesOAuthUnavailableReason)
+		if err == nil && !write.Matched {
+			return
+		}
+	} else {
+		err = s.accountRepo.SetModelRateLimit(stateCtx, account.ID, openAIImageGenerationRateLimitKey, resetAt, openAIImagesOAuthUnavailableReason)
+	}
+	if err != nil {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool cooldown write failed account_id=%d error=%v", account.ID, err)
 		return
 	}
 	logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool unavailable account_id=%d reset_in=%s", account.ID, time.Until(resetAt).Truncate(time.Second))
 }
 
-func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
+func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseErrorForSource(
+	source *OpenAIResultSource,
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
@@ -2147,10 +2201,12 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			return err
 		}
 		responseBody := []byte(fmt.Sprintf(`{"error":{"type":"upstream_error","code":%q,"message":%q}}`, code, message))
-		shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, responseBody, requestedModel)
-		return s.newOpenAIAccountFailoverError(
+		shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, statusCode, headers, responseBody, requestedModel)
+		return s.newOpenAIAccountFailoverErrorWithSource(
+			source,
 			account,
 			statusCode,
+			headers,
 			headers,
 			responseBody,
 			message,
@@ -2162,6 +2218,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	if !errors.As(err, &upstreamErr) {
 		return err
 	}
+	upstreamErr.resultSource = source
 	if isOpenAIImagesMainModelError(upstreamErr.StatusCode, openAIImagesUpstreamErrorResponseBody(upstreamErr)) {
 		if !responseWritten {
 			writeOpenAIImagesUpstreamErrorResponse(c, upstreamErr)
@@ -2202,14 +2259,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	responseBody := openAIImagesUpstreamErrorResponseBody(upstreamErr)
 	if upstreamErr.Code == "image_generation_unavailable" {
 		if shouldCoolOpenAIImagesToolForError(upstreamErr) {
-			s.coolOpenAIImagesOAuthTool(ctx, account)
+			s.coolOpenAIImagesOAuthToolForSource(source, ctx, account)
 		}
 		if responseWritten {
 			return err
 		}
-		return s.newOpenAIAccountFailoverError(
+		return s.newOpenAIAccountFailoverErrorWithSource(
+			source,
 			account,
 			upstreamErr.StatusCode,
+			headers,
 			headers,
 			responseBody,
 			upstreamErr.clientMessage(),
@@ -2220,10 +2279,12 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	if !retryable || responseWritten {
 		return err
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, upstreamErr.StatusCode, headers, responseBody, requestedModel)
-	return s.newOpenAIAccountFailoverError(
+	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, upstreamErr.StatusCode, headers, responseBody, requestedModel)
+	return s.newOpenAIAccountFailoverErrorWithSource(
+		source,
 		account,
 		upstreamErr.StatusCode,
+		headers,
 		headers,
 		responseBody,
 		upstreamErr.clientMessage(),

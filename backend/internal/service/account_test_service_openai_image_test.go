@@ -44,7 +44,7 @@ func TestAccountTestService_OpenAIImageOAuthHandlesOutputItemDoneFallback(t *tes
 		},
 	}
 
-	err := svc.testOpenAIImageOAuth(c, context.Background(), account, "gpt-image-1", "draw a cat")
+	_, err := svc.testOpenAIImageOAuth(c, context.Background(), account, "gpt-image-1", "draw a cat")
 	require.NoError(t, err)
 	require.NotNil(t, upstream.lastReq)
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
@@ -122,7 +122,7 @@ func TestAccountTestService_OpenAIImageAPIKeyOmitsUnsupportedResponseFormat(t *t
 				Credentials: map[string]any{"api_key": "test-api-key"},
 			}
 
-			err := svc.testOpenAIAccountConnection(c, account, model, "draw a cat", AccountTestModeDefault)
+			_, err := svc.testOpenAIAccountConnection(c, account, model, "draw a cat", AccountTestModeDefault)
 
 			require.NoError(t, err)
 			require.NotNil(t, upstream.lastReq)

@@ -21,14 +21,21 @@ const (
 // （ChatGPT Team 工作区被停用）时，把同一 Team（credentials.chatgpt_account_id 相同）
 // 的其余 active 账户一并置为 error 并立即熔断。触发账户自身不在 fan-out 范围内，
 // 仍由常规 402 处理标记。
-func (s *RateLimitService) maybeHandleOpenAITeamLinkedError(ctx context.Context, account *Account, statusCode int, responseBody []byte) {
+func (s *RateLimitService) maybeHandleOpenAITeamLinkedError(ctx context.Context, source *OpenAIResultSource, account *Account, statusCode int, responseBody []byte) {
 	if s == nil || s.accountRepo == nil || statusCode != http.StatusPaymentRequired || !isOpenAIOAuthAccount(account) {
 		return
 	}
 	if gjson.GetBytes(responseBody, "detail.code").String() != "deactivated_workspace" {
 		return
 	}
-	teamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	localTeamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	if account.IsShadow() && localTeamID == "" {
+		return
+	}
+	teamID := localTeamID
+	if source != nil {
+		teamID = strings.TrimSpace(source.Credential.GetChatGPTAccountID())
+	}
 	if teamID == "" {
 		return
 	}
@@ -57,18 +64,34 @@ func (s *RateLimitService) maybeHandleOpenAITeamLinkedError(ctx context.Context,
 	}
 	// 先全部进程内熔断（微秒级生效），再逐个落库，避免后面的账户等待前面的 DB 写入。
 	for _, acc := range targets {
-		s.notifyAccountSchedulingBlocked(acc, time.Time{}, openAITeamLinkedErrorBlockReason)
+		if source != nil {
+			notifyOpenAITeamTargetSchedulingBlocked(s.runtimeBlocker, acc, time.Time{}, openAITeamLinkedErrorBlockReason)
+		} else {
+			s.notifyAccountSchedulingBlocked(acc, time.Time{}, openAITeamLinkedErrorBlockReason)
+		}
 	}
 	errorMsg := fmt.Sprintf("Workspace deactivated (402): team-linked error triggered by account #%d", account.ID)
 	marked := 0
 	for _, acc := range targets {
 		// 单账户写入失败不中断其余账户；进程内熔断已先行，且该账户仍为 active，
 		// 下一个 402 在去重 TTL 过期后会重新触发 fan-out。
-		if err := s.accountRepo.SetError(opCtx, acc.ID, errorMsg); err != nil {
+		var applied bool
+		var err error
+		if source != nil {
+			applied, err = s.accountRepo.(interface {
+				SetOpenAITeamLinkedError(context.Context, int64, string, string) (bool, error)
+			}).SetOpenAITeamLinkedError(opCtx, acc.ID, teamID, errorMsg)
+		} else {
+			err = s.accountRepo.SetError(opCtx, acc.ID, errorMsg)
+			applied = err == nil
+		}
+		if err != nil {
 			slog.Warn("openai_team_linked_error_set_error_failed", "account_id", acc.ID, "error", err)
 			continue
 		}
-		marked++
+		if applied {
+			marked++
+		}
 	}
 	slog.Warn("openai_team_linked_error_fanout",
 		"trigger_account_id", account.ID,

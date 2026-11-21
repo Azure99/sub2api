@@ -263,6 +263,23 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 	phase string,
 	responseHeaders http.Header,
 ) *UpstreamFailoverError {
+	return s.newOpenAIFirstOutputTimeoutErrorForSource(nil, ctx, c, account, proxyID, proxyName, startTime, originalModel, reasoningEffort, timeout, phase, responseHeaders)
+}
+
+func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutErrorForSource(
+	source *OpenAIResultSource,
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	proxyID *int64,
+	proxyName string,
+	startTime time.Time,
+	originalModel string,
+	reasoningEffort string,
+	timeout time.Duration,
+	phase string,
+	responseHeaders http.Header,
+) *UpstreamFailoverError {
 	elapsed := time.Since(startTime)
 	logger.LegacyPrintf(
 		"service.openai_gateway",
@@ -279,7 +296,7 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 		Detail: fmt.Sprintf("phase=%s elapsed_ms=%d timeout_ms=%d", phase, elapsed.Milliseconds(), timeout.Milliseconds()),
 	})
 	if s.rateLimitService != nil {
-		s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+		s.rateLimitService.handleStreamTimeoutForSource(ctx, source, account, originalModel)
 	}
 	return &UpstreamFailoverError{
 		StatusCode:      http.StatusGatewayTimeout,
