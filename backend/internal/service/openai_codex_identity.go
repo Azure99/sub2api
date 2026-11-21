@@ -33,12 +33,12 @@ func NormalizeCodexClientVersion(version string) string {
 }
 
 // buildCodexCLIUserAgent 按版本号拼出规范 Codex CLI User-Agent。
-// UA 形态只在 codexCLIUserAgentSuffix 一处定义，避免多处拼装漂移。
+// 复用内置 profile，并同时更新首段和尾部客户端版本声明。
 func buildCodexCLIUserAgent(version string) string {
 	if version = NormalizeCodexClientVersion(version); version == "" {
 		return codexCLIUserAgent
 	}
-	return openai.CodexDefaultOriginator + "/" + version + codexCLIUserAgentSuffix
+	return openai.SetCodexUserAgentVersion(codexCLIUserAgent, version)
 }
 
 // codexIdentityEnforcement 控制 enforceCodexIdentityHeaders 是否强制统一出站身份，

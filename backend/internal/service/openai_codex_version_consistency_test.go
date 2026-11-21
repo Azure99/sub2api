@@ -11,6 +11,8 @@ import (
 )
 
 func TestCodexVersionConstants_Consistency(t *testing.T) {
+	require.Equal(t, "codex_cli_rs/0.170.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex_cli_rs; 0.170.0)", codexCLIUserAgent)
+
 	require.True(t, strings.Contains(codexCLIUserAgent, openai.CodexDefaultOriginator+"/"+codexCLIVersion),
 		"codexCLIUserAgent must embed codexCLIVersion")
 

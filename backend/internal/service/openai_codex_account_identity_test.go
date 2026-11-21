@@ -93,6 +93,38 @@ func TestCodexAccountIdentityNamespaceUsesStableCredentialSource(t *testing.T) {
 	require.NotEqual(t, setupNamespace, codexAccountIdentityNamespace(setupTokenB))
 }
 
+func TestDeviceIdentityPreservesNativeReferencesAcrossAPIKeys(t *testing.T) {
+	account := newTestOAuthAccount(11, map[string]any{codexFingerprintModeExtraKey: "device"})
+	body := []byte(`{"prompt_cache_key":"parent-session","client_metadata":{"installation_id":"client-installation","x-codex-installation-id":"client-installation","session_id":"fork-session","thread_id":"fork-thread","x-codex-turn-metadata":"{\"installation_id\":\"client-installation\",\"x-codex-installation-id\":\"client-installation\",\"session_id\":\"fork-session\",\"turn_id\":\"turn\"}"}}`)
+	var installation string
+	for _, apiKeyID := range []int64{7, 19} {
+		next, changed, err := applyCodexAccountIdentityClientMetadataRaw(body, account, apiKeyID, "parent-session")
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Equal(t, body, next)
+		require.Equal(t, "parent-session", isolateOpenAIUpstreamSessionID(apiKeyID, account, "parent-session"))
+
+		var request map[string]any
+		require.NoError(t, json.Unmarshal(next, &request))
+		ids := resolveCodexFingerprintIDsFromRequest(account, nil)
+		require.True(t, applyCodexFingerprintClientMetadata(request, ids))
+		metadata := request["client_metadata"].(map[string]any)
+		if installation == "" {
+			installation = metadata["installation_id"].(string)
+		}
+		require.Equal(t, installation, metadata["installation_id"])
+		require.Equal(t, installation, metadata["x-codex-installation-id"])
+		require.Equal(t, "fork-session", metadata["session_id"])
+		require.Equal(t, "fork-thread", metadata["thread_id"])
+		require.Equal(t, "parent-session", request["prompt_cache_key"])
+		var embedded map[string]any
+		require.NoError(t, json.Unmarshal([]byte(metadata["x-codex-turn-metadata"].(string)), &embedded))
+		require.Equal(t, installation, embedded["installation_id"])
+		require.Equal(t, installation, embedded["x-codex-installation-id"])
+		require.Equal(t, "turn", embedded["turn_id"])
+	}
+}
+
 func TestCodexAccountIdentitySourceResolvesShadowAndOverwritesFailoverContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

@@ -3,11 +3,16 @@
 package admin
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,6 +29,8 @@ func TestUpdateSettingsPartialPayloadKeepsUnsentKeys(t *testing.T) {
 		service.SettingKeySMTPHost:         "smtp.example.com",
 		service.SettingKeySMTPFrom:         "noreply@example.com",
 		service.SettingKeyTurnstileEnabled: "true",
+		service.SettingKeyMinCodexVersion:  "0.162.0",
+		service.SettingKeyMaxCodexVersion:  "0.200.0",
 	})
 
 	rec := doUpdateSettings(t, h, map[string]any{"risk_control_enabled": true}, nil)
@@ -37,20 +44,106 @@ func TestUpdateSettingsPartialPayloadKeepsUnsentKeys(t *testing.T) {
 	require.Equal(t, "smtp.example.com", repo.values[service.SettingKeySMTPHost])
 	require.Equal(t, "noreply@example.com", repo.values[service.SettingKeySMTPFrom])
 	require.Equal(t, "true", repo.values[service.SettingKeyTurnstileEnabled])
+	require.Equal(t, "0.162.0", repo.values[service.SettingKeyMinCodexVersion])
+	require.Equal(t, "0.200.0", repo.values[service.SettingKeyMaxCodexVersion])
 }
 
 // A full payload keeps whole-document semantics: fields explicitly set to their
 // zero value are still cleared.
 func TestUpdateSettingsFullPayloadStillClearsSentEmptyFields(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
-		service.SettingKeySiteName: "Example Gateway",
+		service.SettingKeySiteName:        "Example Gateway",
+		service.SettingKeyMinCodexVersion: "0.162.0",
+		service.SettingKeyMaxCodexVersion: "0.200.0",
 	})
 
-	rec := doUpdateSettings(t, h, map[string]any{"site_name": ""}, nil)
+	rec := doUpdateSettings(t, h, map[string]any{"site_name": "", "min_codex_version": "", "max_codex_version": ""}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	require.Equal(t, "", repo.values[service.SettingKeySiteName],
 		"an explicitly sent empty value is a deliberate clear, not an omission")
+	require.Empty(t, repo.values[service.SettingKeyMinCodexVersion])
+	require.Empty(t, repo.values[service.SettingKeyMaxCodexVersion])
+}
+
+func TestUpdateSettingsCodexRangeValidatesRetainedMinimum(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyMinCodexVersion: "0.162.0",
+	})
+	rec := doUpdateSettings(t, h, map[string]any{"max_codex_version": "0.161.0"}, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "max_codex_version must be greater than or equal to min_codex_version")
+	require.Equal(t, "0.162.0", repo.values[service.SettingKeyMinCodexVersion])
+}
+
+type delayedSettingsWriteKey struct{}
+
+type delayedSettingsWriteRepo struct {
+	*settingHandlerRepoStub
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *delayedSettingsWriteRepo) SetMultiple(ctx context.Context, values map[string]string) error {
+	if delayed, _ := ctx.Value(delayedSettingsWriteKey{}).(bool); delayed {
+		close(r.entered)
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return r.settingHandlerRepoStub.SetMultiple(ctx, values)
+}
+
+func TestUpdateSettingsOmittedCodexRangeDoesNotOverwriteConcurrentSave(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &delayedSettingsWriteRepo{
+		settingHandlerRepoStub: &settingHandlerRepoStub{values: map[string]string{
+			service.SettingKeyMinCodexVersion: "0.169.0",
+			service.SettingKeyMaxCodexVersion: "0.200.0",
+		}},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+	h := NewSettingHandler(svc, nil, nil, nil, nil, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- doUpdateSettings(t, h, map[string]any{"risk_control_enabled": true}, func(c *gin.Context) {
+			c.Request = c.Request.WithContext(context.WithValue(ctx, delayedSettingsWriteKey{}, true))
+		})
+	}()
+
+	// The partial save has already read the old range and prepared its write.
+	// Complete the explicit range update before allowing that old write to land.
+	select {
+	case <-repo.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("partial settings update did not reach its persistence boundary")
+	}
+	newRange := doUpdateSettings(t, h, map[string]any{
+		"min_codex_version": "0.170.0",
+		"max_codex_version": "",
+	}, nil)
+	close(repo.release)
+	var partial *httptest.ResponseRecorder
+	select {
+	case partial = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("partial settings update did not finish after releasing its write")
+	}
+	require.Equal(t, http.StatusOK, newRange.Code, newRange.Body.String())
+	require.Equal(t, http.StatusOK, partial.Code, partial.Body.String())
+	stored, err := svc.GetAllSettings(context.Background())
+	require.NoError(t, err)
+	require.True(t, stored.RiskControlEnabled)
+	require.Equal(t, "0.170.0", stored.MinCodexVersion,
+		"a partial save must not restore the minimum version from its earlier snapshot")
+	require.Empty(t, stored.MaxCodexVersion,
+		"a partial save must not restore a maximum that the explicit update cleared")
 }
 
 // smtp_from_email is the one request field whose JSON name differs from its
