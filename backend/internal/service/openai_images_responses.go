@@ -1875,6 +1875,10 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		return nil, err
 	}
 	upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
+	stageCodexFingerprintIDs(c, nil)
+	if account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(upstreamCtx, account) {
+		stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromRequest(account, c.Request.Header))
+	}
 	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
 	if err != nil {
 		return nil, err

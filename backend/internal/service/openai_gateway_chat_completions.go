@@ -330,6 +330,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	// 6. Build upstream request
+	deviceHeaders := account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account)
+	stageCodexFingerprintIDs(c, nil)
+	if deviceHeaders {
+		stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromRequest(account, c.Request.Header))
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	cancelUpstream := func() {}
 	if clientStream {
@@ -340,6 +345,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	if deviceHeaders {
+		// A Messages marker removes originator, so the shared identity enforcement skips this bridge.
+		upstreamReq.Header.Set("User-Agent", CodexCanonicalUserAgent())
 	}
 	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
 		s.guardOpenAICodexTurnStateEcho(c, account, upstreamReq.Header)

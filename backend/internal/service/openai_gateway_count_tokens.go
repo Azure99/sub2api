@@ -475,6 +475,17 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 		}
 	}
 
+	if account.IsOpenAIOAuthLike() &&
+		account.GetCodexFingerprintMode() == codexFingerprintDevice &&
+		GetOpenAIClientTransport(c) != OpenAIClientTransportWS &&
+		!s.isAgentIdentityAccount(ctx, account) {
+		req.Header.Del("Accept-Language")
+	}
+
+	if account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account) {
+		req.Header.Set("User-Agent", CodexCanonicalUserAgent())
+	}
+
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Header)
 

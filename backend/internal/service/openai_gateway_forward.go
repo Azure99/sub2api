@@ -1585,6 +1585,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			}
 		}
 	}
+	if account.IsOpenAIOAuthLike() &&
+		account.GetCodexFingerprintMode() == codexFingerprintDevice &&
+		GetOpenAIClientTransport(c) != OpenAIClientTransportWS &&
+		!s.isAgentIdentityAccount(ctx, account) {
+		req.Header.Del("Accept-Language")
+	}
+
 	if account.UsesOpenAICodexProtocol() {
 		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) || isOpenAICompatMessagesBridgeBody(body)
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。
