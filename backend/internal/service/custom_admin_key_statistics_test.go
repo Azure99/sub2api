@@ -151,7 +151,7 @@ func TestScopedAdminSnapshotWriteDoesNotNotifyAutomaticReset(t *testing.T) {
 func TestScopedAdminQuotaHeaderReloadRechecksScope(t *testing.T) {
 	a := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{2}}
 	svc := &OpenAIQuotaService{accountRepo: &stubQuotaAccountRepo{accounts: map[int64]*Account{1: a}}}
-	headers, _, err := svc.buildCodexQuotaHeaders(scopedStatisticsServiceContext("openai.quota.read"), nil, 1, "token", "upstream-id", false, false)
+	headers, _, err := svc.buildCodexQuotaHeaders(scopedStatisticsServiceContext("openai.quota.read"), nil, 1, "token", "upstream-id", false, false, "")
 	require.Nil(t, headers)
 	require.Equal(t, 404, infraerrors.Code(err))
 }
@@ -207,7 +207,7 @@ func TestScopedAdminQuotaHeaderParentResolveFailureFailsClosed(t *testing.T) {
 	parentID := int64(2)
 	repo := &scopedQuotaParentDisappears{shadow: &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}, ParentAccountID: &parentID}, parent: &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}}}
 	svc := &OpenAIQuotaService{accountRepo: repo}
-	headers, _, err := svc.buildCodexQuotaHeaders(scopedStatisticsServiceContext("openai.quota.read"), nil, 1, "old-token", "old-account-id", false, false)
+	headers, _, err := svc.buildCodexQuotaHeaders(scopedStatisticsServiceContext("openai.quota.read"), nil, 1, "old-token", "old-account-id", false, false, "")
 	require.Nil(t, headers)
 	require.Equal(t, 404, infraerrors.Code(err))
 }

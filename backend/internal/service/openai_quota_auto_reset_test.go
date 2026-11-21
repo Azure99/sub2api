@@ -232,6 +232,10 @@ func (q *autoResetTestQuota) QueryUsage(context.Context, int64) (*OpenAIQuotaUsa
 	return &copy, nil
 }
 
+func (q *autoResetTestQuota) QueryUsageForAutoReset(ctx context.Context, accountID int64, _ string) (*OpenAIQuotaUsage, error) {
+	return q.QueryUsage(ctx, accountID)
+}
+
 func (q *autoResetTestQuota) CacheResetCreditsSnapshot(context.Context, int64, *OpenAIRateLimitResetCredits) error {
 	return nil
 }
@@ -240,7 +244,7 @@ func (q *autoResetTestQuota) CachePostResetSnapshot(context.Context, int64, *Ope
 	return nil
 }
 
-func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, creditID, redeemRequestID string, _ *OpenAIResultSource) (*OpenAIQuotaResetResult, error) {
 	if creditID == "" || redeemRequestID == "" {
 		panic("targeted reset identifiers must be present")
 	}

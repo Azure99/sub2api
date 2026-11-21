@@ -127,11 +127,11 @@ func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64, program
 	if s.referralClient == nil {
 		return OpenAIReferralCall{}, nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_REFERRAL_NOT_CONFIGURED", "referral service is unavailable")
 	}
-	token, accountID, proxy, fedRAMP, source, err := s.prepareUpstreamCallForSource(ctx, id)
+	token, accountID, proxy, fedRAMP, source, err := s.prepareUpstreamCallForSource(ctx, id, "")
 	if err != nil {
 		return OpenAIReferralCall{}, nil, err
 	}
-	headers, _, err := s.buildCodexQuotaHeaders(ctx, source, id, token, accountID, fedRAMP, false)
+	headers, _, err := s.buildCodexQuotaHeaders(ctx, source, id, token, accountID, fedRAMP, false, "")
 	if err != nil {
 		return OpenAIReferralCall{}, nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
 	}

@@ -209,7 +209,7 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	defer srv.Close()
 
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, newQuotaRedirectingFactory(srv), nil)
-	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456")
+	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456", nil)
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)
 	require.Equal(t, map[string]string{
@@ -378,7 +378,7 @@ func TestPrepareUpstreamCallShadowResolve(t *testing.T) {
 		return req.C(), nil
 	}, nil)
 
-	_, chatGPTAccountID, _, _, _, err := svc.prepareUpstreamCallForSource(ctx, 200)
+	_, chatGPTAccountID, _, _, _, err := svc.prepareUpstreamCallForSource(ctx, 200, "")
 	require.NoError(t, err, "shadow resolve should succeed; got error: %v", err)
 	require.Equal(t, "org-parent123", chatGPTAccountID,
 		"prepareUpstreamCallForSource should use parent's chatgpt_account_id after shadow resolve")

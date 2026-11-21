@@ -40,6 +40,7 @@ func TestOpenAIResultSourcesRespectEffectiveQuotaWorkspace(t *testing.T) {
 			require.Equal(t, tc.auth, MatchOpenAIResultSource(expected, after, after, false))
 			require.Equal(t, tc.ownerFact, OpenAIResultScope(expected) == OpenAIResultScope(current))
 			require.Equal(t, tc.auth, OpenAIResultCredentialScope(expected) == OpenAIResultCredentialScope(current))
+			require.Equal(t, tc.auth, openAIAutoResetSourceScope(expected) == openAIAutoResetSourceScope(current))
 		})
 	}
 }
