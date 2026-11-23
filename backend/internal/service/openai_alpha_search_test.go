@@ -621,11 +621,30 @@ func TestForwardAlphaSearchOAuthNotFoundPassesThrough(t *testing.T) {
 }
 
 func TestShouldApplyOpenAIAlphaSearchAccountErrorSideEffects(t *testing.T) {
-	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusUnauthorized))
-	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusNotFound))
-	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusMethodNotAllowed))
-	require.True(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusForbidden))
-	require.True(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusTooManyRequests))
+	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusUnauthorized, "", nil))
+	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusNotFound, "", nil))
+	require.False(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusMethodNotAllowed, "", nil))
+	require.True(t, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusTooManyRequests, "", nil))
+
+	for _, tc := range []struct {
+		name    string
+		message string
+		body    string
+		want    bool
+	}{
+		{"literature_unavailable", "Literature search is unavailable.", `{"detail":"Literature search is unavailable."}`, false},
+		{"empty", "", "", false},
+		{"permission_denied", "Forbidden", `{"error":{"type":"permission_error","code":"forbidden"}}`, false},
+		{"disabled_message_without_code", "Account is disabled", `{"error":{"message":"Account is disabled"}}`, false},
+		{"authentication_token_error", "Invalid token", `{"error":{"type":"authentication_error","code":"invalid_token","message":"Invalid token"}}`, false},
+		{"echoed_access_state", "Invalid input", `{"error":{"code":"invalid_request_error","message":"Invalid input"},"echo":{"code":"account_disabled"}}`, false},
+		{"deactivated_workspace", "Workspace is deactivated", `{"error":{"code":"deactivated_workspace","message":"Workspace is deactivated"}}`, true},
+		{"disabled_account", "Account is disabled", `{"error":{"code":"account_disabled","message":"Account is disabled"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(http.StatusForbidden, tc.message, []byte(tc.body)))
+		})
+	}
 }
 
 func TestOpenAIAlphaSearchSchedulingModelUsesCanonicalAccountMapping(t *testing.T) {
