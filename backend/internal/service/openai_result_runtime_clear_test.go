@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -73,6 +74,82 @@ func TestOpenAIObservedRuntimeClearPreservesIndependentUpdates(t *testing.T) {
 
 			require.True(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
 			require.True(t, gateway.openAIOAuth429RetryDeadlineForSource(source, account).IsZero())
+		})
+	}
+}
+
+type interleavedOpenAIRecoveryRepository struct {
+	AccountRepository
+	afterObservation func()
+}
+
+func (repository *interleavedOpenAIRecoveryRepository) RecoverOpenAIResultState(context.Context, *OpenAIResultSource) (OpenAIResultRecovery, error) {
+	repository.afterObservation()
+	return OpenAIResultRecovery{
+		OpenAIResultWrite: OpenAIResultWrite{Matched: true},
+		SuccessfulTestRecoveryResult: SuccessfulTestRecoveryResult{
+			ClearedRateLimit: true,
+		},
+	}, nil
+}
+
+func TestOpenAIRecoveryConsumersPreserveRestartedRetryWindow(t *testing.T) {
+	consumers := []struct {
+		name    string
+		recover func(*testing.T, *RateLimitService, *Account, *OpenAIResultSource)
+	}{
+		{
+			name: "successful account test recovery",
+			recover: func(t *testing.T, rateLimits *RateLimitService, account *Account, source *OpenAIResultSource) {
+				result, err := rateLimits.RecoverAccountAfterSuccessfulTestForSource(context.Background(), account.ID, source, AccountRecoveryOptions{})
+				require.NoError(t, err)
+				require.True(t, result.Matched)
+				require.True(t, result.ClearedRateLimit)
+			},
+		},
+		{
+			name: "scheduled test recovery",
+			recover: func(_ *testing.T, rateLimits *RateLimitService, account *Account, source *OpenAIResultSource) {
+				runner := &ScheduledTestRunnerService{rateLimitSvc: rateLimits}
+				runner.tryRecoverAccount(context.Background(), account.ID, 1, source)
+			},
+		},
+		{
+			name: "quota reset post process",
+			recover: func(t *testing.T, rateLimits *RateLimitService, account *Account, source *OpenAIResultSource) {
+				result := RunOpenAIQuotaResetPostProcess(context.Background(), account.ID, nil, rateLimits, nil, &OpenAIQuotaResetResult{resultSource: source})
+				require.True(t, result.AccountStateRecovered)
+				require.Empty(t, result.WarningCode)
+			},
+		},
+	}
+	for _, consumer := range consumers {
+		t.Run(consumer.name, func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			account := openAITokenSourceAccount()
+			source := &OpenAIResultSource{Selected: account, Credential: account}
+			oldStart := time.Now().Add(-time.Minute)
+			gateway.openaiResultRuntime.Store(account.ID, openAIResultRuntimeEntries{
+				"fact:" + OpenAIResultScope(source): {retryStartedAt: oldStart},
+			})
+			var restartedDeadline time.Time
+			recoveryCalls := 0
+			repository := &interleavedOpenAIRecoveryRepository{
+				afterObservation: func() {
+					recoveryCalls++
+					gateway.ReportOpenAIAccountScheduleResultForSource(source, account, "gpt-5.1", OpenAIAccountScheduleSucceeded, nil)
+					require.True(t, gateway.ShouldRetryOpenAIOAuth429ForSource(source, account, nil, nil))
+					restartedDeadline = gateway.openAIOAuth429RetryDeadlineForSource(source, account)
+				},
+			}
+			rateLimits := NewRateLimitService(repository, nil, nil, nil, nil)
+			rateLimits.SetAccountRuntimeBlocker(gateway)
+
+			consumer.recover(t, rateLimits, account, source)
+
+			require.Equal(t, 1, recoveryCalls)
+			require.NotEqual(t, oldStart.Add(openAIOAuth429RetryWindow), restartedDeadline)
+			require.Equal(t, restartedDeadline, gateway.openAIOAuth429RetryDeadlineForSource(source, account))
 		})
 	}
 }

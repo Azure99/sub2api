@@ -88,6 +88,7 @@
       <span
         class="inline-flex items-center rounded px-1.5 py-0.5 font-medium"
         :class="autoResetStateClass"
+        :title="autoResetState.status === 'resetting' ? t('admin.accounts.openaiQuotaReset.autoResetRegisteredHint') : undefined"
       >
         {{ autoResetStateLabel }}
         <span v-if="autoResetState.trigger_window" class="ml-1 tabular-nums">

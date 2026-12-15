@@ -17,6 +17,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/google/uuid"
+	gocache "github.com/patrickmn/go-cache"
 )
 
 const (
@@ -60,9 +61,10 @@ type OpenAIAutoResetCreditState struct {
 
 type openAIAutoResetQuota interface {
 	QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error)
+	QueryUsageForAutoReset(ctx context.Context, accountID int64, expectedScope string) (*OpenAIQuotaUsage, error)
 	CacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits) error
 	CachePostResetSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error
-	ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error)
+	ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string, expectedSource *OpenAIResultSource) (*OpenAIQuotaResetResult, error)
 }
 
 type openAIAutoResetContextKey struct{}
@@ -82,20 +84,17 @@ func isOpenAIAutoResetContext(ctx context.Context) bool {
 	return value
 }
 
-type openAIAutoResetRecovery interface {
-	RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error)
-}
-
 // OpenAIQuotaAutoResetService 通过小型去重队列承接实时信号，并用分钟扫描补偿
 // 重启、漏事件和多实例读取；真正消费仍由 PostgreSQL 幂等记录串行化。
 type OpenAIQuotaAutoResetService struct {
-	accountRepo AccountRepository
-	quota       openAIAutoResetQuota
-	recoverer   openAIAutoResetRecovery
-	idempotency *IdempotencyCoordinator
-	audit       *AuditLogService
-	settings    *SettingService
-	leaderLock  LeaderLockCache
+	accountRepo     AccountRepository
+	quota           openAIAutoResetQuota
+	recoverer       openAIQuotaResetWorkflowRecoverer
+	idempotency     *IdempotencyCoordinator
+	audit           *AuditLogService
+	settings        *SettingService
+	leaderLock      LeaderLockCache
+	consumedResults *gocache.Cache
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -110,7 +109,7 @@ type OpenAIQuotaAutoResetService struct {
 func NewOpenAIQuotaAutoResetService(
 	accountRepo AccountRepository,
 	quota openAIAutoResetQuota,
-	recoverer openAIAutoResetRecovery,
+	recoverer openAIQuotaResetWorkflowRecoverer,
 	idempotency *IdempotencyCoordinator,
 	audit *AuditLogService,
 	settings *SettingService,
@@ -118,17 +117,18 @@ func NewOpenAIQuotaAutoResetService(
 ) *OpenAIQuotaAutoResetService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &OpenAIQuotaAutoResetService{
-		accountRepo: accountRepo,
-		quota:       quota,
-		recoverer:   recoverer,
-		idempotency: idempotency,
-		audit:       audit,
-		settings:    settings,
-		leaderLock:  leaderLock,
-		ctx:         ctx,
-		cancel:      cancel,
-		queue:       make(chan int64, openAIAutoResetQueueCapacity),
-		owner:       uuid.NewString(),
+		accountRepo:     accountRepo,
+		quota:           quota,
+		recoverer:       recoverer,
+		idempotency:     idempotency,
+		audit:           audit,
+		settings:        settings,
+		leaderLock:      leaderLock,
+		consumedResults: gocache.New(gocache.NoExpiration, 0),
+		ctx:             ctx,
+		cancel:          cancel,
+		queue:           make(chan int64, openAIAutoResetQueueCapacity),
+		owner:           uuid.NewString(),
 	}
 }
 
@@ -217,6 +217,7 @@ func (s *OpenAIQuotaAutoResetService) runScanner() {
 }
 
 func (s *OpenAIQuotaAutoResetService) scanEnabledAccounts(ctx context.Context) {
+	s.consumedResults.DeleteExpired()
 	release, scan := s.tryAcquireScanLock(ctx)
 	if !scan {
 		return
@@ -287,6 +288,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		}
 		return nil
 	}
+	resultSource := openAIAuxResultSource(account, account)
 	config := ResolveOpenAIAutoResetCreditConfig(account)
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return nil
@@ -316,7 +318,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 				} else {
 					state.Status = OpenAIAutoResetStatusNoCredit
 				}
-				return s.persistState(ctx, accountID, state)
+				return s.persistState(ctx, resultSource, accountID, state)
 			}
 		}
 		return nil
@@ -329,19 +331,22 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		CheckedAt:      now.UTC().Format(time.RFC3339),
 	}
 	copyOpenAIAutoResetAttempt(checking, state)
-	if err := s.persistState(ctx, accountID, checking); err != nil {
+	if err := s.persistState(ctx, resultSource, accountID, checking); err != nil {
 		return err
 	}
 
 	usage, err := s.quota.QueryUsage(ctx, accountID)
+	if usage != nil {
+		resultSource = usage.resultSource
+	}
 	if err != nil || usage == nil {
-		return s.failState(ctx, accountID, checking, "RESET_CREDIT_QUERY_FAILED", err)
+		return s.failState(ctx, resultSource, accountID, checking, "RESET_CREDIT_QUERY_FAILED", err)
 	}
 	if err := s.persistFreshUsage(ctx, accountID, usage, now); err != nil {
-		return s.failState(ctx, accountID, checking, "USAGE_SNAPSHOT_WRITE_FAILED", err)
+		return s.failState(ctx, resultSource, accountID, checking, "USAGE_SNAPSHOT_WRITE_FAILED", err)
 	}
 	if usage.RateLimitResetCredits == nil {
-		return s.failState(ctx, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
+		return s.failState(ctx, resultSource, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
 	}
 
 	// 查询期间管理员可能关闭开关或调整触发窗口；消费前重新读取账号，确保尚未发出的任务可取消。
@@ -370,11 +375,15 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			CheckedAt:      now.UTC().Format(time.RFC3339),
 		}
 		copyOpenAIAutoResetAttempt(next, latestState)
-		return s.persistState(ctx, accountID, next)
+		return s.persistState(ctx, resultSource, accountID, next)
 	}
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return finalizeWithoutRedeem("")
 	}
+	if openAIQuotaObservationSuperseded(usage, account) {
+		return finalizeWithoutRedeem("")
+	}
+	now = time.Now()
 	assessment = s.assessUsage(usage, account, config, now)
 	if !assessment.resetReached {
 		return finalizeWithoutRedeem(assessment.triggerWindow)
@@ -392,7 +401,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			ErrorCode:      "NO_RESET_CREDIT",
 		}
 		copyOpenAIAutoResetAttempt(noCredit, latestState)
-		return s.persistState(ctx, accountID, noCredit)
+		return s.persistState(ctx, resultSource, accountID, noCredit)
 	}
 
 	cycleSeed := openAIAutoResetCycleSeed(usage)
@@ -412,7 +421,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			CheckedAt:      now.UTC().Format(time.RFC3339),
 		}
 		copyOpenAIAutoResetAttempt(failed, attemptState)
-		return s.failState(ctx, accountID, failed, infraerrors.Reason(selectErr), selectErr)
+		return s.failState(ctx, resultSource, accountID, failed, infraerrors.Reason(selectErr), selectErr)
 	}
 	creditHash := shortOpenAIAutoResetHash(candidate.ID)
 	stableKey := fmt.Sprintf("oarc:%d:%s:%s", accountID, creditHash, cycleHash)
@@ -425,9 +434,31 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		AttemptCycleHash:  cycleHash,
 		AttemptCreditHash: creditHash,
 	}
-	if err := s.persistState(ctx, accountID, resetting); err != nil {
+	if err := s.persistState(ctx, resultSource, accountID, resetting); err != nil {
 		return err
 	}
+
+	account, err = s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil {
+		return err
+	}
+	if !isOpenAIAutoResetCreditAccount(account) || !account.IsActive() || !account.Schedulable {
+		return nil
+	}
+	config = ResolveOpenAIAutoResetCreditConfig(account)
+	if !config.Enabled {
+		return nil
+	}
+	if openAIQuotaObservationSuperseded(usage, account) {
+		return nil
+	}
+	now = time.Now()
+	assessment = s.assessUsage(usage, account, config, now)
+	if !assessment.resetReached {
+		return nil
+	}
+	var consumedResult *OpenAIQuotaResetResult
+	resultExpiresAt := time.Now().Add(openAIAutoResetAttemptTTL)
 	result, err := s.idempotency.Execute(ctx, IdempotencyExecuteOptions{
 		Scope:          "openai_auto_reset_credit",
 		ActorScope:     fmt.Sprintf("account:%d", accountID),
@@ -442,13 +473,17 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		TTL:        openAIAutoResetAttemptTTL,
 		RequireKey: true,
 	}, func(execCtx context.Context) (any, error) {
-		resetResult, resetErr := s.quota.ResetCreditTargeted(execCtx, accountID, candidate.ID, redeemRequestID)
+		resetResult, resetErr := s.quota.ResetCreditTargeted(execCtx, accountID, candidate.ID, redeemRequestID, resultSource)
 		if resetErr != nil {
+			if resetResult != nil {
+				resultSource = resetResult.resultSource
+			}
 			return nil, resetErr
 		}
 		if resetResult == nil {
 			return nil, infraerrors.InternalServer("OPENAI_AUTO_RESET_EMPTY_RESULT", "automatic reset returned an empty result")
 		}
+		consumedResult = resetResult
 		// 幂等表只保存脱敏结果，避免上游返回的卡 ID 被持久化到响应体列。
 		return openAIAutoResetConsumeResult{Code: resetResult.Code, WindowsReset: resetResult.WindowsReset}, nil
 	})
@@ -460,10 +495,26 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			return nil
 		}
 		s.recordAudit(accountID, assessment, available, "failed", 0, infraerrors.Reason(err))
-		return s.failState(ctx, accountID, resetting, infraerrors.Reason(err), err)
+		if resultSource == nil && reason == "OPENAI_AUTO_RESET_QUERY_SOURCE_CHANGED" {
+			return err
+		}
+		return s.failState(ctx, resultSource, accountID, resetting, infraerrors.Reason(err), err)
 	}
 
-	consumeResult := decodeOpenAIAutoResetConsumeResult(result.Data)
+	if result.Replayed {
+		consumedResult, err = s.readCurrentAccountAndReplayConsumedResult(ctx, stableKey, accountID)
+		if err != nil {
+			s.recordAudit(accountID, assessment, available, "recovery_failed", 0, infraerrors.Reason(err))
+			return err
+		}
+	} else {
+		s.rememberConsumedResult(stableKey, consumedResult, resultExpiresAt)
+	}
+	resultSource = consumedResult.resultSource
+	consumeResult := openAIAutoResetConsumeResult{
+		Code:         consumedResult.Code,
+		WindowsReset: consumedResult.WindowsReset,
+	}
 	if strings.EqualFold(strings.TrimSpace(consumeResult.Code), "no_credit") {
 		noCreditAt := time.Now().UTC().Format(time.RFC3339)
 		noCredit := &OpenAIAutoResetCreditState{
@@ -477,10 +528,17 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			AttemptCreditHash: creditHash,
 		}
 		s.recordAudit(accountID, assessment, available, "no_credit", 0, noCredit.ErrorCode)
-		return s.persistState(ctx, accountID, noCredit)
+		return s.persistState(ctx, resultSource, accountID, noCredit)
 	}
 	postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	post := RunOpenAIQuotaResetPostProcess(postCtx, accountID, s.quota, s.recoverer, s.accountRepo.GetByID)
+	var postQuota openAIQuotaResetWorkflowQuota = s.quota
+	if resultSource != nil {
+		postQuota = openAIAutoResetPostQuota{
+			openAIAutoResetQuota: s.quota,
+			expectedScope:        openAIAutoResetSourceScope(resultSource),
+		}
+	}
+	post := RunOpenAIQuotaResetPostProcess(postCtx, accountID, postQuota, s.recoverer, s.accountRepo.GetByID, consumedResult)
 	cancelPost()
 	if !post.AccountStateRecovered || post.WarningCode != "" {
 		code := post.WarningCode
@@ -488,7 +546,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			code = OpenAIQuotaResetWarningAccountRecoveryFailed
 		}
 		s.recordAudit(accountID, assessment, available, "recovery_failed", consumeResult.WindowsReset, code)
-		return s.failState(ctx, accountID, resetting, code, nil)
+		return s.failState(ctx, resultSource, accountID, resetting, code, nil)
 	}
 
 	successAt := time.Now().UTC().Format(time.RFC3339)
@@ -504,7 +562,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if post.Quota != nil && post.Quota.RateLimitResetCredits != nil {
 		success.AvailableCount = post.Quota.RateLimitResetCredits.AvailableCount
 	}
-	if err := s.persistState(ctx, accountID, success); err != nil {
+	if err := s.persistState(ctx, resultSource, accountID, success); err != nil {
 		return err
 	}
 	s.recordAudit(accountID, assessment, available, "success", consumeResult.WindowsReset, "")
@@ -525,16 +583,6 @@ type openAIAutoResetConsumeResult struct {
 	WindowsReset int    `json:"windows_reset"`
 }
 
-func decodeOpenAIAutoResetConsumeResult(value any) openAIAutoResetConsumeResult {
-	if typed, ok := value.(openAIAutoResetConsumeResult); ok {
-		return typed
-	}
-	raw, _ := json.Marshal(value)
-	var decoded openAIAutoResetConsumeResult
-	_ = json.Unmarshal(raw, &decoded)
-	return decoded
-}
-
 func (s *OpenAIQuotaAutoResetService) assessExtra(account *Account, config OpenAIAutoResetCreditConfig, now time.Time) openAIAutoResetAssessment {
 	utilization5h, _ := resolveOpenAIQuotaUtilization(account.Extra, "5h", now)
 	utilization7d, _ := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
@@ -543,8 +591,8 @@ func (s *OpenAIQuotaAutoResetService) assessExtra(account *Account, config OpenA
 
 func (s *OpenAIQuotaAutoResetService) assessUsage(usage *OpenAIQuotaUsage, account *Account, config OpenAIAutoResetCreditConfig, now time.Time) openAIAutoResetAssessment {
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
-	utilization5h := readOpenAIQuotaUsedPercent(updates, "5h") / 100
-	utilization7d := readOpenAIQuotaUsedPercent(updates, "7d") / 100
+	utilization5h, _ := resolveOpenAIQuotaUtilization(updates, "5h", now)
+	utilization7d, _ := resolveOpenAIQuotaUtilization(updates, "7d", now)
 	return s.buildAssessment(account, config, utilization5h, utilization7d)
 }
 
@@ -594,7 +642,11 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 		return nil
 	}
 	rateLimit := usage.RateLimit
-	snapshot := &OpenAICodexUsageSnapshot{UpdatedAt: now.UTC().Format(time.RFC3339)}
+	if rateLimit.PrimaryWindow == nil && rateLimit.SecondaryWindow == nil {
+		return nil
+	}
+	now = openAIQuotaObservationTime(usage, now)
+	snapshot := &OpenAICodexUsageSnapshot{UpdatedAt: now.UTC().Format(time.RFC3339Nano)}
 	applyWindow := func(window *OpenAIRateLimitWindow, primary bool) {
 		if window == nil {
 			return
@@ -620,7 +672,7 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage, now time.Time) error {
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
 	if len(updates) > 0 {
-		if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
+		if err := persistOpenAIQuotaResultExtra(ctx, s.accountRepo, usage.resultSource, accountID, updates); err != nil {
 			return err
 		}
 	}
@@ -773,14 +825,14 @@ func copyOpenAIAutoResetAttempt(target, source *OpenAIAutoResetCreditState) {
 	target.AttemptCreditHash = source.AttemptCreditHash
 }
 
-func (s *OpenAIQuotaAutoResetService) persistState(ctx context.Context, accountID int64, state *OpenAIAutoResetCreditState) error {
+func (s *OpenAIQuotaAutoResetService) persistState(ctx context.Context, source *OpenAIResultSource, accountID int64, state *OpenAIAutoResetCreditState) error {
 	if state == nil {
 		return nil
 	}
-	return s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{OpenAIAutoResetCreditStateExtraKey: state})
+	return persistOpenAIQuotaResultExtra(ctx, s.accountRepo, source, accountID, map[string]any{OpenAIAutoResetCreditStateExtraKey: state})
 }
 
-func (s *OpenAIQuotaAutoResetService) failState(ctx context.Context, accountID int64, state *OpenAIAutoResetCreditState, code string, cause error) error {
+func (s *OpenAIQuotaAutoResetService) failState(ctx context.Context, source *OpenAIResultSource, accountID int64, state *OpenAIAutoResetCreditState, code string, cause error) error {
 	if state == nil {
 		state = &OpenAIAutoResetCreditState{}
 	}
@@ -790,7 +842,7 @@ func (s *OpenAIQuotaAutoResetService) failState(ctx context.Context, accountID i
 	state.Status = OpenAIAutoResetStatusFailed
 	state.ErrorCode = code
 	state.LastResultAt = time.Now().UTC().Format(time.RFC3339)
-	if err := s.persistState(ctx, accountID, state); err != nil {
+	if err := s.persistState(ctx, source, accountID, state); err != nil {
 		return err
 	}
 	slog.Warn("openai_auto_reset_credit_failed",

@@ -1874,11 +1874,12 @@ export default {
         autoStatus: {
           checking: 'Checking',
           available: 'Credit available',
-          resetting: 'Auto-resetting',
+          resetting: 'Auto-reset attempt registered',
           success: 'Auto-reset succeeded',
           noCredit: 'No credit',
           failed: 'Auto-reset failed'
         },
+        autoResetRegisteredHint: 'Registered before dispatch. Disabling the triggering window during this interval may prevent dispatch. Recorded redemption results are available in audit logs.',
         confirmTitle: 'Confirm Weekly Limit Reset',
         confirmMessage: 'This will consume 1 reset credit to immediately restore the current window ({count} remaining). This action cannot be undone. Continue?'
       },

@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"log/slog"
+	"net/http"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 func openAIAuxResultSource(selected, credential *Account) *OpenAIResultSource {
@@ -28,6 +31,14 @@ func updateOpenAIAuxResultExtra(ctx context.Context, repo AccountRepository, sou
 	}
 	write, err := mustOpenAIResultRepository(repo).UpdateOpenAIResultUsage(ctx, source, updates)
 	return write.Matched, err
+}
+
+func persistOpenAIQuotaResultExtra(ctx context.Context, repo AccountRepository, source *OpenAIResultSource, accountID int64, updates map[string]any) error {
+	matched, err := updateOpenAIAuxResultExtra(ctx, repo, source, accountID, updates)
+	if err == nil && !matched {
+		err = infraerrors.New(http.StatusConflict, "OPENAI_QUOTA_RESULT_SOURCE_CHANGED", "the quota result no longer belongs to the current account credentials")
+	}
+	return err
 }
 
 func (s *AccountTestService) persistOpenAITestExtra(ctx context.Context, source *OpenAIResultSource, account *Account, updates map[string]any) {

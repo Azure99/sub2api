@@ -181,7 +181,7 @@ func TestResetCreditShadowRejected(t *testing.T) {
 	repo := &stubQuotaAccountRepo{
 		accounts: map[int64]*Account{200: shadow},
 	}
-	// privacyClientFactory 故意为 nil —— 若流程误到上游则 prepareUpstreamCall 会先在
+	// privacyClientFactory 故意为 nil —— 若流程误到上游则 loadOpenAIQuotaCallWithToken 会先在
 	// 配置检查处报错，但我们在此之前就应该拦截并返回 ErrSparkShadowResetNotSupported。
 	svc := &OpenAIQuotaService{accountRepo: repo}
 
@@ -211,7 +211,7 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	defer srv.Close()
 
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, newQuotaRedirectingFactory(srv), nil)
-	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456")
+	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456", nil)
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)
 	require.Equal(t, map[string]string{
@@ -343,13 +343,13 @@ func TestResetCreditAgentIdentityReusesConcurrentlyRecoveredTask(t *testing.T) {
 	require.Equal(t, "task-reset-concurrent", decodeAgentAssertionTask(t, assertions[1]))
 }
 
-// ── Part B: prepareUpstreamCall 影子 resolve ──────────────────────────────
+// ── Part B: loadOpenAIQuotaCallWithToken 影子 resolve ──────────────────────────────
 
 // TestPrepareUpstreamCallShadowResolve 验证影子账号（200）QueryUsage 时:
 //   - 不因 chatgpt_account_id 为空而报错
 //   - 使用母账号（100）的 chatgpt_account_id("org-parent123")
 //
-// 测试策略: 直接调用包内可见的 prepareUpstreamCall，注入 stubTokenCache（命中路径）
+// 测试策略: 直接调用包内可见的 loadOpenAIQuotaCallWithToken，注入 stubTokenCache（命中路径）
 // 和 stubQuotaAccountRepo（同时持有影子+母账号），绕开 /wham/usage HTTP 往返。
 // 这比 httptest 端到端 mock 更轻量且对实现细节的耦合更低。
 func TestPrepareUpstreamCallShadowResolve(t *testing.T) {
@@ -383,15 +383,15 @@ func TestPrepareUpstreamCallShadowResolve(t *testing.T) {
 	}}
 	tokenProvider := NewOpenAITokenProvider(repo, tokenCache, nil)
 
-	// privacyClientFactory 可以是任意合法工厂；prepareUpstreamCall 在返回前不调用它
+	// privacyClientFactory 可以是任意合法工厂；loadOpenAIQuotaCallWithToken 在返回前不调用它
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, func(_ string) (*req.Client, error) {
 		return req.C(), nil
 	}, nil)
 
-	_, chatGPTAccountID, _, _, err := svc.prepareUpstreamCall(ctx, 200)
+	prepared, err := svc.loadOpenAIQuotaCallWithToken(ctx, 200, "")
 	require.NoError(t, err, "shadow resolve should succeed; got error: %v", err)
-	require.Equal(t, "org-parent123", chatGPTAccountID,
-		"prepareUpstreamCall should use parent's chatgpt_account_id after shadow resolve")
+	require.Equal(t, "org-parent123", prepared.WorkspaceID,
+		"loadOpenAIQuotaCallWithToken should use parent's chatgpt_account_id after shadow resolve")
 }
 
 func TestQueryUsageAgentIdentityUsesAssertionWithoutOAuthToken(t *testing.T) {
@@ -735,22 +735,22 @@ func TestCachePostResetSnapshot(t *testing.T) {
 
 // TestResetCreditGetByIDError_FailsClosed 验证守卫「失败关闭」语义：
 // 当守卫的 GetByID 发生瞬时错误时，ResetCredit 必须立即返回该错误，
-// 不得旁路进入 prepareUpstreamCall（否则影子账号会借 resolve 路径操作母账号）。
+// 不得旁路进入 loadOpenAIQuotaCallWithToken（否则影子账号会借 resolve 路径操作母账号）。
 //
 // 区分方法：privacyClientFactory/tokenProvider 留 nil；
-//   - 旁路路径：prepareUpstreamCall 配置检查先命中，报 "not configured"
+//   - 旁路路径：loadOpenAIQuotaCallWithToken 配置检查先命中，报 "not configured"
 //   - 守卫正确关闭：报 "account not found"（来自守卫的 infraerrors）
 func TestResetCreditGetByIDError_FailsClosed(t *testing.T) {
 	// 空 map：GetByID(200) 返回 "account 200 not found"
 	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{}}
 	// tokenProvider / privacyClientFactory 故意为 nil：
-	// 若代码泄漏到 prepareUpstreamCall，会因配置检查而报 "not configured" 而非 "account not found"。
+	// 若代码泄漏到 loadOpenAIQuotaCallWithToken，会因配置检查而报 "not configured" 而非 "account not found"。
 	svc := &OpenAIQuotaService{accountRepo: repo}
 
 	_, err := svc.ResetCredit(context.Background(), 200)
 	require.Error(t, err, "GetByID error must propagate; got nil")
 	require.NotContains(t, err.Error(), "not configured",
-		"error reached prepareUpstreamCall config-check — guard did not fail-closed; got: %v", err)
+		"error reached loadOpenAIQuotaCallWithToken config-check — guard did not fail-closed; got: %v", err)
 }
 
 // TestQueryUsageShadowResolve_EndToEnd 是端到端补充：通过 httptest 服务真实 /wham/usage

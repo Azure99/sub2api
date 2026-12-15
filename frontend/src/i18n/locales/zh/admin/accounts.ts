@@ -639,11 +639,12 @@ export default {
         autoStatus: {
           checking: '检测中',
           available: '卡可用',
-          resetting: '自动重置中',
+          resetting: '自动兑换已登记',
           success: '自动重置成功',
           noCredit: '无卡',
           failed: '自动重置失败'
         },
+        autoResetRegisteredHint: '该状态在发送请求前登记；登记后关闭触发窗口可能使请求没有发出。已记录的兑换结果可在审计日志中核对。',
         confirmTitle: '确认重置周限',
         confirmMessage: '将消耗 1 次重置次数立即恢复当前窗口，剩余 {count} 次。此操作不可撤销，确定继续吗？'
       },

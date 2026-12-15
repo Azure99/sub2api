@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -252,4 +254,107 @@ func TestOpenAIManagementTestsKeepSparkQuotaDimension(t *testing.T) {
 			t.Logf("model=%s mode=%s status=%d selected=%d quota=%v row_status=%s reset=%v", expectedModel, scenario.mode, scenario.status, selectedID, stored.Extra["codex_5h_used_percent"], stored.Status, stored.RateLimitResetAt)
 		})
 	}
+}
+
+func TestOpenAIManagementRefreshKeepsNewestCreditsObservation(t *testing.T) {
+	ctx := context.Background()
+	repository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+	account := createManagementQuotaAccount(t, repository)
+	firstDetailsStarted := make(chan struct{})
+	releaseFirstDetails := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirstDetails) }) }
+	defer release()
+	var usageRequests atomic.Int32
+	var detailRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		assert.Equal(t, http.MethodGet, request.Method)
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/backend-api/wham/usage":
+			switch usageRequests.Add(1) {
+			case 1:
+				_, _ = writer.Write([]byte(`{"credits":{"has_credits":true,"balance":"11.25"}}`))
+			case 2:
+				_, _ = writer.Write([]byte(`{"credits":{"has_credits":true,"balance":"22.50"}}`))
+			default:
+				_, _ = writer.Write([]byte(`{}`))
+			}
+		case "/backend-api/wham/rate-limit-reset-credits":
+			if detailRequests.Add(1) == 1 {
+				close(firstDetailsStarted)
+				select {
+				case <-releaseFirstDetails:
+				case <-request.Context().Done():
+					return
+				}
+				_, _ = writer.Write([]byte(`{"available_count":1,"credits":[{"expires_at":"2030-01-01T00:00:00Z"}]}`))
+				return
+			}
+			_, _ = writer.Write([]byte(`{"available_count":0,"credits":[]}`))
+		default:
+			t.Errorf("unexpected local request: %s", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer func() {
+		release()
+		server.Close()
+	}()
+	quota := newManagementQuotaService(repository, managementQuotaLocalUpstream(t, server))
+	handler := adminhandler.NewOpenAIOAuthHandler(nil, nil, quota, nil)
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/openai/accounts/:id/quota/refresh", handler.RefreshQuota)
+	refresh := func() *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/openai/accounts/"+strconv.FormatInt(account.ID, 10)+"/quota/refresh", nil)
+		router.ServeHTTP(response, request)
+		return response
+	}
+	firstCompleted := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstCompleted <- refresh() }()
+	select {
+	case <-firstDetailsStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first usage query did not reach its detail request")
+	}
+	// The existing balance timestamp has second precision. Cross the boundary
+	// after the first main response has already been decoded and timestamped.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	secondResponse := refresh()
+	require.Equal(t, http.StatusOK, secondResponse.Code, secondResponse.Body.String())
+	var second struct {
+		Data service.OpenAIQuotaUsage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(secondResponse.Body.Bytes(), &second))
+	require.NotNil(t, second.Data.Credits)
+	require.Equal(t, "22.50", *second.Data.Credits.Balance)
+	release()
+	var firstResponse *httptest.ResponseRecorder
+	select {
+	case firstResponse = <-firstCompleted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first refresh did not finish after releasing its details")
+	}
+	require.Equal(t, http.StatusOK, firstResponse.Code, firstResponse.Body.String())
+	var first struct {
+		Data service.OpenAIQuotaUsage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(firstResponse.Body.Bytes(), &first))
+	require.Less(t, first.Data.FetchedAt, second.Data.FetchedAt)
+	stored, err := repository.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	snapshot := stored.Extra["codex_credits_snapshot"].(map[string]any)
+	assert.EqualValues(t, second.Data.FetchedAt, snapshot["fetched_at"])
+	assert.Equal(t, "22.50", snapshot["credits"].(map[string]any)["balance"])
+	assert.EqualValues(t, 1, stored.Extra["codex_reset_credit_snapshot"].(map[string]any)["available_count"], "detail snapshots keep their existing independent write behavior")
+	t.Logf("first_fetched_at=%d second_fetched_at=%d committed_snapshot=%v", first.Data.FetchedAt, second.Data.FetchedAt, snapshot)
+
+	unknownResponse := refresh()
+	require.Equal(t, http.StatusOK, unknownResponse.Code, unknownResponse.Body.String())
+	stored, err = repository.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	snapshot = stored.Extra["codex_credits_snapshot"].(map[string]any)
+	assert.Nil(t, snapshot["credits"], "a successful observation with missing credits remains unknown")
 }

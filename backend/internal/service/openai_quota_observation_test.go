@@ -113,3 +113,21 @@ data: {"type":"response.completed","response":{"id":"resp_quota_time","output":[
 		}
 	})
 }
+
+func TestQueryUsageWindowProjectionRetainsFetchedAt(t *testing.T) {
+	observedAt := time.Date(2026, time.December, 16, 12, 0, 0, 0, time.UTC)
+	usage := &OpenAIQuotaUsage{
+		FetchedAt: observedAt.Unix(),
+		RateLimit: &OpenAIRateLimit{
+			PrimaryWindow: &OpenAIRateLimitWindow{
+				UsedPercent:        42,
+				LimitWindowSeconds: int64((5 * time.Hour).Seconds()),
+				ResetAfterSeconds:  int64((15 * time.Minute).Seconds()),
+			},
+		},
+	}
+	updates := buildOpenAIAutoResetUsageUpdates(usage, observedAt.Add(10*time.Second))
+
+	require.Equal(t, observedAt.Format(time.RFC3339), updates["codex_usage_updated_at"])
+	require.Equal(t, observedAt.Add(15*time.Minute).Format(time.RFC3339), updates["codex_5h_reset_at"])
+}

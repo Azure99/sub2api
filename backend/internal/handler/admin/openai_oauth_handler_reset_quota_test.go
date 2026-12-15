@@ -71,6 +71,17 @@ type openAIAccountStateRecovererStub struct {
 	lastCtxErr  error
 }
 
+func (s *openAIAccountStateRecovererStub) RecoverAccountAfterSuccessfulTestForSource(ctx context.Context, accountID int64, _ *service.OpenAIResultSource, options service.AccountRecoveryOptions) (*service.OpenAIResultRecovery, error) {
+	recovered, err := s.RecoverAccountState(ctx, accountID, options)
+	if err != nil {
+		return nil, err
+	}
+	return &service.OpenAIResultRecovery{
+		OpenAIResultWrite:            service.OpenAIResultWrite{Matched: true},
+		SuccessfulTestRecoveryResult: *recovered,
+	}, nil
+}
+
 func (s *openAIAccountStateRecovererStub) RecoverAccountState(ctx context.Context, accountID int64, options service.AccountRecoveryOptions) (*service.SuccessfulTestRecoveryResult, error) {
 	s.calls++
 	s.accountID = accountID

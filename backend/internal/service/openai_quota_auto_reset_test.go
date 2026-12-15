@@ -349,6 +349,21 @@ func (r *autoResetTestAccountRepo) UpdateExtra(_ context.Context, id int64, upda
 	return nil
 }
 
+type autoResetWindowDisabledAfterResettingRepo struct {
+	*autoResetTestAccountRepo
+}
+
+func (r *autoResetWindowDisabledAfterResettingRepo) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
+	if err := r.autoResetTestAccountRepo.UpdateExtra(ctx, id, updates); err != nil {
+		return err
+	}
+	state, exists := updates[OpenAIAutoResetCreditStateExtraKey].(*OpenAIAutoResetCreditState)
+	if exists && state.Status == OpenAIAutoResetStatusResetting {
+		r.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
+	}
+	return nil
+}
+
 type autoResetTestQuota struct {
 	usage        *OpenAIQuotaUsage
 	resetCalls   atomic.Int32
@@ -375,6 +390,10 @@ func (q *autoResetTestQuota) QueryUsage(context.Context, int64) (*OpenAIQuotaUsa
 	return &copy, nil
 }
 
+func (q *autoResetTestQuota) QueryUsageForAutoReset(ctx context.Context, accountID int64, _ string) (*OpenAIQuotaUsage, error) {
+	return q.QueryUsage(ctx, accountID)
+}
+
 func (q *autoResetTestQuota) CacheResetCreditsSnapshot(context.Context, int64, *OpenAIRateLimitResetCredits) error {
 	return nil
 }
@@ -383,7 +402,7 @@ func (q *autoResetTestQuota) CachePostResetSnapshot(context.Context, int64, *Ope
 	return nil
 }
 
-func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, creditID, redeemRequestID string, _ *OpenAIResultSource) (*OpenAIQuotaResetResult, error) {
 	if creditID == "" || redeemRequestID == "" {
 		panic("targeted reset identifiers must be present")
 	}
@@ -404,6 +423,12 @@ func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, cre
 }
 
 type autoResetTestRecoverer struct{}
+
+func (autoResetTestRecoverer) RecoverAccountAfterSuccessfulTestForSource(context.Context, int64, *OpenAIResultSource, AccountRecoveryOptions) (*OpenAIResultRecovery, error) {
+	return &OpenAIResultRecovery{
+		OpenAIResultWrite: OpenAIResultWrite{Matched: true},
+	}, nil
+}
 
 func (autoResetTestRecoverer) RecoverAccountState(context.Context, int64, AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
 	return &SuccessfulTestRecoveryResult{ClearedRateLimit: true}, nil
@@ -671,6 +696,14 @@ func TestOpenAIQuotaAutoResetService_CancelsRedeemWhenTriggerWindowDisabledMidFl
 		require.Empty(t, state.TriggerWindow)
 		require.Empty(t, state.AttemptCreditHash)
 		require.Empty(t, state.AttemptCycleHash)
+	})
+
+	t.Run("resetting持久化后关闭5h仍在消费前取消兑换", func(t *testing.T) {
+		service, repo, quota := newFixture()
+		service.accountRepo = &autoResetWindowDisabledAfterResettingRepo{autoResetTestAccountRepo: repo}
+		require.NoError(t, service.evaluateAccount(context.Background(), repo.account.ID))
+		require.Zero(t, quota.resetCalls.Load())
+		require.Equal(t, OpenAIAutoResetStatusResetting, repo.stateForTest().Status)
 	})
 
 	t.Run("查询期间另一实例已成功兑换且管理员关闭5h时不得覆写成功态", func(t *testing.T) {

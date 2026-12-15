@@ -245,7 +245,7 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimitedForSource(ctx contex
 	if s == nil || !isOpenAIOAuthAccount(account) {
 		return
 	}
-	// Spark 影子：不按 /responses 429 的 global x-codex-* 信号做内存运行时熔断(同 handle429ForSource,外审第8轮 P1)。
+	// Spark 影子不按 /responses 429 的 global x-codex-* 信号做内存运行时熔断，与 handle429ForSource 保持一致。
 	// 同时避免把 spark 的 429 计入全局 429 storm 计数(recordOpenAIOAuth429),否则会误伤母账号 failover 决策。
 	if account.IsShadow() {
 		return

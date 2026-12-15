@@ -75,6 +75,7 @@ type OpenAIRateLimitResetCreditDetail struct {
 type OpenAIRateLimitResetCredits struct {
 	AvailableCount int                                `json:"available_count"`
 	Credits        []OpenAIRateLimitResetCreditDetail `json:"credits,omitempty"`
+	resultSource   *OpenAIResultSource
 }
 
 // OpenAICredits is the spendable Codex credit balance from /wham/usage.
@@ -105,7 +106,9 @@ type OpenAIQuotaUsage struct {
 	RateLimitResetCredits *OpenAIRateLimitResetCredits `json:"rate_limit_reset_credits,omitempty"`
 	Credits               *OpenAICredits               `json:"credits,omitempty"`
 	FetchedAt             int64                        `json:"fetched_at"`
+	observedAt            time.Time
 	autoResetCandidates   []openAIAutoResetCreditCandidate
+	resultSource          *OpenAIResultSource
 }
 
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
@@ -127,6 +130,7 @@ type OpenAIQuotaResetResult struct {
 	Code         string                  `json:"code"`
 	Credit       *OpenAIQuotaResetCredit `json:"credit,omitempty"`
 	WindowsReset int                     `json:"windows_reset"`
+	resultSource *OpenAIResultSource
 }
 
 // OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
@@ -165,26 +169,43 @@ func NewOpenAIQuotaService(
 // OAuth account. Returns infraerrors so the handler layer can map them to
 // stable error codes / HTTP statuses.
 func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	return s.queryUsage(ctx, accountID, "")
+}
+
+// QueryUsageForAutoReset keeps post-consumption queries on the consumed AT.
+func (s *OpenAIQuotaService) QueryUsageForAutoReset(ctx context.Context, accountID int64, expectedScope string) (*OpenAIQuotaUsage, error) {
+	if expectedScope == "" {
+		return nil, openAIAutoResetSourceUnavailable()
+	}
+	return s.queryUsage(ctx, accountID, expectedScope)
+}
+
+func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, expectedScope string) (*OpenAIQuotaUsage, error) {
 	ctx = WithOpenAIHTTPAccount(ctx, accountID)
-	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
+	prepared, err := s.loadOpenAIQuotaCallWithToken(ctx, accountID, expectedScope)
 	if err != nil {
 		return nil, err
 	}
 
-	client, err := s.privacyClientFactory(proxyURL)
+	failure := &OpenAIQuotaUsage{resultSource: prepared.Source}
+	var payload OpenAIQuotaUsage
+	client, err := s.privacyClientFactory(prepared.ProxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
+		return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
+	agentIdentity := prepared.Source == nil && s.isAgentIdentityAccount(ctx, accountID)
 
-	var payload OpenAIQuotaUsage
 	for recovered := false; ; {
-		quotaHeaders, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+		quotaHeaders, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, openAIQuotaHeaderOptions{
+			Source:        prepared.Source,
+			ReadOnly:      true,
+			ExpectedScope: expectedScope,
+		})
 		if headerErr != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
+			return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
 		resp, err := client.R().
 			SetContext(callCtx).
@@ -192,30 +213,34 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 			SetSuccessResult(&payload).
 			Get(chatGPTUsageURL)
 		if err != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_REQUEST_FAILED", "upstream request failed: %v", err)
+			return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_REQUEST_FAILED", "upstream request failed: %v", err)
 		}
 		if !resp.IsSuccessState() {
 			if agentIdentity && !recovered && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, []byte(resp.String())) {
 				recovered = true
 				if err := s.recoverAgentIdentityTask(ctx, accountID, expectedTaskID); err != nil {
-					return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "agent identity task recovery failed: %v", err)
+					return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "agent identity task recovery failed: %v", err)
 				}
 				continue
 			}
 			status := resp.StatusCode
 			if isOpenAIAutoResetContext(ctx) {
 				slog.Warn("openai_quota_query_failed", "account_id", accountID, "status", status, "source", "auto_reset")
-				return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "upstream returned %d", status)
+				return failure, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "upstream returned %d", status)
 			}
 			body := truncate(s.redactQuotaErrorBody(ctx, accountID, resp.String()), 240)
 			slog.Warn("openai_quota_query_failed", "account_id", accountID, "status", status, "body", body)
-			return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "upstream returned %d: %s", status, body)
+			return failure, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "upstream returned %d: %s", status, body)
 		}
 		break
 	}
 
-	payload.FetchedAt = time.Now().Unix()
-	details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
+	payload.observedAt = time.Now()
+	payload.FetchedAt = payload.observedAt.Unix()
+	details, detailErr := s.queryResetCreditDetails(callCtx, client, prepared.Source, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, accountID, expectedScope)
+	if detailErr != nil {
+		return failure, detailErr
+	}
 	if details != nil {
 		payload.autoResetCandidates = details.AutoResetCandidates
 		hasDetailCount := details.AvailableCount != nil
@@ -231,6 +256,10 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 		case details.CreditListPresent:
 			payload.RateLimitResetCredits.AvailableCount = details.AvailableCreditCount
 		}
+	}
+	payload.resultSource = prepared.Source
+	if payload.RateLimitResetCredits != nil {
+		payload.RateLimitResetCredits.resultSource = prepared.Source
 	}
 	return &payload, nil
 }
@@ -260,7 +289,7 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 	if usage == nil {
 		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_EMPTY_USAGE", "openai quota query returned an empty result")
 	}
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
+	if err := persistOpenAIQuotaResultExtra(ctx, s.accountRepo, usage.resultSource, accountID, map[string]any{
 		openaiQuotaCreditsKey: openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt},
 	}); err != nil {
 		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_CACHE_WRITE_FAILED", "failed to cache Codex credits").WithCause(err)
@@ -304,7 +333,7 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 		updates = make(map[string]any, 1)
 	}
 	updates[openaiQuotaResetCreditsKey] = credits
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
+	if err := persistOpenAIQuotaResultExtra(ctx, s.accountRepo, credits.resultSource, accountID, updates); err != nil {
 		return infraerrors.New(
 			http.StatusInternalServerError,
 			"OPENAI_QUOTA_CACHE_WRITE_FAILED",
@@ -314,11 +343,18 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 	return nil
 }
 
-func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, accessToken, chatGPTAccountID string, fedRAMP bool, accountID int64) *openAIRateLimitResetCreditDetails {
-	quotaHeaders, _, headerErr := s.buildCodexQuotaHeaders(ctx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, source *OpenAIResultSource, accessToken, chatGPTAccountID string, fedRAMP bool, accountID int64, expectedScope string) (*openAIRateLimitResetCreditDetails, error) {
+	quotaHeaders, _, headerErr := s.buildCodexQuotaHeaders(ctx, accountID, accessToken, chatGPTAccountID, fedRAMP, openAIQuotaHeaderOptions{
+		Source:        source,
+		ReadOnly:      true,
+		ExpectedScope: expectedScope,
+	})
 	if headerErr != nil {
+		if expectedScope != "" {
+			return nil, headerErr
+		}
 		slog.Warn("openai_quota_reset_credit_details_auth_failed", "account_id", accountID, "error", headerErr)
-		return nil
+		return nil, nil
 	}
 	resp, err := client.R().
 		SetContext(ctx).
@@ -326,24 +362,24 @@ func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client
 		Get(chatGPTRateLimitCreditsURL)
 	if err != nil {
 		slog.Warn("openai_quota_reset_credit_details_failed", "account_id", accountID, "error", err)
-		return nil
+		return nil, nil
 	}
 	if !resp.IsSuccessState() {
 		slog.Warn("openai_quota_reset_credit_details_failed", "account_id", accountID, "status", resp.StatusCode)
-		return nil
+		return nil, nil
 	}
 
 	details, err := parseOpenAIRateLimitResetCreditDetails(resp.Bytes())
 	if err != nil {
 		slog.Warn("openai_quota_reset_credit_details_parse_failed", "account_id", accountID, "error", err)
 		if details.AvailableCount == nil {
-			return nil
+			return nil, nil
 		}
 	}
 	if details.AvailableCount == nil && !details.CreditListPresent {
-		return nil
+		return nil, nil
 	}
-	return &details
+	return &details, nil
 }
 
 // ResetCredit consumes one rate_limit_reset_credit for the given OpenAI account.
@@ -356,21 +392,29 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_QUOTA_REDEEM_ID_FAILED", "failed to generate redeem id: %v", err)
 	}
-	return s.resetCredit(ctx, accountID, "", redeemRequestID, false)
+	return s.resetCredit(ctx, accountID, "", redeemRequestID, openAIQuotaResetOptions{})
 }
 
 // ResetCreditTargeted 使用固定卡 ID 与兑换 ID执行自动消费。调用方必须在重试时
 // 复用同一组参数；本方法不会回退到不带 credit_id 的旧消费方式。
-func (s *OpenAIQuotaService) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+func (s *OpenAIQuotaService) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string, expectedSource *OpenAIResultSource) (*OpenAIQuotaResetResult, error) {
 	creditID = strings.TrimSpace(creditID)
 	redeemRequestID = strings.TrimSpace(redeemRequestID)
 	if creditID == "" || redeemRequestID == "" {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_TARGETED_RESET_INVALID", "credit_id and redeem_request_id are required")
 	}
-	return s.resetCredit(ctx, accountID, creditID, redeemRequestID, true)
+	return s.resetCredit(ctx, accountID, creditID, redeemRequestID, openAIQuotaResetOptions{
+		Targeted:       true,
+		ExpectedSource: expectedSource,
+	})
 }
 
-func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, creditID, redeemRequestID string, targeted bool) (*OpenAIQuotaResetResult, error) {
+type openAIQuotaResetOptions struct {
+	Targeted       bool
+	ExpectedSource *OpenAIResultSource
+}
+
+func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, creditID, redeemRequestID string, options openAIQuotaResetOptions) (*OpenAIQuotaResetResult, error) {
 	ctx = WithOpenAIHTTPAccount(ctx, accountID)
 	ctx = WithScopedAdminAccountOperation(ctx, "openai.quota.reset")
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "openai.quota.reset", false); err != nil {
@@ -381,7 +425,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 	// must reset the parent account directly.
 	//
 	// Fail-closed: if the account cannot be loaded (transient DB error), we
-	// must NOT fall through to prepareUpstreamCall. That function resolves a
+	// must NOT fall through to loadOpenAIQuotaCallWithToken. That function resolves a
 	// shadow to its parent and would perform a parent-level reset — exactly
 	// what this guard must prevent. Return the load error instead.
 	if s.accountRepo != nil {
@@ -394,29 +438,44 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		}
 	}
 
-	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
+	prepared, err := s.loadOpenAIQuotaCallWithToken(ctx, accountID, "")
 	if err != nil {
 		return nil, err
 	}
 
-	client, err := s.privacyClientFactory(proxyURL)
+	if options.Targeted {
+		if options.ExpectedSource != nil || prepared.Source != nil {
+			if options.ExpectedSource == nil || prepared.Source == nil {
+				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_QUERY_SOURCE_CHANGED", "the quota query no longer matches the prepared account source")
+			}
+			if !MatchOpenAIResultSource(options.ExpectedSource, prepared.Source.Selected, prepared.Source.Credential, OpenAIResultMatchOwnerFact) {
+				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_QUERY_SOURCE_CHANGED", "the quota query no longer matches the prepared account source")
+			}
+		}
+	}
+
+	failure := &OpenAIQuotaResetResult{resultSource: prepared.Source}
+	client, err := s.privacyClientFactory(prepared.ProxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
+		return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
-	if !targeted {
+	agentIdentity := prepared.Source == nil && s.isAgentIdentityAccount(ctx, accountID)
+	if !options.Targeted {
 		// A manual reset spends the credit that expires first, like the automatic reset.
-		creditID = earliestOpenAIResetCreditID(s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID))
+		details, _ := s.queryResetCreditDetails(callCtx, client, prepared.Source, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, accountID, "")
+		creditID = earliestOpenAIResetCreditID(details)
 	}
 
-	var payload OpenAIQuotaResetResult
+	payload := OpenAIQuotaResetResult{resultSource: prepared.Source}
 	for recovered := false; ; {
-		headers, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+		headers, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, openAIQuotaHeaderOptions{
+			Source: prepared.Source,
+		})
 		if headerErr != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
+			return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
 		headers["content-type"] = "application/json"
 		body := map[string]string{"redeem_request_id": redeemRequestID}
@@ -430,24 +489,24 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			SetSuccessResult(&payload).
 			Post(chatGPTRateLimitResetURL)
 		if err != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_RESET_REQUEST_FAILED", "upstream request failed: %v", err)
+			return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_RESET_REQUEST_FAILED", "upstream request failed: %v", err)
 		}
 		if !resp.IsSuccessState() {
 			if agentIdentity && !recovered && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, []byte(resp.String())) {
 				recovered = true
 				if err := s.recoverAgentIdentityTask(ctx, accountID, expectedTaskID); err != nil {
-					return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "agent identity task recovery failed: %v", err)
+					return failure, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "agent identity task recovery failed: %v", err)
 				}
 				continue
 			}
 			status := resp.StatusCode
-			if targeted {
+			if options.Targeted {
 				slog.Warn("openai_quota_targeted_reset_failed", "account_id", accountID, "status", status)
-				return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d", status)
+				return failure, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d", status)
 			}
 			body := truncate(s.redactQuotaErrorBody(callCtx, accountID, resp.String()), 240)
 			slog.Warn("openai_quota_reset_failed", "account_id", accountID, "status", status, "body", body)
-			return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d: %s", status, body)
+			return failure, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d: %s", status, body)
 		}
 		break
 	}
@@ -460,85 +519,109 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 	return &payload, nil
 }
 
-// prepareUpstreamCall loads the account, validates it, obtains a fresh access
-// token via the shared TokenProvider, and resolves the chatgpt-account-id and
-// proxy URL. Centralized so QueryUsage / ResetCredit share validation.
-func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
+type openAIQuotaPreparedCall struct {
+	AccessToken string
+	WorkspaceID string
+	ProxyURL    string
+	FedRAMP     bool
+	Source      *OpenAIResultSource
+}
+
+// loadOpenAIQuotaCallWithToken reads the selected account, resolves the actual
+// credential parent, gets its token and captures the selected transport route.
+func (s *OpenAIQuotaService) loadOpenAIQuotaCallWithToken(ctx context.Context, accountID int64, expectedScope string) (*openAIQuotaPreparedCall, error) {
 	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
-		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
 	}
 
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
-		return "", "", "", false, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
+		return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
 	}
 	if account == nil {
-		return "", "", "", false, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+		return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+	}
+	if err := checkOpenAIAutoResetSource(expectedScope, openAIAuxResultSource(account, account)); err != nil {
+		return nil, err
 	}
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
-		return "", "", "", false, err
+		return nil, err
 	}
 	if account.Platform != PlatformOpenAI {
-		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_PLATFORM", "account is not an OpenAI account")
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_PLATFORM", "account is not an OpenAI account")
 	}
 	if account.Type != AccountTypeOAuth {
-		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_TYPE", "account is not an OAuth account")
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_TYPE", "account is not an OAuth account")
 	}
 
-	// Spark shadow accounts do not hold their own credentials; resolve to the
-	// parent account so that chatgpt_account_id / access_token / proxy all come
-	// from the parent. This must happen BEFORE the chatgpt_account_id check.
+	selectedAccount := account
+	// Credentials belong to the parent while device transport and cookies keep
+	// the selected local row. Other modes retain the parent's egress.
 	if account.IsShadow() {
 		resolved, rerr := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if rerr != nil {
-			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", "failed to resolve shadow account: %v", rerr)
+			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", "failed to resolve shadow account: %v", rerr)
 		}
 		account = resolved
+		if selectedAccount.GetCodexFingerprintMode() == codexFingerprintDevice {
+			ctx = withOpenAIAttemptCredentials(ctx, selectedAccount, account)
+		}
 		if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), false); err != nil {
-			return "", "", "", false, err
+			return nil, err
 		}
 	}
 
-	chatGPTAccountID = strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
+	var accessToken string
+	chatGPTAccountID := openAIQuotaWorkspaceID(account)
 	if chatGPTAccountID == "" {
-		// Fall back to organization_id — some legacy accounts only persisted poid.
-		chatGPTAccountID = strings.TrimSpace(account.GetCredential("organization_id"))
-	}
-	if chatGPTAccountID == "" {
-		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
 	}
 
 	if !account.IsOpenAIAgentIdentity() {
 		if s.tokenProvider == nil {
-			return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota token provider is not configured")
+			return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota token provider is not configured")
 		}
-		accessToken, err = s.tokenProvider.GetAccessToken(ctx, account)
+		if selectedAccount.GetCodexFingerprintMode() == codexFingerprintDevice {
+			var actual *Account
+			accessToken, actual, err = s.tokenProvider.GetAccessTokenWithSource(ctx, account)
+			if err == nil {
+				account = actual
+				chatGPTAccountID = openAIQuotaWorkspaceID(actual)
+				if chatGPTAccountID == "" {
+					return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
+				}
+			}
+		} else {
+			accessToken, err = s.tokenProvider.GetAccessToken(ctx, account)
+		}
 		if err != nil {
-			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_TOKEN_UNAVAILABLE", "failed to acquire access token: %v", err)
+			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_TOKEN_UNAVAILABLE", "failed to acquire access token: %v", err)
 		}
 		if strings.TrimSpace(accessToken) == "" {
-			return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
+			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
 		}
 	}
-	fedRAMP = account.IsChatGPTAccountFedRAMP()
-
-	// account.Proxy is eager-loaded by accountRepo.GetByID (see
-	// repository.accountsToService), so we can read the proxy URL directly
-	// instead of round-tripping the DB again. Fall back to proxyRepo only
-	// when Proxy isn't pre-populated (defensive — e.g. callers that built
-	// the Account by hand).
-	if account.ProxyID != nil {
-		switch {
-		case account.Proxy != nil:
-			proxyURL = account.Proxy.URL()
-		case s.proxyRepo != nil:
-			if proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID); perr == nil && proxy != nil {
-				proxyURL = proxy.URL()
-			}
-		}
+	source := openAIAuxResultSource(selectedAccount, account)
+	if err := checkOpenAIAutoResetSource(expectedScope, source); err != nil {
+		return nil, err
 	}
+	fedRAMP := account.IsChatGPTAccountFedRAMP()
 
-	return accessToken, chatGPTAccountID, proxyURL, fedRAMP, nil
+	proxyAccount := account
+	if selectedAccount.GetCodexFingerprintMode() == codexFingerprintDevice {
+		proxyAccount = selectedAccount
+	}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, proxyAccount, s.proxyRepo)
+	if err != nil {
+		return nil, err
+	}
+	return &openAIQuotaPreparedCall{
+		AccessToken: accessToken,
+		WorkspaceID: chatGPTAccountID,
+		ProxyURL:    proxyURL,
+		FedRAMP:     fedRAMP,
+		Source:      source,
+	}, nil
 }
 
 func (s *OpenAIQuotaService) recoverAgentIdentityTask(ctx context.Context, accountID int64, expectedTaskID string) error {
@@ -584,15 +667,49 @@ func (s *OpenAIQuotaService) isAgentIdentityAccount(ctx context.Context, account
 	return account.IsOpenAIAgentIdentity()
 }
 
-func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, accountID int64, accessToken, chatGPTAccountID string, fedRAMP bool) (map[string]string, string, error) {
+type openAIQuotaHeaderOptions struct {
+	Source        *OpenAIResultSource
+	ReadOnly      bool
+	ExpectedScope string
+}
+
+func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, accountID int64, accessToken, chatGPTAccountID string, fedRAMP bool, options openAIQuotaHeaderOptions) (map[string]string, string, error) {
 	headers := buildCodexCommonHeaders(accessToken, chatGPTAccountID, fedRAMP)
+	var account *Account
+	var err error
+	if s != nil && s.accountRepo != nil {
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+	}
+	identityAccount := account
+	if options.Source != nil {
+		identityAccount = options.Source.Selected
+	}
+	if identityAccount != nil && identityAccount.IsOpenAIOAuthLike() && identityAccount.GetCodexFingerprintMode() == codexFingerprintDevice {
+		identity := resolveCodexOutboundIdentity("")
+		headers["user-agent"] = identity.userAgent
+		headers["originator"] = identity.originator
+		headers["accept-encoding"] = "zstd,gzip"
+		if options.ReadOnly {
+			for _, name := range []string{"openai-beta", "oai-language", "originator", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "priority"} {
+				delete(headers, name)
+			}
+			headers["accept"] = "*/*"
+		}
+	}
 	if s == nil || s.accountRepo == nil {
 		if adminaccess.RestrictedFromContext(ctx) != nil {
 			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
 		}
 		return headers, "", nil
 	}
-	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if options.ExpectedScope != "" {
+		if err != nil {
+			return nil, "", err
+		}
+		if err := checkOpenAIAutoResetSource(options.ExpectedScope, openAIAuxResultSource(account, account)); err != nil {
+			return nil, "", err
+		}
+	}
 	if scopeErr := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); scopeErr != nil {
 		return nil, "", scopeErr
 	}
@@ -616,6 +733,9 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, account
 		} else if strings.TrimSpace(accessToken) == "" {
 			return nil, "", fmt.Errorf("agent identity shadow credentials are unavailable")
 		}
+	}
+	if options.Source != nil {
+		account = options.Source.Credential
 	}
 	if !account.IsOpenAIAgentIdentity() {
 		return headers, "", nil
@@ -689,6 +809,7 @@ func generateRedeemRequestID() (string, error) {
 // Returns nil when no codex_bengalfox entry is present or when the RateLimit
 // yields no window data.
 func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) map[string]any {
+	now = openAIQuotaObservationTime(usage, now)
 	if usage == nil {
 		return nil
 	}
@@ -757,7 +878,7 @@ func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) m
 	if len(updates) == 0 {
 		return nil
 	}
-	updates["codex_usage_updated_at"] = now.Format(time.RFC3339)
+	updates["codex_usage_updated_at"] = now.UTC().Format(time.RFC3339Nano)
 	return updates
 }
 

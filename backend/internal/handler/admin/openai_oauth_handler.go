@@ -35,6 +35,7 @@ type openAIQuotaService interface {
 }
 
 type openAIAccountStateRecoverer interface {
+	RecoverAccountAfterSuccessfulTestForSource(context.Context, int64, *service.OpenAIResultSource, service.AccountRecoveryOptions) (*service.OpenAIResultRecovery, error)
 	RecoverAccountState(ctx context.Context, accountID int64, options service.AccountRecoveryOptions) (*service.SuccessfulTestRecoveryResult, error)
 }
 
@@ -653,6 +654,7 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 		h.quotaService,
 		h.rateLimitService,
 		h.adminService.GetAccount,
+		result,
 	)
 	resetResponse.Quota = postResult.Quota
 	resetResponse.CacheRefreshed = postResult.CacheRefreshed
