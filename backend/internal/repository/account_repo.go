@@ -630,6 +630,11 @@ func (r *accountRepository) updateLockedAccount(
 	}
 	service.ApplyOpenAIReauthorizationExtra(account, settings.AdminInput)
 	extra = account.Extra
+	if settings.ValidateOllamaCloudPricing != nil {
+		if err := settings.ValidateOllamaCloudPricing(current, account); err != nil {
+			return nil, err
+		}
+	}
 
 	schedulable := account.Schedulable
 	if account.Status == service.StatusError {
@@ -3555,7 +3560,8 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 
 	var ownerFactInvalidationIDs []int64
-	if service.HasOpenAIOwnerCredentialInput(updates.Credentials) {
+	validateCredentialOwnership := service.HasOpenAIOwnerCredentialInput(updates.Credentials)
+	if validateCredentialOwnership || updates.ValidateOllamaCloudPricing != nil {
 		client := clientFromContext(ctx, r.client)
 		currentRows, err := client.Account.Query().Where(dbaccount.IDIn(ids...)).
 			Order(dbaccount.ByID()).ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(ctx)
@@ -3563,20 +3569,29 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			return 0, err
 		}
 		lockedAccountIDs := make([]int64, 0, len(currentRows))
+		lockedTargets := make(map[int64]*service.Account, len(currentRows))
 		for _, row := range currentRows {
 			current := accountEntityToService(row)
-			replacement := *current
-			replacement.Credentials = copyJSONMap(normalizeJSONMap(current.Credentials))
-			for key, value := range updates.Credentials {
-				replacement.Credentials[key] = value
-			}
-			if service.OpenAIOwnerFactsInvalidated(current, &replacement, updates.Credentials) {
-				ownerFactInvalidationIDs = append(ownerFactInvalidationIDs, row.ID)
+			lockedTargets[row.ID] = current
+			if validateCredentialOwnership {
+				replacement := *current
+				replacement.Credentials = copyJSONMap(normalizeJSONMap(current.Credentials))
+				for key, value := range updates.Credentials {
+					replacement.Credentials[key] = value
+				}
+				if service.OpenAIOwnerFactsInvalidated(current, &replacement, updates.Credentials) {
+					ownerFactInvalidationIDs = append(ownerFactInvalidationIDs, row.ID)
+				}
 			}
 			lockedAccountIDs = append(lockedAccountIDs, row.ID)
 		}
+		if updates.ValidateOllamaCloudPricing != nil {
+			if err := updates.ValidateOllamaCloudPricing(lockedTargets); err != nil {
+				return 0, err
+			}
+		}
 		// READ COMMITTED gives UPDATE a newer snapshot than the preflight
-		// SELECT. A newly committed row must not bypass its credential check.
+		// SELECT. Update only the accounts that were locked and checked.
 		args[accountIDsArgument] = pq.Array(lockedAccountIDs)
 	}
 	result, err := exec.ExecContext(ctx, query, args...)

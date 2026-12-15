@@ -706,10 +706,6 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, infraerrors.BadRequest("SPARK_SHADOW_PARENT_IMMUTABLE_TYPE", "cannot change account type while it has a spark shadow; delete the shadow first")
 		}
 	}
-	// B2-③ 保存期无价门禁的触发判定快照：必须在应用本次请求的变更之前采集。
-	prevPlatform := account.Platform
-	prevOutboundSet := append([]string(nil), ollamaCloudOutboundModelNames(account)...)
-	prevSchedulable := ollamaCloudSchedulableBySave(account)
 	current := *account
 	settings, err := prepareAdminAccountEdit(&current, account, input)
 	if err != nil {
@@ -736,11 +732,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	if ollamaCloudPricingGateRevalidationNeeded(prevPlatform, prevOutboundSet, prevSchedulable, account) {
-		if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
-			return nil, err
-		}
+	if err := s.validateOllamaCloudPricingForAccountEdit(&current, account); err != nil {
+		return nil, err
 	}
+	settings.ValidateOllamaCloudPricing = s.validateOllamaCloudPricingForAccountEdit
 
 	billingSettingsAppliedAtomically := false
 	updater := s.accountBillingRepo
@@ -824,8 +819,28 @@ func sanitizeAccountManagedExtraUpdates(updates map[string]any) map[string]any {
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键
 // （如 model_rate_limits / passive_usage_* 等）。
 func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error {
+	if _, changesAllowedModels := updates[OllamaCloudAllowedModelsExtraKey]; !changesAllowedModels {
+		return s.updateAccountExtra(ctx, id, updates, nil)
+	}
+	_, err := s.withLockedAccountTransaction(ctx, id, func(txctx context.Context, current *Account) (*Account, error) {
+		if err := s.updateAccountExtra(txctx, id, updates, current); err != nil {
+			return nil, err
+		}
+		AfterAccountCommit(txctx, func(commitCtx context.Context) {
+			if repo, ok := s.accountRepo.(interface {
+				ScopedAdminCommitted(context.Context, int64, bool)
+			}); ok {
+				const accountWasDeleted = false
+				repo.ScopedAdminCommitted(commitCtx, id, accountWasDeleted)
+			}
+		})
+		return current, nil
+	})
+	return err
+}
+
+func (s *adminServiceImpl) updateAccountExtra(ctx context.Context, id int64, updates map[string]any, loadedAccount *Account) error {
 	updates = sanitizeAccountManagedExtraUpdates(updates)
-	var loadedAccount *Account
 	loadAccount := func() (*Account, error) {
 		if loadedAccount != nil {
 			return loadedAccount, nil
@@ -1117,6 +1132,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := s.validateOllamaCloudPricingGateForBulkUpdate(input.AccountIDs, targetsByID, repoUpdates); err != nil {
 		return nil, err
 	}
+	if len(repoUpdates.Credentials) > 0 || len(repoUpdates.Extra) > 0 || repoUpdates.Status != nil || repoUpdates.Schedulable != nil {
+		pricingUpdates := repoUpdates
+		repoUpdates.ValidateOllamaCloudPricing = func(lockedTargets map[int64]*Account) error {
+			return s.validateOllamaCloudPricingGateForBulkUpdate(input.AccountIDs, lockedTargets, pricingUpdates)
+		}
+	}
 
 	// Run bulk update for column/jsonb fields first.
 	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
@@ -1352,29 +1373,28 @@ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorM
 }
 
 func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*Account, error) {
-	// B2-③ 保存期无价门禁：手动启用调度（false→true）与保存路径的「启用」是同一
-	// 调度准入开关，ollama_cloud 账号必须先过门禁，否则存量不合规账号可被一键放量
-	// （评审收口）。判定复用 ollamaCloudSchedulableBySave（active + Schedulable），
-	// 与单账号 Update 的启用语义一致；停用（true→false）属维护性操作，放行不校验。
 	if schedulable {
-		account, err := s.accountRepo.GetByID(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if account.IsOllamaCloud() && !ollamaCloudSchedulableBySave(account) {
-			if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
-				return nil, err
-			}
-		}
+		return s.withLockedAccountTransaction(ctx, id, func(txctx context.Context, current *Account) (*Account, error) {
+			return s.enableAccountSchedulingWithLockedCurrent(txctx, current)
+		})
 	}
 	if err := s.accountRepo.SetSchedulable(ctx, id, schedulable); err != nil {
 		return nil, err
 	}
-	updated, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil {
+	return s.accountRepo.GetByID(ctx, id)
+}
+
+func (s *adminServiceImpl) enableAccountSchedulingWithLockedCurrent(ctx context.Context, current *Account) (*Account, error) {
+	if current.IsOllamaCloud() && !ollamaCloudSchedulableBySave(current) {
+		if err := validateOllamaCloudAccountModelPricingGate(s.billingService, current); err != nil {
+			return nil, err
+		}
+	}
+	const schedulingEnabled = true
+	if err := s.accountRepo.SetSchedulable(ctx, current.ID, schedulingEnabled); err != nil {
 		return nil, err
 	}
-	return updated, nil
+	return s.accountRepo.GetByID(ctx, current.ID)
 }
 
 func (s *adminServiceImpl) RevertAccountProxyFallback(ctx context.Context, id int64) error {

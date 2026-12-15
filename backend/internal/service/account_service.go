@@ -140,9 +140,10 @@ type AccountDuplicateRepository interface {
 // shadow propagation intent alongside explicit billing edits. The repository
 // applies each intent against the current row in its existing save transaction.
 type AccountBillingSettingsUpdate struct {
-	AdminInput        *UpdateAccountInput
-	ShadowProxyUpdate *AccountShadowProxyUpdate
-	CRSOpenAIUpdate   *CRSOpenAIAccountUpdate
+	ValidateOllamaCloudPricing func(current, final *Account) error
+	AdminInput                 *UpdateAccountInput
+	ShadowProxyUpdate          *AccountShadowProxyUpdate
+	CRSOpenAIUpdate            *CRSOpenAIAccountUpdate
 	// PreserveCRSLocalFingerprintSeed retains only the locked row's seed when
 	// a non-OpenAI-OAuth CRS update replaces its other fields.
 	PreserveCRSLocalFingerprintSeed                 bool
@@ -181,17 +182,18 @@ type AdminAccountRepository interface {
 // AccountBulkUpdate describes the fields that can be updated in a bulk operation.
 // Nil pointers mean "do not change".
 type AccountBulkUpdate struct {
-	Name           *string
-	ProxyID        *int64
-	Concurrency    *int
-	Priority       *int
-	RateMultiplier *float64
-	LoadFactor     *int
-	Status         *string
-	Schedulable    *bool
-	Credentials    map[string]any
-	Extra          map[string]any
-	ProbeEnabled   *bool
+	ValidateOllamaCloudPricing func(lockedTargets map[int64]*Account) error
+	Name                       *string
+	ProxyID                    *int64
+	Concurrency                *int
+	Priority                   *int
+	RateMultiplier             *float64
+	LoadFactor                 *int
+	Status                     *string
+	Schedulable                *bool
+	Credentials                map[string]any
+	Extra                      map[string]any
+	ProbeEnabled               *bool
 	// EnsureCodexFingerprintSeed asks the repository to atomically preserve an
 	// existing valid Codex fingerprint seed or create one for eligible rows.
 	EnsureCodexFingerprintSeed bool

@@ -605,6 +605,7 @@ func TestAdminDuplicateAccountOllamaCloudPricingGate(t *testing.T) {
 	})
 }
 
+// The public row-lock boundary is covered by the PostgreSQL scheduling race test.
 func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 	ctx := context.Background()
 	newSvc := func(t *testing.T) (*ollamaGateAdminRepoStub, *adminServiceImpl) {
@@ -617,7 +618,7 @@ func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 	t.Run("启用无配置legacy账号_拒绝且不落库", func(t *testing.T) {
 		repo, svc := newSvc(t)
 		account := seedOllamaGateAccount(t, repo, func(a *Account) { a.Name = "ollama-enable-legacy" })
-		_, err := svc.SetAccountSchedulable(ctx, account.ID, true)
+		_, err := svc.enableAccountSchedulingWithLockedCurrent(ctx, account)
 		requireModelPricingMissing(t, err)
 		require.Empty(t, repo.schedulableCalls, "被拒绝的启用不得触达 DB")
 	})
@@ -641,7 +642,7 @@ func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 			a.Name = "ollama-enable-unpriced"
 			a.Credentials = map[string]any{"api_key": "k", "model_mapping": map[string]any{"alias": "totally-unpriced-model"}}
 		})
-		_, err := svc.SetAccountSchedulable(ctx, account.ID, true)
+		_, err := svc.enableAccountSchedulingWithLockedCurrent(ctx, account)
 		requireModelPricingMissing(t, err, "totally-unpriced-model")
 		require.Empty(t, repo.schedulableCalls)
 	})
@@ -652,7 +653,7 @@ func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 			a.Name = "ollama-claude-target"
 			a.Credentials = map[string]any{"api_key": "k", "model_mapping": map[string]any{"alias": "claude-sonnet-4-5"}}
 		})
-		_, err := svc.SetAccountSchedulable(ctx, account.ID, true)
+		_, err := svc.enableAccountSchedulingWithLockedCurrent(ctx, account)
 		requireModelPricingMissing(t, err, "claude-sonnet-4-5")
 
 		resolver := NewModelPricingResolver(nil, svc.billingService)
@@ -666,7 +667,7 @@ func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 			a.Name = "ollama-enable-priced"
 			a.Extra = map[string]any{OllamaCloudAllowedModelsExtraKey: []any{"gpt-oss:120b-cloud"}}
 		})
-		updated, err := svc.SetAccountSchedulable(ctx, account.ID, true)
+		updated, err := svc.enableAccountSchedulingWithLockedCurrent(ctx, account)
 		require.NoError(t, err)
 		require.NotNil(t, updated)
 		require.Len(t, repo.schedulableCalls, 1)
@@ -679,7 +680,7 @@ func TestAdminSetAccountSchedulableOllamaCloudPricingGate(t *testing.T) {
 			a.Platform = PlatformKimi
 			a.Credentials = map[string]any{"api_key": "k", "model_mapping": map[string]any{"k2": "totally-unpriced-model"}}
 		})
-		updated, err := svc.SetAccountSchedulable(ctx, account.ID, true)
+		updated, err := svc.enableAccountSchedulingWithLockedCurrent(ctx, account)
 		require.NoError(t, err, "非 ollama 平台的手动启用行为必须保持不变")
 		require.NotNil(t, updated)
 		require.Len(t, repo.schedulableCalls, 1)

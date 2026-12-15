@@ -86,6 +86,10 @@ func (s *adminReauthorizationAfterSave) UpdateAccount(ctx context.Context, id in
 }
 
 func newAdminAccountWriteTestService(repo service.AdminAccountRepository, client *dbent.Client) service.AdminService {
+	return newAdminAccountWriteTestServiceWithBilling(repo, client, nil)
+}
+
+func newAdminAccountWriteTestServiceWithBilling(repo service.AdminAccountRepository, client *dbent.Client, billing *service.BillingService) service.AdminService {
 	return service.NewAdminService(
 		nil, // config
 		nil, // users
@@ -110,7 +114,7 @@ func newAdminAccountWriteTestService(repo service.AdminAccountRepository, client
 		nil, // composite routes
 		nil, // composite resolver
 		nil, // channel cache
-		nil, // billing
+		billing,
 		nil, // platform quota
 	)
 }

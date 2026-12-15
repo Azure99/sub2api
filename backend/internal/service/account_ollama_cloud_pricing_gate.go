@@ -168,3 +168,12 @@ func ollamaCloudOutboundModelNames(account *Account) []string {
 	}
 	return out
 }
+
+// validateOllamaCloudPricingForAccountEdit is shared by preview and locked final
+// validation. Pricing lookups use the existing in-process pricing tables.
+func (s *adminServiceImpl) validateOllamaCloudPricingForAccountEdit(current, final *Account) error {
+	if !ollamaCloudPricingGateRevalidationNeeded(current.Platform, ollamaCloudOutboundModelNames(current), ollamaCloudSchedulableBySave(current), final) {
+		return nil
+	}
+	return validateOllamaCloudAccountModelPricingGate(s.billingService, final)
+}
