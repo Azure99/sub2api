@@ -25,6 +25,65 @@ func TestAdminAccountPreviewDoesNotMutateNestedRequestOrCurrentState(t *testing.
 	require.Equal(t, int64(2), edited.Credentials["_token_version"])
 }
 
+func TestCodexImportChecksRawOwnerBeforeInheritingCurrentAuthentication(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		credentials map[string]any
+		wantError   bool
+	}{
+		{
+			name: "new bearer without confirmed raw owner is rejected",
+			credentials: map[string]any{
+				"access_token": "imported-access",
+			},
+			wantError: true,
+		},
+		{
+			name: "same access token only can be imported again",
+			credentials: map[string]any{
+				"access_token": "current-access",
+			},
+		},
+		{
+			name: "confirmed owner inherits the current refresh token",
+			credentials: map[string]any{
+				"access_token":       "imported-access",
+				"chatgpt_account_id": "workspace",
+				"chatgpt_user_id":    "user",
+			},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			current := adminEditOAuthAccount()
+			current.Status = StatusError
+			current.ErrorMessage = "current authentication error"
+			current.Credentials["client_id"] = "current-client"
+			edited := *current
+			input := &UpdateAccountInput{
+				codexImport: true,
+				Credentials: scenario.credentials,
+				Extra: map[string]any{
+					"import_source": "codex_session",
+				},
+			}
+			err := MergeAdminAccountEditWithCurrent(current, &edited, input)
+			if scenario.wantError {
+				require.ErrorIs(t, err, ErrOpenAIPartialCredentialOwnerUnconfirmed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, scenario.credentials["access_token"], edited.GetCredential("access_token"))
+			require.Equal(t, "current-refresh", edited.GetCredential("refresh_token"))
+			require.Equal(t, "current-client", edited.GetCredential("client_id"))
+			require.Equal(t, "current-id", edited.GetCredential("id_token"))
+			require.Equal(t, StatusError, edited.Status)
+			require.Equal(t, current.ErrorMessage, edited.ErrorMessage)
+			require.Equal(t, "user", edited.GetCredential("chatgpt_user_id"))
+			require.NotContains(t, input.Credentials, "refresh_token")
+		})
+	}
+}
+
 func adminEditOAuthAccount() *Account {
 	return &Account{
 		ID:          202,

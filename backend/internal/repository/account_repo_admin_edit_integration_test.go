@@ -303,6 +303,49 @@ func TestAdminAccountReauthorizationStoresOneOwnerAndRetainsConfiguration(t *tes
 	require.Equal(t, "new@example.invalid", stored.Extra["email"])
 }
 
+func TestAdminAccountBulkAndCredentialWritersInvalidateUnknownReplacement(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	account := &service.Account{
+		Name:        "admin-owner-shared-writers",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"access_token":       "old-access",
+			"refresh_token":      "old-refresh",
+			"chatgpt_account_id": "workspace",
+			"chatgpt_user_id":    "user",
+		},
+		Extra: map[string]any{
+			"privacy_mode": service.PrivacyModeTrainingOff,
+			"base_rpm":     40,
+		},
+	}
+	require.NoError(t, repo.Create(ctx, account))
+	t.Cleanup(func() {
+		_, err := client.Account.Delete().Where(dbaccount.IDEQ(account.ID)).Exec(ctx)
+		require.NoError(t, err)
+	})
+	rotated := copyJSONMap(account.Credentials)
+	rotated["access_token"] = "rotated-access"
+	rotated["refresh_token"] = "rotated-refresh"
+	require.NoError(t, repo.UpdateCredentials(ctx, account.ID, rotated))
+	stored, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, stored.IsPrivacySet(), "confirmed same-owner rotation retains privacy")
+	_, err = repo.BulkUpdate(ctx, []int64{account.ID}, service.AccountBulkUpdate{Credentials: map[string]any{"access_token": "unconfirmed-replacement"}})
+	require.ErrorContains(t, err, "OPENAI_PARTIAL_CREDENTIAL_OWNER_UNCONFIRMED")
+	stored, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, stored.IsPrivacySet(), "rejected replacement leaves privacy untouched")
+	require.Equal(t, "rotated-access", stored.GetCredential("access_token"))
+	require.Equal(t, "workspace", stored.GetCredential("chatgpt_account_id"))
+	require.EqualValues(t, 40, stored.Extra["base_rpm"])
+}
+
 func TestAdminAccountShadowProxyPropagationRetainsCurrentRuntime(t *testing.T) {
 	ctx := context.Background()
 	client := testEntClient(t)

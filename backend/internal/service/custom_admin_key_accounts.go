@@ -303,6 +303,11 @@ func (s *adminServiceImpl) ScopedAdminWrite(ctx context.Context, id int64, actio
 				merged = make(map[string]any)
 			}
 			maps.Copy(merged, input.Credentials)
+			replacement := *a
+			replacement.Credentials = merged
+			if err := ValidateOpenAIPartialCredentialReplacement(a, &replacement, input.Credentials); err != nil {
+				return nil, err
+			}
 			input.Credentials = merged
 		}
 		updated, e := s.UpdateAccount(txctx, id, &UpdateAccountInput{ProxyID: input.ProxyID, Name: input.Name, Notes: input.Notes, Credentials: input.Credentials, RateMultiplier: input.RateMultiplier, Concurrency: input.Concurrency, Priority: input.Priority, LoadFactor: input.LoadFactor, Status: input.Status, GroupIDs: input.GroupIDs, ExpiresAt: input.ExpiresAt, AutoPauseOnExpired: input.AutoPause})

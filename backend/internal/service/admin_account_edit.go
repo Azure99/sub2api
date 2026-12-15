@@ -9,12 +9,19 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
+// MergeAdminAccountEditWithCurrent rebuilds the edit from the original request
+// and the row locked by the repository, then validates credential inheritance.
 func MergeAdminAccountEditWithCurrent(current, edited *Account, input *UpdateAccountInput) error {
 	groupIDs := edited.GroupIDs
 	if _, err := prepareAdminAccountEdit(current, edited, input); err != nil {
 		return err
 	}
 	edited.GroupIDs = groupIDs
+	if input.CredentialsUpdateMode == AccountCredentialsAdminEdit || input.codexImport {
+		if err := ValidateOpenAIPartialCredentialReplacement(current, edited, input.Credentials); err != nil {
+			return err
+		}
+	}
 	if input.CredentialsUpdateMode == AccountCredentialsOAuthReauthorization {
 		edited.Status = StatusActive
 		edited.ErrorMessage = ""

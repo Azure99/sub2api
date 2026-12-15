@@ -2,14 +2,22 @@ package service
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 type AccountCredentialsUpdateMode string
 
+var ErrOpenAIPartialCredentialOwnerUnconfirmed = infraerrors.Conflict(
+	"OPENAI_PARTIAL_CREDENTIAL_OWNER_UNCONFIRMED",
+	"cannot inherit previous authentication during a token replacement without this authorization's matching user, workspace and authentication mode; provide its authorization fields or use reauthorization",
+)
+
 const (
+	AccountCredentialsAdminEdit            AccountCredentialsUpdateMode = "admin_edit"
 	AccountCredentialsConfiguration        AccountCredentialsUpdateMode = "configuration"
 	AccountCredentialsOAuthReauthorization AccountCredentialsUpdateMode = "oauth_reauthorization"
 )
@@ -107,6 +115,72 @@ func DiscardOpenAIOwnerFacts(extra map[string]any) {
 	for _, key := range OpenAIOwnerFactExtraKeys {
 		delete(extra, key)
 	}
+}
+
+// ValidateOpenAIPartialCredentialReplacement applies the partial-replacement
+// policy to the actual locked-row merge. Only newly supplied token values can
+// trigger it. Retaining old access or identity material then requires the raw
+// input itself to confirm the same user, selected workspace and auth mode.
+func ValidateOpenAIPartialCredentialReplacement(current, replacement *Account, incoming map[string]any) error {
+	if current.IsCredentialShadow() || replacement.IsCredentialShadow() {
+		return nil
+	}
+	currentBearer := current.IsOpenAIOAuth() && !current.IsOpenAIAgentIdentity() && current.GetOpenAIAccessToken() != ""
+	replacementBearer := replacement.IsOpenAIOAuth() && !replacement.IsOpenAIAgentIdentity() && replacement.GetOpenAIAccessToken() != ""
+	if !currentBearer && !replacementBearer {
+		return nil
+	}
+	inputAccount := &Account{Platform: replacement.Platform, Type: replacement.Type, Credentials: incoming}
+	replacedToken := false
+	for _, key := range []string{"access_token", "refresh_token", "id_token"} {
+		value := inputAccount.GetCredential(key)
+		if strings.TrimSpace(value) != "" && value != current.GetCredential(key) {
+			replacedToken = true
+			break
+		}
+	}
+	if !replacedToken {
+		return nil
+	}
+	inheritsAuthentication := false
+	for _, key := range openAIAuthenticationBindingKeys {
+		if _, supplied := incoming[key]; supplied {
+			continue
+		}
+		switch key {
+		case "agent_private_key", "agent_runtime_id", "task_id":
+			if !current.IsOpenAIAgentIdentity() && !replacement.IsOpenAIAgentIdentity() {
+				continue
+			}
+		}
+		oldValue := current.GetCredential(key)
+		if strings.TrimSpace(oldValue) == "" || oldValue != replacement.GetCredential(key) {
+			continue
+		}
+		inheritsAuthentication = true
+		break
+	}
+	// Mode aliases are an OR for PAT. An explicitly sufficient raw mode does
+	// not depend on a redundant old label; an inherited mode that changes the
+	// effective authentication still belongs to the previous authorization.
+	if inputAccount.IsOpenAIPersonalAccessToken() != replacement.IsOpenAIPersonalAccessToken() ||
+		inputAccount.IsOpenAIAgentIdentity() != replacement.IsOpenAIAgentIdentity() {
+		inheritsAuthentication = true
+	}
+	if _, supplied := incoming["chatgpt_account_is_fedramp"]; !supplied && replacement.IsChatGPTAccountFedRAMP() {
+		inheritsAuthentication = true
+	}
+	if _, supplied := incoming["client_id"]; !supplied && !replacement.IsOpenAIPersonalAccessToken() &&
+		strings.TrimSpace(replacement.GetOpenAIRefreshToken()) != "" {
+		clientID := strings.TrimSpace(replacement.GetCredential("client_id"))
+		if clientID != "" && clientID != openai.ClientID {
+			inheritsAuthentication = true
+		}
+	}
+	if !inheritsAuthentication || confirmedSameOpenAIAdminOwner(current, inputAccount) {
+		return nil
+	}
+	return ErrOpenAIPartialCredentialOwnerUnconfirmed.WithMetadata(map[string]string{"account_id": strconv.FormatInt(current.ID, 10)})
 }
 
 func mergeAdminAccountCredentials(current *Account, input *UpdateAccountInput) map[string]any {
@@ -234,7 +308,7 @@ func ValidateAccountCredentialsUpdateMode(account *Account, mode AccountCredenti
 	if mode == AccountCredentialsOAuthReauthorization && !account.IsOAuth() {
 		return infraerrors.BadRequest("NOT_OAUTH", "cannot apply oauth credentials to non-OAuth account")
 	}
-	if mode == "" || mode == AccountCredentialsConfiguration || mode == AccountCredentialsOAuthReauthorization {
+	if mode == "" || mode == AccountCredentialsAdminEdit || mode == AccountCredentialsConfiguration || mode == AccountCredentialsOAuthReauthorization {
 		return nil
 	}
 	return infraerrors.BadRequest("INVALID_CREDENTIALS_UPDATE_MODE", "unsupported credentials update mode")

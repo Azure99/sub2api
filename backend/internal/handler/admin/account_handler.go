@@ -1186,12 +1186,16 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
+	credentialsUpdateMode := req.CredentialsUpdateMode
+	if credentialsUpdateMode == "" {
+		credentialsUpdateMode = service.AccountCredentialsAdminEdit
+	}
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
 		Name:                  req.Name,
 		Notes:                 req.Notes,
 		Type:                  req.Type,
 		Credentials:           req.Credentials,
-		CredentialsUpdateMode: req.CredentialsUpdateMode,
+		CredentialsUpdateMode: credentialsUpdateMode,
 		Extra:                 req.Extra,
 		ProxyID:               req.ProxyID,
 		Concurrency:           req.Concurrency, // 指针类型，nil 表示未提供

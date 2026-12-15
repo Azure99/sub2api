@@ -3579,6 +3579,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				for key, value := range updates.Credentials {
 					replacement.Credentials[key] = value
 				}
+				if err := service.ValidateOpenAIPartialCredentialReplacement(current, &replacement, updates.Credentials); err != nil {
+					return 0, err
+				}
 				if service.OpenAIOwnerFactsInvalidated(current, &replacement, updates.Credentials) {
 					ownerFactInvalidationIDs = append(ownerFactInvalidationIDs, row.ID)
 				}

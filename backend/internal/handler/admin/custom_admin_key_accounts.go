@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -261,7 +262,11 @@ func scopedAdminAccountErrorDetails(err error) (int, string) {
 	case 404:
 		message = "账户不存在"
 	case 409:
-		message = "账户正在处理，请稍后重试"
+		if errors.Is(err, service.ErrOpenAIPartialCredentialOwnerUnconfirmed) {
+			message = "凭据替换需要确认原授权，请补充本次授权的用户和工作区；需确认认证方式或重新授权时，请联系完整管理员"
+		} else {
+			message = "账户正在处理，请稍后重试"
+		}
 	case 502:
 		message = "上游刷新失败"
 	default:

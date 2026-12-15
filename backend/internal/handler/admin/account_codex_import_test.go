@@ -940,6 +940,11 @@ func (s *codexImportMemoryAdminService) updateCodexFromCurrent(ctx context.Conte
 			safe.Credentials["client_id"] = clientID
 		}
 	}
+	replacement := *current
+	replacement.Credentials = safe.Credentials
+	if err := service.ValidateOpenAIPartialCredentialReplacement(current, &replacement, input.Credentials); err != nil {
+		return nil, err
+	}
 	return s.UpdateAccount(ctx, current.ID, &safe)
 }
 

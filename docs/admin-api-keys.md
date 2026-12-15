@@ -50,6 +50,14 @@
 
 `accounts.options.write` 仅开放创建 OpenAI OAuth 账户时的 `extra.email`、`openai_oauth_responses_websockets_v2_mode`、`openai_oauth_responses_websockets_v2_enabled` 和 `openai_long_context_billing_enabled`，不能任意写入 `extra`、额度快照、影子关系或声明隐私设置成功。为兼容已有客户端，字符串 `privacy_mode` 入参会被移除，隐私状态仍由服务端原流程确认。创建倍率独立需要 `accounts.rate.write`，写入凭证及身份元数据仍遵循对应凭证权限。
 
+## 部分替换 OpenAI OAuth 认证
+
+普通 PUT 和 Bulk 替换已保存的 OpenAI OAuth 认证时，如果合并结果仍需借用旧认证材料，本次输入必须独立确认同一用户、所选 workspace 和认证方式；无法确认则明确拒绝，该账号不写入。具体适用账号和可接受输入见 [Codex 认证更新说明](CODEX_DEVICE_HTTP.md#更新账号认证)。认证值未变、只改备注或配置不触发这项拒绝；`accounts.refresh` 仍使用专用刷新路径。
+
+受限模式保留原有逐字段授权和补丁合并，校验使用合并前的本次输入，旧行补回的身份不算本次证明。该规则不增加可写字段或权限；若所需资料不能通过现有白名单表达，应使用管理员页面的刷新令牌或重新授权，不要反复提交相同的歧义请求。
+
+受限 Bulk 仍按账号分别验权、提交并返回结果，允许合法行成功、其他行失败；失败行保留原数据。管理员登录会话或全权兼容模式使用通用 Bulk，凭据一次批量写入，任一账号存在歧义时这次整批凭据及同时提交的账号字段都不写入。自动化脚本应按所用密钥模式检查整批或逐项结果。
+
 ## 账户规则如何匹配
 
 对于同一项账户操作，一条规则内部必须同时满足以下条件（AND）：
