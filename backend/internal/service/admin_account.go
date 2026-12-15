@@ -658,13 +658,14 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		if account.Type == AccountTypeOAuth {
 			switch account.Platform {
 			case PlatformOpenAI:
+				privacyAccount := snapshotOAuthRefreshAccount(account)
 				go func() {
 					defer func() {
 						if r := recover(); r != nil {
-							slog.Error("create_account_openai_privacy_panic", "account_id", account.ID, "recover", r)
+							slog.Error("create_account_openai_privacy_panic", "account_id", privacyAccount.ID, "recover", r)
 						}
 					}()
-					s.EnsureOpenAIPrivacy(context.Background(), account)
+					s.EnsureOpenAIPrivacy(context.Background(), privacyAccount)
 				}()
 			case PlatformAntigravity:
 				go func() {
@@ -1732,19 +1733,27 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, account, s.proxyRepo)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "openai_privacy_proxy_failed: account_id=%d err=%v", account.ID, err)
+		return PrivacyModeFailed
 	}
 
+	source := openAIAuxResultSource(account, account)
 	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}
 
-	_ = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{"privacy_mode": mode})
+	matched, err := updateOpenAIAuxResultExtra(ctx, s.accountRepo, source, account.ID, map[string]any{"privacy_mode": mode})
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "update_openai_privacy_mode_failed: account_id=%d err=%v", account.ID, err)
+		return PrivacyModeFailed
+	}
+	if !matched {
+		logger.LegacyPrintf("service.admin", "openai_privacy_result_source_changed: account_id=%d", account.ID)
+		return PrivacyModeFailed
+	}
 	return mode
 }
 
@@ -1766,26 +1775,29 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveOpenAIAccountProxy(ctx, account, s.proxyRepo)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "openai_privacy_proxy_failed: account_id=%d err=%v", account.ID, err)
+		return PrivacyModeFailed
 	}
 
+	source := openAIAuxResultSource(account, account)
 	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}
 
-	if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{"privacy_mode": mode}); err != nil {
+	updates := map[string]any{"privacy_mode": mode}
+	matched, err := updateOpenAIAuxResultExtra(ctx, s.accountRepo, source, account.ID, updates)
+	if err != nil {
 		logger.LegacyPrintf("service.admin", "force_update_openai_privacy_mode_failed: account_id=%d err=%v", account.ID, err)
-		return mode
+		return PrivacyModeFailed
 	}
-	if account.Extra == nil {
-		account.Extra = make(map[string]any)
+	if !matched {
+		logger.LegacyPrintf("service.admin", "openai_privacy_result_source_changed: account_id=%d", account.ID)
+		return PrivacyModeFailed
 	}
-	account.Extra["privacy_mode"] = mode
+	mergeAccountExtra(account, updates)
 	return mode
 }
 

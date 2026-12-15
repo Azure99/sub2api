@@ -3205,6 +3205,10 @@ func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 		response.BadRequest(c, "Cannot set privacy: missing access_token")
 		return
 	}
+	if account.Platform == service.PlatformOpenAI && mode == service.PrivacyModeFailed {
+		response.Error(c, http.StatusInternalServerError, "Failed to set privacy")
+		return
+	}
 	// 从 DB 重新读取以确保返回最新状态
 	updated, err := h.adminService.GetAccount(c.Request.Context(), accountID)
 	if err != nil {
