@@ -146,7 +146,10 @@ type AccountBillingSettingsUpdate struct {
 	CRSOpenAIUpdate            *CRSOpenAIAccountUpdate
 	// PreserveCRSLocalFingerprintSeed retains only the locked row's seed when
 	// a non-OpenAI-OAuth CRS update replaces its other fields.
-	PreserveCRSLocalFingerprintSeed                 bool
+	PreserveCRSLocalFingerprintSeed bool
+	// RegisterCRSOpenAIPostCommitTokenCleanup observes the locked credentials
+	// actually replaced and only registers cleanup with the transaction owner.
+	RegisterCRSOpenAIPostCommitTokenCleanup         func(ctx context.Context, current, final *Account)
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool

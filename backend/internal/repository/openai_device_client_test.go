@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/imroc/req/v3"
@@ -79,7 +81,7 @@ func TestOpenAIDeviceTLSAndEditableTemplateKeepSeparateRedirectPolicies(t *testi
 
 func TestOpenAIOAuthRequestsDoNotReplayCredentialsAcrossRedirects(t *testing.T) {
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-		for _, operation := range []string{"authorization code", "form refresh"} {
+		for _, operation := range []string{"authorization code", "form refresh", "device refresh"} {
 			t.Run(fmt.Sprintf("%s/%d", operation, status), func(t *testing.T) {
 				upstream, isHTTPUpstreamService := NewHTTPUpstream(nil).(*httpUpstreamService)
 				require.True(t, isHTTPUpstreamService)
@@ -127,7 +129,24 @@ func TestOpenAIOAuthRequestsDoNotReplayCredentialsAcrossRedirects(t *testing.T) 
 				case "form refresh":
 					_, err = client.RefreshToken(ctx, "test-refresh-token", "")
 					require.Contains(t, initialBody, "refresh_token=test-refresh-token")
-
+				case "device refresh":
+					oauth := service.NewOpenAIOAuthService(nil, client)
+					t.Cleanup(oauth.Stop)
+					_, err = oauth.RefreshAccountToken(ctx, &service.Account{
+						ID:          accountID,
+						Platform:    service.PlatformOpenAI,
+						Type:        service.AccountTypeOAuth,
+						Extra:       map[string]any{"codex_fingerprint_mode": "device"},
+						Credentials: map[string]any{"refresh_token": "test-refresh-token"},
+					})
+					var refreshPayload map[string]string
+					require.NoError(t, json.Unmarshal([]byte(initialBody), &refreshPayload))
+					require.Equal(t, map[string]string{
+						"grant_type":     "refresh_token",
+						"refresh_token":  "test-refresh-token",
+						"client_id":      openai.ClientID,
+						"refresh_reason": "forced",
+					}, refreshPayload)
 				}
 				require.Empty(t, redirectedBodies, "redirected requests must not receive the OAuth request body")
 				require.ErrorContains(t, err, fmt.Sprintf("status %d", status))

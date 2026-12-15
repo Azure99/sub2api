@@ -9,6 +9,12 @@ func (s *OpenAIGatewayService) PrepareAccountReauthorizationSchedulingClear(acco
 	legacyUntil, legacyExists := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
 	legacyGeneration, _ := s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
 	legacyRetry, legacyRetryExists := s.openaiOAuth429RetryStartedAt.Load(account.ID)
+	observedEntries := make(openAIResultRuntimeEntries)
+	if value, exists := s.openaiResultRuntime.Load(account.ID); exists {
+		for scope, entry := range mustOpenAIResultRuntimeEntries(value) {
+			observedEntries[scope] = entry
+		}
+	}
 	mu.Unlock()
 	return func() {
 		mu.Lock()
@@ -24,5 +30,11 @@ func (s *OpenAIGatewayService) PrepareAccountReauthorizationSchedulingClear(acco
 		if legacyRetryExists {
 			s.openaiOAuth429RetryStartedAt.CompareAndDelete(account.ID, legacyRetry)
 		}
+		value, exists := s.openaiResultRuntime.Load(account.ID)
+		if !exists {
+			return
+		}
+		entries := mustOpenAIResultRuntimeEntries(value)
+		entries.clearObservedFields(observedEntries)
 	}
 }

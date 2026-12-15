@@ -59,8 +59,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	setCodexToolNameReverse(c, nil)
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+	identitySource, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
+	if err != nil {
 		return nil, err
+	}
+	if account.IsShadow() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIPassthroughEnabled() {
+		identitySource = snapshotOAuthRefreshAccount(identitySource)
+		c.Set(codexAccountIdentitySourceContextKey, identitySource)
+		ctx = withOpenAIAttemptCredentials(ctx, account, identitySource)
 	}
 
 	// 上游协议统一由 resolveUpstreamProtocol 判定（按模型分流时带上游模型目录）。Anthropic 分流必须先于
@@ -378,9 +384,22 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
-	token, _, err := s.getRequestCredential(ctx, c, account)
+	var token string
+	var source *OpenAIResultSource
+	if account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice {
+		token, source, err = s.getOpenAIResultToken(ctx, account)
+	} else {
+		token, _, err = s.getRequestCredential(ctx, c, account)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
+	}
+	if source != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	}
+	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
+		return nil, err
 	}
 
 	// 6. Build upstream request

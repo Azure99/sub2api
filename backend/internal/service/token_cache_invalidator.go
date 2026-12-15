@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -118,4 +119,14 @@ func CheckTokenVersion(ctx context.Context, account *Account, repo AccountReposi
 	}
 
 	return latestAccount, false
+}
+
+func (c *CompositeTokenCacheInvalidator) InvalidateOpenAITokenIfCurrent(ctx context.Context, account *Account) error {
+	cache, ok := c.cache.(interface {
+		DeleteAccessTokenIfEqual(context.Context, string, string) error
+	})
+	if !ok {
+		return fmt.Errorf("OpenAI result token cleanup requires compare-and-delete cache support")
+	}
+	return cache.DeleteAccessTokenIfEqual(ctx, OpenAITokenCacheKey(account), account.GetOpenAIAccessToken())
 }

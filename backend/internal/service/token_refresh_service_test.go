@@ -258,11 +258,12 @@ func (r *tokenRefreshAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 
 func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
-	id int64,
-	expectedCredentials map[string]any,
-	expectedProxyID *int64,
+	expected *Account,
 	credentials map[string]any,
 ) (bool, error) {
+	id := expected.ID
+	expectedCredentials := expected.Credentials
+	expectedProxyID := expected.ProxyID
 	r.openAISuccessCASCalls++
 	r.openAIPersistCtxErr = ctx.Err()
 	r.openAIPersistDeadline, _ = ctx.Deadline()
@@ -699,6 +700,9 @@ func TestTokenRefreshService_RefreshWithRetry_OtherPlatformOAuth(t *testing.T) {
 		ID:       10,
 		Platform: PlatformOpenAI, // OpenAI OAuth 账户
 		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "old-access-token",
+		},
 	}
 	refresher := &tokenRefresherStub{
 		credentials: map[string]any{
@@ -706,6 +710,7 @@ func TestTokenRefreshService_RefreshWithRetry_OtherPlatformOAuth(t *testing.T) {
 		},
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.updateCalls)
@@ -738,6 +743,7 @@ func TestTokenRefreshService_RefreshWithRetry_UsesCredentialsUpdater(t *testing.
 		},
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.updateCredentialsCalls)
@@ -920,6 +926,7 @@ func TestTokenRefreshService_RefreshWithRetry_NonRetryableErrorAllPlatforms(t *t
 				err: errors.New("invalid_grant: token revoked"),
 			}
 
+			repo.accountsByID = map[int64]*Account{account.ID: account}
 			err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 			require.Error(t, err)
 			require.Equal(t, 1, repo.setErrorCalls) // 所有平台不可重试错误都应 SetError
@@ -945,6 +952,7 @@ func TestTokenRefreshService_RefreshWithRetry_NoRefreshTokenDoesNotTempUnschedul
 		err: errors.New("no refresh token available"),
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.Error(t, err)
 	require.Equal(t, 0, repo.updateCalls)
@@ -1261,8 +1269,11 @@ func TestTokenRefreshService_OpenAIRotationSurvivesAttemptDeadline(t *testing.T)
 				cacheInvalidator:       invalidator,
 				attemptTimeoutOverride: 10 * time.Millisecond,
 			}
+			cache := newOpenAITokenCacheStub()
+			cacheKey := OpenAITokenCacheKey(account)
+			cache.tokens[cacheKey] = account.GetOpenAIAccessToken()
 			if unified {
-				svc.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+				svc.refreshAPI = NewOAuthRefreshAPI(repo, cache)
 			}
 			executor := &refreshAPIExecutorStub{
 				needsRefresh:     true,
@@ -1279,8 +1290,15 @@ func TestTokenRefreshService_OpenAIRotationSurvivesAttemptDeadline(t *testing.T)
 			require.False(t, repo.openAIPersistDeadline.IsZero())
 			require.LessOrEqual(t, time.Until(repo.openAIPersistDeadline), 10*time.Second)
 			require.Equal(t, "rotated-refresh", repo.accountsByID[account.ID].GetOpenAIRefreshToken())
-			require.Equal(t, 1, invalidator.calls)
-			require.NoError(t, invalidator.ctxErr)
+			if unified {
+				cached, cacheError := cache.GetAccessToken(context.Background(), cacheKey)
+				require.NoError(t, cacheError)
+				require.Empty(t, cached, "the API owns the successful save's old-token cleanup")
+				require.Zero(t, invalidator.calls, "background must not repeat the API's cleanup")
+			} else {
+				require.Equal(t, 1, invalidator.calls)
+				require.NoError(t, invalidator.ctxErr)
+			}
 			require.Zero(t, repo.setErrorCalls)
 			require.Zero(t, repo.setTempUnschedCalls)
 		})
@@ -1338,8 +1356,11 @@ func TestTokenRefreshService_OpenAIParentCancellationStillPersists(t *testing.T)
 				accountRepo: repo, cfg: &config.TokenRefreshConfig{MaxRetries: 3},
 				refreshPolicy: DefaultBackgroundRefreshPolicy(), cacheInvalidator: invalidator,
 			}
+			cache := newOpenAITokenCacheStub()
+			cacheKey := OpenAITokenCacheKey(account)
+			cache.tokens[cacheKey] = account.GetOpenAIAccessToken()
 			if unified {
-				svc.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+				svc.refreshAPI = NewOAuthRefreshAPI(repo, cache)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1355,8 +1376,15 @@ func TestTokenRefreshService_OpenAIParentCancellationStillPersists(t *testing.T)
 			require.Equal(t, 1, repo.openAISuccessCASCalls)
 			require.NoError(t, repo.openAIPersistCtxErr)
 			require.Equal(t, "rotated-refresh", repo.accountsByID[account.ID].GetOpenAIRefreshToken())
-			require.Equal(t, 1, invalidator.calls)
-			require.NoError(t, invalidator.ctxErr)
+			if unified {
+				cached, cacheError := cache.GetAccessToken(context.Background(), cacheKey)
+				require.NoError(t, cacheError)
+				require.Empty(t, cached, "the API owns the successful save's old-token cleanup")
+				require.Zero(t, invalidator.calls, "background must not repeat the API's cleanup")
+			} else {
+				require.Equal(t, 1, invalidator.calls)
+				require.NoError(t, invalidator.ctxErr)
+			}
 		})
 	}
 }
@@ -1778,4 +1806,8 @@ func TestPathA_DBUpdateFailed(t *testing.T) {
 	require.ErrorIs(t, err, errOAuthRefreshCredentialPersist)
 	require.Equal(t, 1, repo.updateCalls)  // DB 更新被尝试
 	require.Equal(t, 0, invalidator.calls) // DB 失败时不应触发缓存失效
+}
+
+func (r *tokenRefreshAccountRepo) UpdateOpenAIRefreshMetadataIfUnchanged(context.Context, *Account, map[string]any, map[string]any) (bool, error) {
+	return false, nil
 }

@@ -116,11 +116,12 @@ func (r *refreshAPIAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 
 func (r *refreshAPIAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
-	id int64,
-	expectedCredentials map[string]any,
-	expectedProxyID *int64,
+	expected *Account,
 	credentials map[string]any,
 ) (bool, error) {
+	id := expected.ID
+	expectedCredentials := expected.Credentials
+	expectedProxyID := expected.ProxyID
 	r.openAISuccessCASCalls++
 	r.openAIPersistCtxErr = ctx.Err()
 	r.openAIPersistDeadline, _ = ctx.Deadline()
@@ -192,6 +193,9 @@ func (e *refreshAPIExecutorStub) Refresh(ctx context.Context, _ *Account) (map[s
 }
 
 func (e *refreshAPIExecutorStub) CacheKey(account *Account) string {
+	if account.IsOpenAIOAuth() {
+		return OpenAITokenCacheKey(account)
+	}
 	return "test:api:" + account.Platform
 }
 
@@ -1371,4 +1375,8 @@ func TestAntigravityProviderRefreshPolicy(t *testing.T) {
 	require.Equal(t, ProviderRefreshErrorReturn, p.OnRefreshError)
 	require.Equal(t, ProviderLockHeldUseExistingToken, p.OnLockHeld)
 	require.Equal(t, time.Duration(0), p.FailureTTL)
+}
+
+func (r *refreshAPIAccountRepo) UpdateOpenAIRefreshMetadataIfUnchanged(context.Context, *Account, map[string]any, map[string]any) (bool, error) {
+	return false, nil
 }

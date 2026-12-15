@@ -90,11 +90,12 @@ func (r *tokenRefreshCandidateRepo) UpdateCredentials(_ context.Context, id int6
 
 func (r *tokenRefreshCandidateRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	_ context.Context,
-	id int64,
-	expectedCredentials map[string]any,
-	expectedProxyID *int64,
+	expected *Account,
 	credentials map[string]any,
 ) (bool, error) {
+	id := expected.ID
+	expectedCredentials := expected.Credentials
+	expectedProxyID := expected.ProxyID
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.accounts {
@@ -136,6 +137,33 @@ func (r *tokenRefreshCandidateRepo) ClearTempUnschedulable(context.Context, int6
 	return nil
 }
 
+func (r *tokenRefreshCandidateRepo) SetOpenAIOAuthRefreshErrorIfUnchanged(ctx context.Context, source *Account, reason string) (bool, error) {
+	current, err := r.GetByID(ctx, source.ID)
+	if err != nil || !sameOpenAIRefreshAuthentication(source, current) {
+		return false, nil
+	}
+	return true, r.SetError(ctx, source.ID, reason)
+}
+
+func (r *tokenRefreshCandidateRepo) SetOpenAIOAuthRefreshCooldownIfUnchanged(ctx context.Context, source *Account, until time.Time, reason string) (bool, error) {
+	current, err := r.GetByID(ctx, source.ID)
+	if err != nil || !sameOpenAIRefreshAuthentication(source, current) {
+		return false, nil
+	}
+	return true, r.SetTempUnschedulable(ctx, source.ID, until, reason)
+}
+
+func (r *tokenRefreshCandidateRepo) ClearOpenAIOAuthRefreshCooldownIfUnchanged(ctx context.Context, source *Account) (bool, error) {
+	current, err := r.GetByID(ctx, source.ID)
+	if err != nil || !sameOpenAIRefreshAuthentication(source, current) {
+		return false, nil
+	}
+	if !reflect.DeepEqual(source.TempUnschedulableUntil, current.TempUnschedulableUntil) || source.TempUnschedulableReason != current.TempUnschedulableReason {
+		return false, nil
+	}
+	return true, r.ClearTempUnschedulable(ctx, source.ID)
+}
+
 type tokenRefreshTestRefresher struct {
 	err error
 }
@@ -149,6 +177,39 @@ func (r *tokenRefreshTestRefresher) Refresh(context.Context, *Account) (map[stri
 		return nil, r.err
 	}
 	return map[string]any{"access_token": "new-access-token", "refresh_token": "new-refresh-token"}, nil
+}
+
+func openAITokenInfoFromTestCredentials(credentials map[string]any) *OpenAITokenInfo {
+	account := &Account{Credentials: credentials}
+	info := &OpenAITokenInfo{
+		AccessToken:           account.GetCredential("access_token"),
+		RefreshToken:          account.GetCredential("refresh_token"),
+		IDToken:               account.GetCredential("id_token"),
+		ClientID:              account.GetCredential("client_id"),
+		AuthMode:              account.GetCredential("auth_mode"),
+		Email:                 account.GetCredential("email"),
+		ChatGPTAccountID:      account.GetCredential("chatgpt_account_id"),
+		ChatGPTUserID:         account.GetCredential("chatgpt_user_id"),
+		OrganizationID:        account.GetCredential("organization_id"),
+		PlanType:              account.GetCredential("plan_type"),
+		SubscriptionExpiresAt: account.GetCredential("subscription_expires_at"),
+	}
+	if expiry := account.GetCredentialAsTime("expires_at"); expiry != nil {
+		info.ExpiresAt = expiry.Unix()
+	}
+	return info
+}
+
+func (e *tokenRefreshTestRefresher) ExecuteOpenAIAccountTokenRefresh(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	credentials, err := e.Refresh(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	return openAITokenInfoFromTestCredentials(credentials), nil
+}
+
+func (e *tokenRefreshTestRefresher) EnrichAndPersistOpenAIRefreshMetadata(_ context.Context, _ *Account, tokenInfo *OpenAITokenInfo, latest *Account) OpenAIRefreshMetadata {
+	return OpenAIRefreshMetadata{Latest: latest, TokenInfo: tokenInfo}
 }
 
 func TestTokenRefreshService_ProcessRefreshUsesOAuthRefreshCandidates(t *testing.T) {
@@ -269,6 +330,8 @@ func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {
 				},
 			}
 
+			repo.accounts = []Account{*account}
+
 			err := svc.refreshWithRetry(context.Background(), account, &tokenRefreshTestRefresher{err: tt.err}, nil, time.Hour)
 
 			require.Error(t, err)
@@ -282,4 +345,8 @@ func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (r *tokenRefreshCandidateRepo) UpdateOpenAIRefreshMetadataIfUnchanged(context.Context, *Account, map[string]any, map[string]any) (bool, error) {
+	return false, nil
 }

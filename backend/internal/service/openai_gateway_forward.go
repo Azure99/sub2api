@@ -56,7 +56,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
 	rememberOpenAIResponsesClientInstructions(c, body)
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+	identitySource, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
+	if err != nil {
 		return nil, err
 	}
 	startTime := time.Now()
@@ -140,6 +141,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
+	if account.IsShadow() && account.GetCodexFingerprintMode() == codexFingerprintDevice &&
+		wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && !passthroughEnabled {
+		identitySource = snapshotOAuthRefreshAccount(identitySource)
+		c.Set(codexAccountIdentitySourceContextKey, identitySource)
+		ctx = withOpenAIAttemptCredentials(ctx, account, identitySource)
+	}
 	compactPath := isOpenAIResponsesCompactPath(c)
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
@@ -860,8 +867,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageInputSize = imageCfg.InputSize
 	}
 	// Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	var token string
+	var actualSource *OpenAIResultSource
+	if wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && !passthroughEnabled {
+		token, actualSource, err = s.getOpenAIResultToken(ctx, account)
+	} else {
+		token, _, err = s.GetAccessToken(ctx, account)
+	}
 	if err != nil {
+		return nil, err
+	}
+	if actualSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, actualSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, actualSource.Credential)
+	}
+	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)

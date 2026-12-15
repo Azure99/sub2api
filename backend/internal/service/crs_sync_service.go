@@ -703,9 +703,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				continue
 			}
 			// 🔄 Refresh OAuth token after creation
-			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
-				_ = persistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
-			}
+			s.refreshAndPersistOpenAIOAuthToken(ctx, account)
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)
@@ -727,7 +725,19 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Schedulable = src.Schedulable
 
 		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
-			CRSOpenAIUpdate: rawUpdate, SetName: true,
+			CRSOpenAIUpdate: rawUpdate,
+			SetName:         true,
+			RegisterCRSOpenAIPostCommitTokenCleanup: func(txctx context.Context, current, final *Account) {
+				if s.openaiOAuthService == nil || !current.IsOpenAIOAuth() || current.GetOpenAIAccessToken() == final.GetOpenAIAccessToken() {
+					return
+				}
+				previous := snapshotOAuthRefreshAccount(current)
+				AfterAccountCommit(txctx, func(committed context.Context) {
+					if err := s.openaiOAuthService.InvalidatePreviousAccountToken(committed, previous); err != nil {
+						slog.Error("crs_openai_primary_old_token_cleanup_failed", "account_id", previous.ID, "error", err)
+					}
+				})
+			},
 		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
@@ -742,9 +752,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		}
 
 		// 🔄 Refresh OAuth token after update
-		if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
-			_ = persistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
-		}
+		s.refreshAndPersistOpenAIOAuthToken(ctx, existing)
 
 		if proxyPropagationErr != nil {
 			item.Action = "failed"
@@ -1525,23 +1533,6 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 				newCredentials["scope"] = tokenInfo.Scope
 			}
 		}
-	case PlatformOpenAI:
-		if s.openaiOAuthService == nil {
-			return nil
-		}
-		tokenInfo, refreshErr := s.openaiOAuthService.RefreshAccountToken(ctx, account)
-		if refreshErr != nil {
-			err = refreshErr
-		} else {
-			newCredentials = s.openaiOAuthService.BuildAccountCredentials(tokenInfo)
-			// Preserve non-token settings from existing credentials
-			for k, v := range account.Credentials {
-				if _, exists := newCredentials[k]; !exists {
-					newCredentials[k] = v
-				}
-			}
-			newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
-		}
 	case PlatformGemini:
 		if s.geminiOAuthService == nil {
 			return nil
@@ -1567,6 +1558,51 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 	}
 
 	return newCredentials
+}
+
+func (s *CRSSyncService) refreshAndPersistOpenAIOAuthToken(ctx context.Context, account *Account) {
+	if account.Type != AccountTypeOAuth {
+		return
+	}
+	if s.openaiOAuthService == nil {
+		return
+	}
+	if account.IsOpenAIDeviceRefresh() {
+		updated, refreshErr := s.openaiOAuthService.RefreshDeviceAccount(ctx, account)
+		if refreshErr != nil {
+			slog.Warn("crs_openai_device_refresh_failed", "account_id", account.ID, "error", refreshErr)
+		} else {
+			*account = *updated
+		}
+		// The coordinator already conditionally persisted this rotation.
+		return
+	}
+	tokenInfo, refreshErr := s.openaiOAuthService.RefreshAccountTokenForPersistence(ctx, account)
+	if refreshErr != nil {
+		slog.Warn("crs_openai_refresh_failed", "account_id", account.ID, "error", refreshErr)
+		return
+	}
+	credentials := BuildRefreshedAccountCredentials(account, tokenInfo)
+	saved, saveErr := persistOpenAIRefreshCredentials(ctx, s.accountRepo, account, credentials)
+	if saved != nil && saved.Saved != nil {
+		AfterAccountCommit(ctx, func(committed context.Context) {
+			if err := s.openaiOAuthService.InvalidatePreviousAccountToken(committed, account); err != nil {
+				slog.Error("crs_openai_refresh_old_token_cleanup_failed", "account_id", account.ID, "error", err)
+			}
+			if saveErr != nil {
+				return
+			}
+			metadata := enrichAndPersistOpenAIRefreshMetadata(committed, s.accountRepo, s.proxyRepo, s.openaiOAuthService.privacyClientFactory, saved.Saved, tokenInfo, saved.Latest)
+			if metadata.Latest != nil {
+				*account = *metadata.Latest
+			}
+		})
+	}
+	if saveErr != nil {
+		slog.Warn("crs_openai_refresh_save_failed", "account_id", account.ID, "error", saveErr)
+	} else if saved.Saved == nil {
+		slog.Warn("crs_openai_refresh_not_adopted", "account_id", account.ID)
+	}
 }
 
 // buildSelectedSet converts a slice of selected CRS account IDs to a set for O(1) lookup.

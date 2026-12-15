@@ -115,8 +115,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	setCodexToolNameReverse(c, nil)
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
-		return nil, err
+	identitySource, identityErr := s.prepareCodexAccountIdentitySource(ctx, c, account)
+	if identityErr != nil {
+		return nil, identityErr
+	}
+	if account.IsShadow() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIPassthroughEnabled() {
+		identitySource = snapshotOAuthRefreshAccount(identitySource)
+		c.Set(codexAccountIdentitySourceContextKey, identitySource)
+		ctx = withOpenAIAttemptCredentials(ctx, account, identitySource)
 	}
 
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
@@ -388,9 +394,16 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, source, err := s.getOpenAIResultToken(ctx, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
+	}
+	if source != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	}
+	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
+		return nil, err
 	}
 
 	// 6. Build upstream request

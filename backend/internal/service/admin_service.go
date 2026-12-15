@@ -94,6 +94,9 @@ type AdminService interface {
 	RecoverDuplicateAccount(ctx context.Context, id int64, actorScope, operationKey string) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 	UpdateCodexAccount(ctx context.Context, id int64, input *UpdateAccountInput, prepare func(*Account, *UpdateAccountInput) error) (*Account, error)
+	SaveOpenAIRefreshResult(ctx context.Context, attempted *Account, tokenInfo *OpenAITokenInfo) (*OpenAIRefreshPersistence, error)
+	EnsureOpenAIRefreshPrivacy(ctx context.Context, source *Account, tokenInfo *OpenAITokenInfo)
+	EnrichAndPersistOpenAIRefreshMetadata(ctx context.Context, saved *Account, tokenInfo *OpenAITokenInfo, latest *Account) OpenAIRefreshMetadata
 	// UpdateAccountExtra 仅对 Extra 做 JSONB 增量合并（key 级覆盖），不会影响其它字段或运行态键。
 	// 用于刷新流程持久化 account_uuid / org_uuid 等少量键，避免被全量快照覆盖。
 	UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error

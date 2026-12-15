@@ -118,15 +118,24 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 // Refresh 执行token刷新
 // 保留原有credentials中的所有字段，只更新token相关字段
 func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
-	tokenInfo, err := r.openaiOAuthService.RefreshAccountToken(ctx, account)
+	tokenInfo, err := r.ExecuteOpenAIAccountTokenRefresh(ctx, account)
 	if err != nil {
 		return nil, err
 	}
+	return BuildRefreshedAccountCredentials(account, tokenInfo), nil
+}
 
-	// 使用服务提供的方法构建新凭证，并保留原有字段
-	newCredentials := r.openaiOAuthService.BuildAccountCredentials(tokenInfo)
-	newCredentials = MergeCredentials(account.Credentials, newCredentials)
-	newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
+func (r *OpenAITokenRefresher) ExecuteOpenAIAccountTokenRefresh(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	reason := "scheduled"
+	if account.GetCredentialAsTime("expires_at") != nil {
+		reason = "proactive_expiry"
+	}
+	if ctx.Value(openAIRefreshReasonContextKey{}) == nil {
+		ctx = context.WithValue(ctx, openAIRefreshReasonContextKey{}, reason)
+	}
+	return r.openaiOAuthService.RefreshAccountTokenForPersistence(ctx, account)
+}
 
-	return newCredentials, nil
+func (r *OpenAITokenRefresher) EnrichAndPersistOpenAIRefreshMetadata(ctx context.Context, saved *Account, tokenInfo *OpenAITokenInfo, latest *Account) OpenAIRefreshMetadata {
+	return enrichAndPersistOpenAIRefreshMetadata(ctx, r.accountRepo, r.openaiOAuthService.proxyRepo, r.openaiOAuthService.privacyClientFactory, saved, tokenInfo, latest)
 }

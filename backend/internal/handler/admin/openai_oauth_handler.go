@@ -281,31 +281,40 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
-	// Use OpenAI OAuth service to refresh token
-	tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(c.Request.Context(), account)
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-
-	// Build new credentials from token info
-	newCredentials := h.openaiOAuthService.BuildAccountCredentials(tokenInfo)
-
-	// Preserve non-token settings from existing credentials
-	for k, v := range account.Credentials {
-		if _, exists := newCredentials[k]; !exists {
-			newCredentials[k] = v
+	if account.IsOpenAIDeviceRefresh() {
+		updated, err := h.openaiOAuthService.RefreshDeviceAccount(c.Request.Context(), account)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
 		}
+		response.Success(c, dto.AccountFromService(updated))
+		return
 	}
-	newCredentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
-
-	updatedAccount, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
-		Credentials: newCredentials,
-	})
+	tokenInfo, err := h.openaiOAuthService.RefreshAccountTokenForPersistence(c.Request.Context(), account)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	saved, saveErr := h.adminService.SaveOpenAIRefreshResult(c.Request.Context(), account, tokenInfo)
+	if saved != nil && saved.Saved != nil {
+		service.AfterAccountCommit(c.Request.Context(), func(committed context.Context) {
+			if err := h.openaiOAuthService.InvalidatePreviousAccountToken(committed, account); err != nil {
+				slog.Error("openai_refresh_old_token_cleanup_failed", "account_id", account.ID, "error", err)
+			}
+			if saveErr != nil {
+				return
+			}
+			metadata := h.adminService.EnrichAndPersistOpenAIRefreshMetadata(committed, saved.Saved, tokenInfo, saved.Latest)
+			if metadata.Latest != nil {
+				*saved.Latest = *metadata.Latest
+			}
+		})
+	}
+	if saveErr != nil {
+		response.ErrorFrom(c, saveErr)
+		return
+	}
+	updatedAccount := saved.Latest
 
 	response.Success(c, dto.AccountFromService(updatedAccount))
 }

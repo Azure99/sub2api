@@ -730,7 +730,14 @@ func (r *accountRepository) updateLockedAccount(
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetNillableParentAccountID(account.ParentAccountID)
 
-	return builder.Save(ctx)
+	updated, err := builder.Save(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if settings.RegisterCRSOpenAIPostCommitTokenCleanup != nil {
+		settings.RegisterCRSOpenAIPostCommitTokenCleanup(ctx, current, account)
+	}
+	return updated, nil
 }
 
 func lockAndMergeAccountProbeExtra(
@@ -1795,12 +1802,76 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 // without overwriting concurrent reauthorization or writing to a credential shadow.
 func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
-	id int64,
-	expectedCredentials map[string]any,
-	expectedProxyID *int64,
+	expected *service.Account,
 	credentials map[string]any,
 ) (bool, error) {
-	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		applied, err := scoped.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, expected, credentials)
+		if applied && adminaccess.RestrictedFromContext(ctx) == nil {
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				r.syncSchedulerAccountSnapshot(committed, expected.ID)
+			})
+		}
+		return applied, err
+	}
+	baseCtx := ctx
+	client := r.client
+	var ownedTx *dbent.Tx
+	if dbent.TxFromContext(ctx) == nil {
+		var err error
+		ownedTx, err = beginReadCommittedAccountTransaction(ctx, client)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return false, err
+		}
+		if ownedTx != nil {
+			defer func() { _ = ownedTx.Rollback() }()
+			client = ownedTx.Client()
+			ctx = dbent.NewTxContext(ctx, ownedTx)
+		}
+	}
+	expectedJSON, err := json.Marshal(normalizeJSONMap(expected.Credentials))
+	if err != nil {
+		return false, err
+	}
+	credentialsJSON, err := json.Marshal(normalizeJSONMap(credentials))
+	if err != nil {
+		return false, err
+	}
+	replacement := *expected
+	replacement.Credentials = credentials
+	discardOwnerFacts := service.OpenAIOwnerFactsInvalidated(expected, &replacement, credentials)
+	result, err := client.ExecContext(ctx, `
+		WITH updated AS (
+		UPDATE accounts AS a SET credentials = $1::jsonb,
+			extra = CASE WHEN $7 THEN a.extra - $8::text[] ELSE a.extra END,
+			updated_at = NOW()
+		WHERE a.id = $2 AND a.deleted_at IS NULL
+			AND a.platform = 'openai' AND a.type = 'oauth'
+			AND a.parent_account_id IS NULL
+			AND a.credentials = $3::jsonb
+			AND a.proxy_id IS NOT DISTINCT FROM $4
+			AND `+openAIRefreshFingerprintModeSQL+` = $6
+		RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $5, updated.id, NULL, NULL FROM updated
+	`, string(credentialsJSON), expected.ID, string(expectedJSON), expected.ProxyID,
+		service.SchedulerOutboxEventAccountChanged, string(expected.GetCodexFingerprintMode()),
+		discardOwnerFacts, pq.Array(service.OpenAIOwnerFactExtraKeys))
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count == 0 {
+		return false, err
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(baseCtx, expected.ID)
+	}
+	return true, nil
 }
 
 func (r *accountRepository) updateOAuthCredentialsIfUnchanged(

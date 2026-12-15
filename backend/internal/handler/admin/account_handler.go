@@ -1432,25 +1432,45 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
 
+	if account.IsOpenAIDeviceRefresh() {
+		updated, err := h.openaiOAuthService.RefreshDeviceAccount(ctx, account)
+		return updated, "", err
+	}
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {
-		tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(ctx, account)
+		tokenInfo, err := h.openaiOAuthService.RefreshAccountTokenForPersistence(ctx, account)
 		if err != nil {
-			// 刷新失败但 access_token 可能仍有效，尝试设置隐私
 			service.AfterAccountCommit(ctx, func(committed context.Context) {
-				h.adminService.EnsureOpenAIPrivacy(committed, account)
+				h.adminService.EnsureOpenAIRefreshPrivacy(committed, account, nil)
 			})
 			return nil, "", err
 		}
-
-		newCredentials = h.openaiOAuthService.BuildAccountCredentials(tokenInfo)
-		for k, v := range account.Credentials {
-			if _, exists := newCredentials[k]; !exists {
-				newCredentials[k] = v
-			}
+		saved, saveErr := h.adminService.SaveOpenAIRefreshResult(ctx, account, tokenInfo)
+		if saved != nil && saved.Saved != nil {
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				if err := h.openaiOAuthService.InvalidatePreviousAccountToken(committed, account); err != nil {
+					log.Printf("[ERROR] OpenAI refresh old-token cleanup failed for account %d: %v", account.ID, err)
+				}
+				if saveErr != nil {
+					return
+				}
+				privacyResult := tokenInfo
+				if !account.IsOpenAIPersonalAccessToken() {
+					metadata := h.adminService.EnrichAndPersistOpenAIRefreshMetadata(committed, saved.Saved, tokenInfo, saved.Latest)
+					if metadata.Latest != nil {
+						*saved.Latest = *metadata.Latest
+					}
+					privacyResult = metadata.TokenInfo
+				}
+				h.adminService.EnsureOpenAIRefreshPrivacy(committed, saved.Saved, privacyResult)
+			})
 		}
-		newCredentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
+		if saveErr != nil {
+			return nil, "", saveErr
+		}
+		return saved.Latest, "", nil
+
 	} else if account.Platform == service.PlatformGemini {
 		tokenInfo, err := h.geminiOAuthService.RefreshAccountToken(ctx, account)
 		if err != nil {
@@ -1559,8 +1579,6 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			}
 		}
 
-		// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode
-		h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
 		// Antigravity OAuth: 刷新成功后检查并设置 privacy_mode
 		h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
 	})

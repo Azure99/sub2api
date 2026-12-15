@@ -120,6 +120,10 @@ func (s *scopedRefreshPrivacyService) EnsureOpenAIPrivacy(context.Context, *serv
 	s.privacy++
 	return ""
 }
+
+func (s *scopedRefreshPrivacyService) EnsureOpenAIRefreshPrivacy(ctx context.Context, source *service.Account, _ *service.OpenAITokenInfo) {
+	s.EnsureOpenAIPrivacy(ctx, source)
+}
 func (s *scopedRefreshPrivacyService) EnsureAntigravityPrivacy(context.Context, *service.Account) string {
 	s.privacy++
 	return ""

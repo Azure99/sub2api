@@ -5,12 +5,13 @@ import (
 	"fmt"
 )
 
-// resolveCredentialAccount 解析影子账号到其母账号，用于凭据/Token 透传。
-// - 普通账号（非影子）：直接返回自身。
-// - 影子账号：通过 repo 取母账号，校验母账号存在且为 OpenAI OAuth 类型，否则返回错误。
-// 设计为包级函数（非任何 service 的方法），以便 OpenAIGatewayService / OpenAIQuotaService /
-// AccountUsageService 等不同接收者共享同一实现。
+// resolveCredentialAccount reuses this attempt's captured credential source.
+// Without a snapshot, direct accounts use themselves and shadows load their
+// OAuth parent. Local row settings and routing remain on the selected account.
 func resolveCredentialAccount(ctx context.Context, repo AccountRepository, account *Account) (*Account, error) {
+	if attempt := openAIAttemptCredentials(ctx, account); attempt != nil {
+		return attempt, nil
+	}
 	if account == nil || !account.IsShadow() {
 		return account, nil
 	}
@@ -30,4 +31,65 @@ func resolveCredentialAccount(ctx context.Context, repo AccountRepository, accou
 		return nil, fmt.Errorf("spark shadow parent %d is not OpenAI OAuth", parent.ID)
 	}
 	return parent, nil
+}
+
+// Device HTTP attempts share their actual credential snapshot across token,
+// identity headers and replay ownership. Both the selected row and credential
+// row must match so failover or parent rebinding cannot reuse another source.
+type openAIAttemptCredentialsKey struct{}
+
+type openAICredentialsSnapshot struct {
+	selectedID int64
+	credential *Account
+}
+
+func withOpenAIAttemptCredentials(ctx context.Context, selected, credential *Account) context.Context {
+	return context.WithValue(ctx, openAIAttemptCredentialsKey{}, openAICredentialsSnapshot{
+		selectedID: selected.ID,
+		credential: credential,
+	})
+}
+
+func openAIAttemptCredentials(ctx context.Context, account *Account) *Account {
+	attempt, ok := ctx.Value(openAIAttemptCredentialsKey{}).(openAICredentialsSnapshot)
+	if !ok || account == nil || attempt.selectedID != account.ID {
+		return nil
+	}
+	credentialID := account.ID
+	if account.IsShadow() {
+		credentialID = *account.ParentAccountID
+	}
+	if attempt.credential.ID != credentialID {
+		return nil
+	}
+	return attempt.credential
+}
+
+func (s *OpenAIGatewayService) validateOpenAIShadowAttemptCredentials(ctx context.Context, shadow *Account) error {
+	if !shadow.IsShadow() {
+		return nil
+	}
+	observed := openAIAttemptCredentials(ctx, shadow)
+	if observed == nil {
+		return nil
+	}
+	// Read directly: resolveCredentialAccount deliberately returns the staged
+	// parent, and token-provider cache hits do not perform a durable owner check.
+	current, err := s.accountRepo.GetByID(ctx, observed.ID)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.IsShadow() || !current.IsOpenAIOAuth() {
+		return errOpenAIDeviceRefreshStateChanged
+	}
+	if current.IsOpenAIPersonalAccessToken() != observed.IsOpenAIPersonalAccessToken() {
+		return errOpenAIDeviceRefreshStateChanged
+	}
+	if !sameOpenAIRefreshOwnerAndProxy(observed, current) {
+		return errOpenAIDeviceRefreshStateChanged
+	}
+	if !matchOpenAIResultOwnerFact(observed, current) {
+		return errOpenAIDeviceRefreshStateChanged
+	}
+	return nil
 }

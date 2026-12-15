@@ -367,3 +367,83 @@ func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
 func TestOpenAIOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(OpenAIOAuthServiceSuite))
 }
+
+func TestOpenAIDeviceRefreshEncodingAndCompressedTokenResponses(t *testing.T) {
+	const tokenJSON = `{
+	  "access_token": "decoded-access-token",
+	  "refresh_token": "decoded-refresh-token",
+	  "token_type": "bearer",
+	  "expires_in": 3600
+	}`
+	for _, scenario := range []struct {
+		name             string
+		fingerprintMode  string
+		responseEncoding string
+	}{
+		{
+			name:             "device gzip token response",
+			fingerprintMode:  "device",
+			responseEncoding: "gzip",
+		},
+		{
+			name:             "device zstd token response",
+			fingerprintMode:  "device",
+			responseEncoding: "zstd",
+		},
+		{
+			name:             "non-device refresh retains its existing encoding request",
+			fingerprintMode:  "off",
+			responseEncoding: "gzip",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			received := make(chan http.Header, 1)
+			server := newLocalTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				received <- request.Header.Clone()
+				writer.Header().Set("Content-Type", "application/json")
+				writer.Header().Set("Content-Encoding", scenario.responseEncoding)
+				payload := []byte(tokenJSON)
+				if scenario.responseEncoding == "zstd" {
+					payload = compressZstd(t, payload)
+				} else {
+					payload = compressGzip(t, payload)
+				}
+				_, _ = writer.Write(payload)
+			}))
+			t.Cleanup(server.Close)
+			upstream, isHTTPUpstreamService := NewHTTPUpstream(nil).(*httpUpstreamService)
+			require.True(t, isHTTPUpstreamService)
+			client := &openaiOAuthService{
+				tokenURL:      server.URL,
+				clientFactory: NewOpenAIPrivacyClientFactory(upstream),
+			}
+			oauth := service.NewOpenAIOAuthService(nil, client)
+			t.Cleanup(oauth.Stop)
+			account := &service.Account{
+				ID:       101,
+				Platform: service.PlatformOpenAI,
+				Type:     service.AccountTypeOAuth,
+				Extra: map[string]any{
+					"codex_fingerprint_mode": scenario.fingerprintMode,
+				},
+				Credentials: map[string]any{
+					"access_token":  "previous-access-token",
+					"refresh_token": "previous-refresh-token",
+				},
+			}
+			info, err := oauth.RefreshAccountToken(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, "decoded-access-token", info.AccessToken)
+			require.Equal(t, "decoded-refresh-token", info.RefreshToken)
+			headers := <-received
+			if scenario.fingerprintMode == "device" {
+				require.Equal(t, "zstd,gzip", headers.Get("Accept-Encoding"))
+				require.Equal(t, "application/json", headers.Get("Content-Type"))
+			} else {
+				require.NotEqual(t, "zstd,gzip", headers.Get("Accept-Encoding"))
+				require.Contains(t, headers.Get("Content-Type"), "application/x-www-form-urlencoded")
+			}
+			requireNoUpstreamInFlight(t, upstream)
+		})
+	}
+}

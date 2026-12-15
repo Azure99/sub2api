@@ -937,15 +937,18 @@ func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T)
 
 	expiresAt := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	account := &Account{
-		ID:       2881,
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeOAuth,
+		ID:          2881,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
 		Credentials: map[string]any{
 			"access_token": "expired-access-token",
 			"expires_at":   expiresAt,
 		},
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	cacheKey := OpenAITokenCacheKey(account)
 	cache.tokens[cacheKey] = "stale-cached-token"
 	// Force the provider past the cache hit branch.

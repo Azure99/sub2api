@@ -867,3 +867,19 @@ func (s *stubAdminService) CreateShadow(ctx context.Context, parentID int64, opt
 
 // Ensure stub implements interface.
 var _ service.AdminService = (*stubAdminService)(nil)
+
+func (s *stubAdminService) SaveOpenAIRefreshResult(ctx context.Context, attempted *service.Account, tokenInfo *service.OpenAITokenInfo) (*service.OpenAIRefreshPersistence, error) {
+	account, err := s.UpdateAccount(ctx, attempted.ID, &service.UpdateAccountInput{Credentials: service.BuildRefreshedAccountCredentials(attempted, tokenInfo)})
+	if err != nil {
+		return nil, err
+	}
+	return &service.OpenAIRefreshPersistence{Saved: account, Latest: account}, nil
+}
+
+func (s *stubAdminService) EnsureOpenAIRefreshPrivacy(ctx context.Context, source *service.Account, _ *service.OpenAITokenInfo) {
+	s.EnsureOpenAIPrivacy(ctx, source)
+}
+
+func (s *stubAdminService) EnrichAndPersistOpenAIRefreshMetadata(_ context.Context, _ *service.Account, tokenInfo *service.OpenAITokenInfo, latest *service.Account) service.OpenAIRefreshMetadata {
+	return service.OpenAIRefreshMetadata{Latest: latest, TokenInfo: tokenInfo}
+}

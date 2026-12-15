@@ -62,7 +62,8 @@ func TestTokenRefreshService_ensureOpenAIPrivacy_RetriesNonSuccessModes(t *testi
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 
-			service := NewTokenRefreshService(&tokenRefreshAccountRepo{}, nil, nil, nil, nil, nil, nil, cfg, nil)
+			repo := &tokenRefreshAccountRepo{}
+			service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
 			privacyCalls := 0
 			service.SetPrivacyDeps(func(proxyURL string) (*req.Client, error) {
 				privacyCalls++
@@ -81,7 +82,8 @@ func TestTokenRefreshService_ensureOpenAIPrivacy_RetriesNonSuccessModes(t *testi
 				},
 			}
 
-			service.ensureOpenAIPrivacy(context.Background(), account)
+			repo.accountsByID = map[int64]*Account{account.ID: account}
+			service.ensureOpenAIPrivacy(context.Background(), account, nil)
 
 			require.Equal(t, 1, privacyCalls)
 		})
