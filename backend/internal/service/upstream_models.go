@@ -63,6 +63,7 @@ type UpstreamModelCatalog struct {
 // upstreamModelListFetchResult is the live model list plus an optional Grok
 // observation. Non-Grok fetches leave the observation nil.
 type upstreamModelListFetchResult struct {
+	ResultSource    *OpenAIResultSource
 	Models          []string
 	Body            []byte
 	GrokObservation *GrokCatalogObservation
@@ -341,8 +342,16 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			SyncedAt: time.Now().UTC().Format(time.RFC3339),
 			Models:   completeMetadata,
 		}
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+		var resultSource *OpenAIResultSource
+		if fetched != nil {
+			resultSource = fetched.ResultSource
+		}
+		matched, err := updateOpenAIAuxResultExtra(ctx, s.accountRepo, resultSource, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot})
+		if err != nil {
 			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
+		}
+		if !matched {
+			return nil, newUpstreamModelSyncInternalError("Account authentication source changed; model capabilities were not saved. Retry the sync.", nil)
 		}
 		account.SetUpstreamModelMetadataSnapshot(snapshot)
 		persistedCapabilities = true
@@ -798,6 +807,9 @@ func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.C
 	started := time.Now().UTC()
 	models, body, req, err := s.fetchUpstreamModelListRequest(ctx, account)
 	result := &upstreamModelListFetchResult{Models: models, Body: body}
+	if req != nil {
+		result.ResultSource, _ = req.Context().Value(openAIModelsResultSourceContextKey{}).(*OpenAIResultSource)
+	}
 	if account != nil && account.IsGrok() {
 		observation := buildGrokCatalogObservation(account, req, started, models, err)
 		result.GrokObservation = &observation
@@ -1308,6 +1320,10 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 
+	source := openAIAuxResultSource(account, credentialAccount)
+	if source != nil {
+		req = req.WithContext(context.WithValue(req.Context(), openAIModelsResultSourceContextKey{}, source))
+	}
 	identity := resolveCodexOutboundIdentity(credentialAccount.GetOpenAIUserAgent())
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Originator", identity.originator)
@@ -1315,7 +1331,11 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	req.Header.Set("Version", identity.version)
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
-	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	if source != nil {
+		enforceCodexIdentityHeadersWithUA(req.Header, "")
+	} else {
+		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	}
 	return req, nil
 }
 
@@ -1410,7 +1430,12 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	return dedupeAndSortModelIDs(models), body, nil
 }
 
+type openAIModelsResultSourceContextKey struct{}
+
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if source, _ := req.Context().Value(openAIModelsResultSourceContextKey{}).(*OpenAIResultSource); source != nil {
+		return doOpenAIDeviceUpstream(s.httpUpstream, req, proxyURL, account)
+	}
 	if s.tlsFPProfileService == nil {
 		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}
