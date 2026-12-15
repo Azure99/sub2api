@@ -2,6 +2,12 @@
 
 Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disabled"`，后续会话也可以通过 `configuration_update` 发送这个值。用量记录保留实际的 `disabled` 字符串，页面显示为 `Disabled`；它表示原生 Persistent 的 wire 值，与 `none` 不同。该值沿用现有默认的 1x 推理强度倍率，费用仍按实际 token、缓存、服务档位和其他既有计价规则计算；分组上限和可配置推理强度倍率的档位集合不因此增加。
 
+## HTTP 视频工具输入
+
+普通 HTTP Responses 保留 `video_metadata_call`、`video_metadata_call_output`、`video_read_call`、`video_read_call_output` 的原 `id`、`call_id` 及同次 `input` 中可识别的引用关系，不把视频项改写为普通 function 项。普通孤立 function output 的既有校验和清理规则保持。
+
+固定 Codex 0.177.4 未提供这条视频输入与工具回执链。真实 OAuth 账号的视频资格与完整三轮上游交互仍未验证；这项网关字段修订不改变客户端能力，也不表示 Astra 或上游不支持视频。
+
 ## 网关版本与升级
 
 管理员应在系统设置中显式保存出站 Codex 版本 `0.177.4`（`openai_codex_client_version`）、关闭自动同步（`openai_codex_version_auto_sync_enabled = false`）、最低版本 `0.177.4`（`min_codex_version`），最高版本留空（`max_codex_version`）。清空旧的自定义 Codex User-Agent 后缀（`openai_codex_user_agent`），使用规范出站身份；手动版本优先于历史自动同步值。已有数据库中的显式设置需要实际更新，更换镜像不会自动改写旧设置。保存后重新打开设置页核对这些值，并检查目录版本和出站 User-Agent 的版本均为 `0.177.4`。原生 device 的普通 Responses（含同端点的原生压缩）使用统一出站身份的 `Version: 0.177.4`，不采用下游自报版本；其他端点沿各自的请求头规则。

@@ -1593,6 +1593,15 @@ func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
 	return normalizeCodexCallIDForItemType(itemType, id)
 }
 
+func isCodexVideoToolItemType(itemType string) bool {
+	switch strings.TrimSpace(itemType) {
+	case "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
+		return true
+	default:
+		return false
+	}
+}
+
 func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]string {
 	mappings := make(map[string]string)
 	ambiguous := make(map[string]struct{})
@@ -1602,14 +1611,18 @@ func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]
 			continue
 		}
 		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
-		if !isCodexToolCallItemType(itemType) {
+		videoTool := isCodexVideoToolItemType(itemType)
+		if !isCodexToolCallItemType(itemType) && !videoTool {
 			continue
 		}
 		rawCallID := strings.TrimSpace(firstNonEmptyString(item["call_id"]))
 		if rawCallID == "" {
 			continue
 		}
-		normalized := normalizeCodexFilterCallID(itemType, rawCallID, preserveCallIDs)
+		normalized := rawCallID
+		if !videoTool {
+			normalized = normalizeCodexFilterCallID(itemType, rawCallID, preserveCallIDs)
+		}
 		if existing, exists := mappings[rawCallID]; exists && existing != normalized {
 			delete(mappings, rawCallID)
 			ambiguous[rawCallID] = struct{}{}
@@ -1746,6 +1759,12 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			continue
 		}
 		typ, _ := m["type"].(string)
+		// Video item IDs and call IDs are distinct opaque protocol values.
+		// Preserve the complete item without function-call normalization.
+		if isCodexVideoToolItemType(typ) {
+			filtered = append(filtered, m)
+			continue
+		}
 
 		// Ordinary OAuth Responses requests use store=false; compact omits store.
 		// Keep a reasoning item's id only for native input with nonempty
