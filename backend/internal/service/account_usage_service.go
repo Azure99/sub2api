@@ -816,8 +816,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 					}
 					if hasOpenAIQuotaObservation(updates) {
 						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
-						applyExtraToUsage(usage, account.Extra, now)
+						s.persistOpenAICodexProbeSnapshotForSource(ctx, quotaUsage.resultSource, account.ID, updates)
 						usage.Source = "active"
 					}
 				}
@@ -831,11 +830,21 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
 					if updates := buildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
 						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+						s.persistOpenAICodexProbeSnapshotForSource(ctx, quotaUsage.resultSource, account.ID, updates)
 						if account.ParentAccountID != nil && adminaccess.RestrictedFromContext(ctx) == nil {
 							notifyOpenAIAutoReset(*account.ParentAccountID)
 						}
-						applyExtraToUsage(usage, account.Extra, now)
+						usage.Source = "active"
+					}
+				}
+			}
+		} else if account.GetCodexFingerprintMode() == codexFingerprintDevice && !account.IsOpenAIAgentIdentity() {
+			if s.openAIQuotaService != nil {
+				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
+					updates := buildOpenAIAutoResetUsageUpdates(quotaUsage, now)
+					if hasOpenAIQuotaObservation(updates) {
+						mergeAccountExtra(account, updates)
+						s.persistOpenAICodexProbeSnapshotForSource(ctx, quotaUsage.resultSource, account.ID, updates)
 						usage.Source = "active"
 					}
 				}
@@ -843,7 +852,6 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		} else {
 			if updates, err := s.probeOpenAICodexSnapshot(ctx, account); err == nil && hasOpenAIQuotaObservation(updates) {
 				mergeAccountExtra(account, updates)
-				applyExtraToUsage(usage, account.Extra, now)
 				usage.Source = "active"
 			}
 		}
@@ -853,6 +861,11 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 			usage.ErrorCode = errorCodeQuotaRefreshFailed
 			usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
 		}
+		// QueryUsage can wait for card details after receiving the quota window.
+		// Display and statistics use the current time; the observation keeps its
+		// original timestamp.
+		now = time.Now()
+		applyExtraToUsage(usage, account.Extra, now)
 	}
 
 	if s.usageLogRepo == nil {
@@ -896,10 +909,9 @@ func isOpenAICodexSnapshotStale(account *Account, now time.Time) bool {
 	if account == nil || !account.IsOpenAIOAuth() {
 		return false
 	}
-	// 普通账号的 codex 刷新走 probe(/responses 头),要求 WSv2;但 spark 影子走 QueryUsage
-	// (/wham/usage body 的 codex_bengalfox),与 WSv2 无关——不能用 WSv2 门控其 staleness,否则首刷后
-	// codex_5h/7d 已存在→staleness 恒 false→spark 窗口永久冻结(外审第9轮 P1)。影子改按
-	// codex_usage_updated_at TTL 判定;实际查询频率仍由 shouldProbeOpenAICodexSnapshot 的缓存 TTL 节流。
+	// 普通账号的缓存过期检查仍要求 WSv2；device 使用 QueryUsage
+	// 不改变这层触发条件。Spark 额度查询不依赖 WSv2，按观察时间
+	// 判断过期，并由 shouldProbeOpenAICodexSnapshot 节流。
 	if !account.IsShadow() && !account.IsOpenAIResponsesWebSocketV2Enabled() {
 		return false
 	}
@@ -983,16 +995,16 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 			req.Header.Set("User-Agent", strings.TrimSpace(fp.UserAgent))
 		}
 	}
-	// 与真实转发一致：账号级自定义 UA 同样作为管理员显式配置传入。
-	// 上面写进 header 的指纹缓存 UA 只在强制统一被关闭时才参与配对（保持回滚后的历史语义）；
-	// 强制统一开启时客户端身份不参与构造，探针与真实转发用同一套规范身份出站。
-	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	// 与真实转发一致：账号级自定义 UA 同样作为管理员显式配置传入。
+	// 上面写进 header 的指纹缓存 UA 只在强制统一被关闭时才参与配对；
+	// 强制统一开启时客户端身份不参与构造，探针与真实转发用同一套规范身份出站。
+	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	client, err := httppool.GetClient(httppool.Options{
 		ProxyURL:              proxyURL,
 		Timeout:               15 * time.Second,
@@ -1012,17 +1024,17 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		return nil, err
 	}
 	if hasOpenAIQuotaObservation(updates) {
-		s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+		s.persistOpenAICodexProbeSnapshotForSource(ctx, nil, account.ID, updates)
 		return updates, nil
 	}
 	return nil, nil
 }
 
 func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, updates map[string]any) {
-	s.persistOpenAICodexProbeSnapshotContext(context.Background(), accountID, updates)
+	s.persistOpenAICodexProbeSnapshotForSource(context.Background(), nil, accountID, updates)
 }
 
-func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context.Context, accountID int64, updates map[string]any) {
+func (s *AccountUsageService) persistOpenAICodexProbeSnapshotForSource(ctx context.Context, source *OpenAIResultSource, accountID int64, updates map[string]any) {
 	if s == nil || s.accountRepo == nil || accountID <= 0 {
 		return
 	}
@@ -1036,7 +1048,12 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 		if err := scopedAccountIDAccess(updateCtx, s.accountRepo, accountID, "accounts.usage.read", true); err != nil {
 			return
 		}
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil && adminaccess.RestrictedFromContext(ctx) == nil {
+		matched, err := updateOpenAIAuxResultExtra(updateCtx, s.accountRepo, source, accountID, updates)
+		if err != nil {
+			slog.Warn("openai_usage_snapshot_write_failed", "account_id", accountID, "error", err)
+			return
+		}
+		if matched && adminaccess.RestrictedFromContext(ctx) == nil {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()

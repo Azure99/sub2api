@@ -1315,11 +1315,11 @@ func (s *RateLimitService) handle429ForSource(ctx context.Context, source *OpenA
 			return
 		}
 	}
-	// Spark 影子：限流/熔断状态 100% 由 QueryUsage(/wham/usage body 的 codex_bengalfox)驱动。
-	// /responses 的 429 携带的 x-codex-*/usage_limit_reached 是 global codex 道(plan/spec §8),
-	// 套到影子会把 spark 误耦合到 global 窗口——即便 spark 仍有配额也会被冷却到 global reset,
-	// 单影子场景直接变成无可用账号(外审第8轮 P1)。整段跳过;影子的 codex_* 仅由 account_usage 的
-	// QueryUsage→persistOpenAICodexProbeSnapshot 维护,枯竭由调度守卫处理。
+	// Spark 影子的配额窗口来自 QueryUsage 读取的 codex_bengalfox。
+	// /responses 429 的 x-codex-*/usage_limit_reached 描述 global codex 窗口，
+	// 套到影子会使仍有 Spark 配额的账号被冷却到 global reset，故此处跳过。
+	// 影子的 codex_* 由 QueryUsage→persistOpenAICodexProbeSnapshotForSource 维护，
+	// 配额耗尽由调度守卫处理。
 	if account.IsShadow() {
 		if account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
