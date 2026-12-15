@@ -1,6 +1,9 @@
 package service
 
-import "context"
+import (
+	"context"
+	"log/slog"
+)
 
 func openAIAuxResultSource(selected, credential *Account) *OpenAIResultSource {
 	if selected == nil || credential == nil {
@@ -25,4 +28,27 @@ func updateOpenAIAuxResultExtra(ctx context.Context, repo AccountRepository, sou
 	}
 	write, err := mustOpenAIResultRepository(repo).UpdateOpenAIResultUsage(ctx, source, updates)
 	return write.Matched, err
+}
+
+func (s *AccountTestService) persistOpenAITestExtra(ctx context.Context, source *OpenAIResultSource, account *Account, updates map[string]any) {
+	matched, err := updateOpenAIAuxResultExtra(ctx, s.accountRepo, source, account.ID, updates)
+	if err != nil {
+		slog.Warn("openai_test_extra_write_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	if matched {
+		mergeAccountExtra(account, updates)
+	}
+}
+
+func (s *AccountTestService) persistOpenAITest401(ctx context.Context, source *OpenAIResultSource, accountID int64, reason string) {
+	var err error
+	if source == nil {
+		err = s.accountRepo.SetError(ctx, accountID, reason)
+	} else {
+		_, err = mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultError(ctx, source, reason, OpenAIResultMatchAccessToken)
+	}
+	if err != nil {
+		slog.Warn("openai_test_401_write_failed", "account_id", accountID, "error", err)
+	}
 }

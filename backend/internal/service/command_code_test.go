@@ -61,7 +61,7 @@ func TestAccountTestService_CommandCodeClaudeUsesAnthropicMessages(t *testing.T)
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNAnthropicTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "claude-sonnet-4-6", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "claude-sonnet-4-6", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -77,7 +77,7 @@ func TestAccountTestService_CommandCodeAnthropicBaseWithVersion(t *testing.T) {
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNAnthropicTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "claude-sonnet-4-6", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "claude-sonnet-4-6", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -104,7 +104,7 @@ func TestAccountTestService_CommandCodeUsesModelCatalog(t *testing.T) {
 	svc.openaiGatewayService = &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "vendor/responses-only", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "vendor/responses-only", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -117,7 +117,7 @@ func TestAccountTestService_CommandCodeGPTUsesResponses(t *testing.T) {
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNResponsesTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "gpt-5.5", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "gpt-5.5", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -131,7 +131,7 @@ func TestAccountTestService_CommandCodeEmptyModelUsesProfileDefault(t *testing.T
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -160,7 +160,7 @@ func TestAccountTestService_ByInboundProviderSkipsMissingNativeEndpoints(t *test
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)

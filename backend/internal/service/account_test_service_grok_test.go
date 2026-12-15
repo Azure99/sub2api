@@ -129,7 +129,7 @@ func TestAccountTestService_TestAccountConnection_GrokUsesXAIResponses(t *testin
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/13/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
 	require.NoError(t, err)
 
 	require.Equal(t, "https://cli-chat-proxy.grok.com/v1/responses", upstream.lastReq.URL.String())
@@ -181,7 +181,7 @@ func TestAccountTestService_TestAccountConnection_GrokDefaultsEmptyModelTo45(t *
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/16/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Equal(t, grokDefaultResponsesModel, gjson.GetBytes(upstream.lastBody, "model").String())
@@ -221,7 +221,7 @@ func TestAccountTestService_Grok429PersistsRateLimitReset(t *testing.T) {
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/14/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	require.Equal(t, 1, repo.rateLimitedCalls)
@@ -253,7 +253,7 @@ func TestAccountTestService_Grok429WithoutQuotaHeadersUsesFallback(t *testing.T)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/15/test", nil)
 	before := time.Now()
 
-	err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	require.Equal(t, 1, repo.rateLimitedCalls)
@@ -289,7 +289,7 @@ func TestAccountTestService_GrokImageModelUsesImagesGenerations(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/17/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image", "a red apple", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image", "a red apple", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Equal(t, "https://api.x.ai/v1/images/generations", upstream.lastReq.URL.String())
@@ -328,7 +328,7 @@ func TestAccountTestService_GrokWebSearchModeUsesResponsesWebSearchTool(t *testi
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/18/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "grok-4.5", "xAI Grok", AccountTestModeGrokSearch)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok-4.5", "xAI Grok", AccountTestModeGrokSearch)
 
 	require.NoError(t, err)
 	require.Equal(t, "https://cli-chat-proxy.grok.com/v1/responses", upstream.lastReq.URL.String())
@@ -366,7 +366,7 @@ func TestAccountTestService_GrokTTSIncludesLanguage(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/19/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "", "hello voice", AccountTestModeGrokTTS)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "hello voice", AccountTestModeGrokTTS)
 
 	require.NoError(t, err)
 	require.Equal(t, "https://api.x.ai/v1/tts", upstream.lastReq.URL.String())
@@ -408,7 +408,7 @@ func TestAccountTestService_GrokImageEditUsesUploadedImage(t *testing.T) {
 
 	// 8x8 solid PNG (xAI min dimension is 8px).
 	src := minimalAccountTestPNGDataURL(8, 8)
-	err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image", "edit me", AccountTestModeGrokImage, AccountTestOptions{
+	_, err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image", "edit me", AccountTestModeGrokImage, AccountTestOptions{
 		ImageDataURL: src,
 	})
 
@@ -445,7 +445,7 @@ func TestAccountTestService_GrokImageEditRejectsTinySource(t *testing.T) {
 
 	// 1x1 PNG data URL
 	tiny := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-	err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image-quality", "edit", AccountTestModeGrokImage, AccountTestOptions{
+	_, err := svc.TestAccountConnection(c, account.ID, "grok-imagine-image-quality", "edit", AccountTestModeGrokImage, AccountTestOptions{
 		ImageDataURL: tiny,
 	})
 	require.Error(t, err)
@@ -493,7 +493,7 @@ func TestAccountTestService_GrokExplicitImageModeDefaultsModel(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/20/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokImage)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokImage)
 
 	require.NoError(t, err)
 	require.Equal(t, "https://api.x.ai/v1/images/generations", upstream.lastReq.URL.String())
@@ -530,7 +530,7 @@ func TestAccountTestService_GrokVideoUpstreamErrorIsNotMaskedAsSuccess(t *testin
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/21/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "grok-imagine-video", "bounce ball", AccountTestModeGrokVideo)
+	_, err := svc.TestAccountConnection(c, account.ID, "grok-imagine-video", "bounce ball", AccountTestModeGrokVideo)
 
 	require.Error(t, err)
 	require.Equal(t, "https://api.x.ai/v1/videos/generations", upstream.lastReq.URL.String())
@@ -599,7 +599,7 @@ func TestAccountTestService_GrokRealtimeModeDialsWS(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/22/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokRealtime)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokRealtime)
 
 	require.NoError(t, err)
 	require.Contains(t, dialer.lastURL, "wss://api.x.ai/v1/realtime")
@@ -636,7 +636,7 @@ func TestAccountTestService_GrokRealtimeModeDialFailure(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/23/test", nil)
 
-	err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokRealtime)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeGrokRealtime)
 
 	require.Error(t, err)
 	require.Contains(t, rec.Body.String(), `"type":"error"`)

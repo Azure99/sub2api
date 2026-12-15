@@ -1487,12 +1487,8 @@ func clampRateLimit429CooldownSeconds(seconds int) int {
 	return seconds
 }
 
-// calculateOpenAI429ResetTime 从 OpenAI 429 响应头计算正确的重置时间
+// calculateOpenAI429ResetTimeAt 从 OpenAI 429 响应头计算正确的重置时间
 // 返回 nil 表示无法从响应头中确定重置时间
-func calculateOpenAI429ResetTime(headers http.Header) *time.Time {
-	return calculateOpenAI429ResetTimeAt(headers, time.Now())
-}
-
 func calculateOpenAI429ResetTimeAt(headers http.Header, observedAt time.Time) *time.Time {
 	snapshot := parseCodexRateLimitHeadersAt(headers, observedAt)
 	if snapshot == nil {
@@ -2316,6 +2312,10 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 
 // ClearRateLimit 清除账号的限流状态
 func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) error {
+	return s.clearRateLimitForAccount(ctx, accountID, nil)
+}
+
+func (s *RateLimitService) clearRateLimitForAccount(ctx context.Context, accountID int64, currentAccount *Account) error {
 	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
 		return err
 	}
@@ -2334,7 +2334,11 @@ func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) 
 			slog.Warn("temp_unsched_cache_delete_failed", "account_id", accountID, "error", err)
 		}
 	}
-	s.ResetOpenAI403Counter(ctx, accountID)
+	if currentAccount == nil {
+		s.ResetOpenAI403Counter(ctx, accountID)
+	} else {
+		s.resetOpenAI403CounterForAccount(ctx, currentAccount)
+	}
 	s.notifyAccountSchedulingBlockCleared(accountID)
 	return nil
 }
@@ -2372,16 +2376,14 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 	}
 
 	if hasRecoverableRuntimeState(account) {
-		if err := s.ClearRateLimit(ctx, accountID); err != nil {
+		if err := s.clearRateLimitForAccount(ctx, accountID, account); err != nil {
 			return nil, err
 		}
 		result.ClearedRateLimit = true
 	}
-	if result.ClearedError || result.ClearedRateLimit {
-		s.ResetOpenAI403Counter(ctx, accountID)
-		if result.ClearedError && !result.ClearedRateLimit {
-			s.notifyAccountSchedulingBlockCleared(accountID)
-		}
+	if result.ClearedError && !result.ClearedRateLimit {
+		s.resetOpenAI403CounterForAccount(ctx, account)
+		s.notifyAccountSchedulingBlockCleared(accountID)
 	}
 
 	return result, nil

@@ -1043,11 +1043,15 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 }
 
 func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error) {
+	return extractOpenAICodexProbeUpdatesAt(resp, time.Now())
+}
+
+func extractOpenAICodexProbeUpdatesAt(resp *http.Response, observedAt time.Time) (map[string]any, error) {
 	if resp == nil {
 		return nil, nil
 	}
-	if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-		return buildCodexUsageExtraUpdates(snapshot, time.Now()), nil
+	if snapshot := parseCodexRateLimitHeadersAt(resp.Header, observedAt); snapshot != nil {
+		return buildCodexUsageExtraUpdates(snapshot, observedAt), nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openai codex probe returned status %d", resp.StatusCode)

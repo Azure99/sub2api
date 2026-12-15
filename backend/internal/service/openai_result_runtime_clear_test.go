@@ -9,6 +9,74 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIObservedRuntimeClearPreservesIndependentUpdates(t *testing.T) {
+	clearers := []struct {
+		name    string
+		prepare func(*OpenAIGatewayService, *OpenAIResultSource, *Account) func()
+	}{
+		{
+			name: "successful result",
+			prepare: func(gateway *OpenAIGatewayService, source *OpenAIResultSource, _ *Account) func() {
+				return gateway.PrepareOpenAIResultSchedulingClear(source)
+			},
+		},
+		{
+			name: "refresh",
+			prepare: func(gateway *OpenAIGatewayService, _ *OpenAIResultSource, account *Account) func() {
+				return gateway.PrepareOpenAIRefreshSchedulingClear(account)
+			},
+		},
+		{
+			name: "scheduler",
+			prepare: func(gateway *OpenAIGatewayService, _ *OpenAIResultSource, account *Account) func() {
+				observed := gateway.peekOpenAIResultSchedulingBlocks(account)
+				return func() {
+					gateway.clearOpenAIResultSchedulingBlocksIfUnchanged(account.ID, observed)
+				}
+			},
+		},
+		{
+			name: "reauthorization",
+			prepare: func(gateway *OpenAIGatewayService, _ *OpenAIResultSource, account *Account) func() {
+				return gateway.PrepareAccountReauthorizationSchedulingClear(account)
+			},
+		},
+	}
+	for _, clearer := range clearers {
+		t.Run(clearer.name+"/new retry survives old block clear", func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			account := openAITokenSourceAccount()
+			source := &OpenAIResultSource{Selected: account, Credential: account}
+			until := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+			account.TempUnschedulableUntil = &until
+			gateway.BlockOpenAIResultScheduling(source, account, until, "old block", OpenAIResultMatchOwnerFact)
+			clearObserved := clearer.prepare(gateway, source, account)
+			deadline := gateway.readOrStartOpenAIResultRetryWindow(source, account, openAIStartRetryWindowIfAbsent)
+
+			clearObserved()
+
+			require.False(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
+			require.Equal(t, deadline, gateway.openAIOAuth429RetryDeadlineForSource(source, account))
+		})
+		t.Run(clearer.name+"/old retry clears independently of new block", func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			account := openAITokenSourceAccount()
+			source := &OpenAIResultSource{Selected: account, Credential: account}
+			until := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+			account.TempUnschedulableUntil = &until
+			gateway.BlockOpenAIResultScheduling(source, account, until, "old block", OpenAIResultMatchOwnerFact)
+			gateway.readOrStartOpenAIResultRetryWindow(source, account, openAIStartRetryWindowIfAbsent)
+			clearObserved := clearer.prepare(gateway, source, account)
+			gateway.BlockOpenAIResultScheduling(source, account, until, "new block", OpenAIResultMatchOwnerFact)
+
+			clearObserved()
+
+			require.True(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
+			require.True(t, gateway.openAIOAuth429RetryDeadlineForSource(source, account).IsZero())
+		})
+	}
+}
+
 func TestOpenAIRuntimeSchedulerPeekRetainsPureExpiredRetryCloseSignal(t *testing.T) {
 	gateway := &OpenAIGatewayService{}
 	account := openAITokenSourceAccount()

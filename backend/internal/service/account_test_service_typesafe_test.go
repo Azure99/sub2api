@@ -39,8 +39,8 @@ func TestTypeSafeAccountTestSendsNativeSystemOneRequest(t *testing.T) {
 	svc, repo, requests, c, rec := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"model":"jev-1.13.0","answers":{"connection_test":{"type":"noul"}},"usage":{"input_tokens":9}}`)
 
 	// The Claude default model must be ignored: TypeSafe only serves jev-latest.
-	require.NoError(t, svc.TestAccountConnection(c, 31, "claude-sonnet-4-5", "", AccountTestModeDefault))
-
+	_, testErr := svc.TestAccountConnection(c, 31, "claude-sonnet-4-5", "", AccountTestModeDefault)
+	require.NoError(t, testErr)
 	require.Len(t, *requests, 1)
 	req := (*requests)[0]
 	require.Equal(t, typesafe.DefaultBaseURL+typesafe.SystemOnePath, req.URL.String())
@@ -64,7 +64,9 @@ func TestTypeSafeAccountTestAppliesAccountModelMapping(t *testing.T) {
 	svc, repo, requests, c, rec := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"answers":{"connection_test":{"type":"noul"}}}`)
 	repo.account.Credentials["model_mapping"] = map[string]any{"jev-latest": "decision-model-preview"}
 
-	require.NoError(t, svc.TestAccountConnection(c, 31, "ignored-client-model", "custom state", AccountTestModeDefault))
+	_, testErr := svc.TestAccountConnection(c, 31, "ignored-client-model", "custom state", AccountTestModeDefault)
+
+	require.NoError(t, testErr)
 	require.Len(t, *requests, 1)
 	body, err := io.ReadAll((*requests)[0].Body)
 	require.NoError(t, err)
@@ -76,7 +78,8 @@ func TestTypeSafeAccountTestMarksRejectedKey(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			svc, repo, _, c, rec := newTypeSafeAccountTestFixture(t, status, `{"detail":"invalid key"}`)
-			require.Error(t, svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault))
+			_, testErr := svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault)
+			require.Error(t, testErr)
 			require.Equal(t, 1, repo.errorCalls)
 			responseText, errMsg := parseTestSSEOutput(rec.Body.String())
 			require.Empty(t, responseText)
@@ -87,13 +90,15 @@ func TestTypeSafeAccountTestMarksRejectedKey(t *testing.T) {
 
 func TestTypeSafeAccountTestTransientFailureKeepsAccountState(t *testing.T) {
 	svc, repo, _, c, _ := newTypeSafeAccountTestFixture(t, http.StatusServiceUnavailable, `{"detail":"busy"}`)
-	require.Error(t, svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault))
+	_, testErr := svc.TestAccountConnection(c, 31, "", "", AccountTestModeDefault)
+	require.Error(t, testErr)
 	require.Zero(t, repo.errorCalls)
 }
 
 func TestTypeSafeAccountTestUsesPromptAsState(t *testing.T) {
 	svc, _, requests, c, _ := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"answers":{}}`)
-	require.NoError(t, svc.TestAccountConnection(c, 31, "", "custom state", AccountTestModeDefault))
+	_, testErr := svc.TestAccountConnection(c, 31, "", "custom state", AccountTestModeDefault)
+	require.NoError(t, testErr)
 	body, err := io.ReadAll((*requests)[0].Body)
 	require.NoError(t, err)
 	var payload struct {

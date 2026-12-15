@@ -11,6 +11,7 @@ import (
 // OpenAI429State carries the three existing persistent 429 effects. Each call
 // retains its original write point while matching the response's source.
 type OpenAI429State struct {
+	ClearError  bool
 	ResetAt     *time.Time
 	PlanType    string
 	WindowStart *time.Time
@@ -22,7 +23,7 @@ type openAIResult429Repository interface {
 		ctx context.Context,
 		source *OpenAIResultSource,
 		state OpenAI429State,
-	) (OpenAIResultWrite, error)
+	) (OpenAIResultWrite, bool, error)
 }
 
 func mustOpenAIResult429Repository(repository AccountRepository) openAIResult429Repository {
@@ -51,7 +52,7 @@ func mustOpenAIResult429RuntimeChecker(blocker AccountRuntimeBlocker) openAIResu
 }
 
 func (s *RateLimitService) applyOpenAIResult429State(ctx context.Context, source *OpenAIResultSource, state OpenAI429State) bool {
-	result, err := mustOpenAIResult429Repository(s.accountRepo).ApplyOpenAIResult429State(ctx, source, state)
+	result, _, err := mustOpenAIResult429Repository(s.accountRepo).ApplyOpenAIResult429State(ctx, source, state)
 	if err != nil {
 		slog.Warn("openai_result_429_write_failed", "account_id", source.Selected.ID, "error", err)
 		return false
@@ -81,7 +82,7 @@ func persistOpenAI429PlanTypeForSource(ctx context.Context, repo AccountReposito
 	if plan == "" || strings.EqualFold(strings.TrimSpace(account.GetCredential("plan_type")), plan) {
 		return true
 	}
-	result, err := mustOpenAIResult429Repository(repo).ApplyOpenAIResult429State(ctx, source, OpenAI429State{PlanType: plan})
+	result, _, err := mustOpenAIResult429Repository(repo).ApplyOpenAIResult429State(ctx, source, OpenAI429State{PlanType: plan})
 	if err != nil {
 		slog.Warn("openai_429_plan_type_sync_failed", "account_id", account.ID, "plan_type", plan, "error", err)
 		return true

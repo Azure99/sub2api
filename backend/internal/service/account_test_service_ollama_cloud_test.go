@@ -45,7 +45,7 @@ func TestAccountTestService_OllamaCloudAdaptiveProbesAllThreeEndpoints(t *testin
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 3)
@@ -72,7 +72,7 @@ func TestAccountTestService_OllamaCloudEmptyModelDefaultsToAllowedModels(t *test
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -86,7 +86,7 @@ func TestAccountTestService_OllamaCloudPinnedChatProtocol(t *testing.T) {
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "hi", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "hi", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -103,7 +103,7 @@ func TestAccountTestService_OllamaCloudPinnedAnthropicProtocol(t *testing.T) {
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNAnthropicTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -120,7 +120,8 @@ func TestAccountTestService_OllamaCloudPinnedAnthropicProtocol(t *testing.T) {
 	})
 	svcV1, upstreamV1 := adaptiveCNAccountTestService(accountWithV1, adaptiveCNAnthropicTestResponse())
 	cV1, recorderV1 := newTestContext()
-	require.NoError(t, svcV1.TestAccountConnection(cV1, accountWithV1.ID, "", "", AccountTestModeDefault))
+	_, testErr := svcV1.TestAccountConnection(cV1, accountWithV1.ID, "", "", AccountTestModeDefault)
+	require.NoError(t, testErr)
 	require.Len(t, upstreamV1.requests, 1)
 	require.Equal(t, "https://ollama.com/v1/messages", upstreamV1.requests[0].URL.String())
 	require.Contains(t, recorderV1.Body.String(), `"type":"test_complete"`)
@@ -132,7 +133,7 @@ func TestAccountTestService_OllamaCloudPinnedResponsesProtocol(t *testing.T) {
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNResponsesTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "gpt-oss:120b-cloud", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)

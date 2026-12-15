@@ -188,7 +188,7 @@ func TestAccountTestService_OllamaCloudPinnedResponsesHonorsCustomRelayBaseURL(t
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNResponsesTestResponse())
 	c, _ := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "public-alias", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "public-alias", "", AccountTestModeDefault)
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
 	require.Equal(t, "https://relay.example.com/v1/responses", upstream.requests[0].URL.String(),

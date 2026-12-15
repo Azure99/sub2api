@@ -91,7 +91,7 @@ func TestAccountTestService_AdaptiveChatOnlyProvidersTestChatAndAnthropicEndpoin
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "hello", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "hello", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 2)
@@ -114,7 +114,7 @@ func TestAccountTestService_AdaptiveDeepSeekAlsoTestsResponsesEndpoint(t *testin
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "deepseek-chat", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "deepseek-chat", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 3)
@@ -138,7 +138,7 @@ func TestAccountTestService_AdaptiveKimiAlsoTestsResponsesEndpoint(t *testing.T)
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "k3-256k", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "k3-256k", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 3)
@@ -161,7 +161,7 @@ func TestAccountTestService_AdaptiveStopsAndNamesFailingEndpoint(t *testing.T) {
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "deepseek-chat", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "deepseek-chat", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Adaptive Anthropic endpoint returned 404")
@@ -179,7 +179,7 @@ func TestAccountTestService_AdaptiveRejectsInvalidAnthropicSuccessBody(t *testin
 	)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "kimi-k2.5", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "kimi-k2.5", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Adaptive Anthropic stream ended before message_stop")
@@ -195,7 +195,7 @@ func TestAccountTestService_FixedCNChatProtocolStillTestsOnlyChatEndpoint(t *tes
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNChatTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -229,7 +229,7 @@ func TestAccountTestService_AnthropicProtocolProbesNativeEndpointWithoutBetaQuer
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNAnthropicTestResponse())
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -250,7 +250,7 @@ func TestAccountTestService_AnthropicProtocolFallsBackToProviderDefaultNotAnthro
 	svc, upstream := adaptiveCNAccountTestService(account, adaptiveCNAnthropicTestResponse())
 	c, _ := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
 
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
@@ -264,7 +264,7 @@ func TestAccountTestService_AnthropicProtocolRejectsOpenAICompatBaseURL(t *testi
 	svc, upstream := adaptiveCNAccountTestService(account)
 	c, recorder := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "glm-4.7", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	// Fails fast locally: no upstream request with the wrong endpoint shape.
@@ -283,7 +283,7 @@ func TestAccountTestService_AnthropicProtocol401MarksAccountError(t *testing.T) 
 	)
 	c, _ := newTestContext()
 
-	err := svc.TestAccountConnection(c, account.ID, "kimi-k2.5", "", AccountTestModeDefault)
+	_, err := svc.TestAccountConnection(c, account.ID, "kimi-k2.5", "", AccountTestModeDefault)
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Anthropic endpoint returned 401")
