@@ -143,7 +143,15 @@ func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context
 	if account.Type != AccountTypeOAuth || !account.IsOpenAIOAuthLike() {
 		return nil, nil
 	}
-	token, _, err := s.GetAccessToken(ctx, account)
+	var token string
+	devicePAT := account.IsOpenAIPersonalAccessToken() && account.GetCodexFingerprintMode() == codexFingerprintDevice
+	if (account.IsOpenAIDeviceRefresh() || devicePAT) && !account.IsOpenAIAgentIdentity() && s.openAITokenProvider != nil {
+		// Keep the returned bearer, identity headers and proxy on the same
+		// credential snapshot, including metadata learned by this refresh.
+		token, account, err = s.openAITokenProvider.GetAccessTokenWithSource(ctx, account)
+	} else {
+		token, _, err = s.GetAccessToken(ctx, account)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -353,4 +354,164 @@ func TestDeviceMessagesContinuationBindsTheOwnerLearnedByItsGetter(t *testing.T)
 	current, err := repository.GetByID(context.Background(), selected.ID)
 	require.NoError(t, err)
 	require.Equal(t, "bridge-owner-state", forward(current).Get(openAICodexTurnStateHeader))
+}
+
+func TestPluginOutboundIdentityUsesTheBearerCredentialSnapshot(t *testing.T) {
+	selected, repository, provider := newIdentityLearningProvider(t)
+	gateway := &OpenAIGatewayService{
+		accountRepo:         repository,
+		openAITokenProvider: provider,
+	}
+	scope := newPluginAccountScope(pluginAccountScopeEntry{
+		Platform:    PlatformOpenAI,
+		AccountType: AccountTypeOAuth,
+	})
+	identity, err := gateway.ResolvePluginOutboundIdentity(context.Background(), scope, selected.ID)
+	require.NoError(t, err)
+	require.NotNil(t, identity)
+	require.Equal(t, "learned-owner-token", identity.Token)
+	require.Equal(t, "learned-workspace", identity.Headers.Get("ChatGPT-Account-ID"))
+	require.Equal(t, selected.ID, identity.AccountID)
+	require.Empty(t, selected.GetChatGPTAccountID())
+}
+
+func TestPluginOutboundIdentityKeepsLegacyCacheSemanticsOutsideDeviceMode(t *testing.T) {
+	for _, scenario := range []struct {
+		name            string
+		fingerprintMode string
+		authMode        string
+	}{
+		{
+			name:            "non-device OAuth",
+			fingerprintMode: "off",
+		},
+		{
+			name:            "non-device PAT",
+			fingerprintMode: "off",
+			authMode:        OpenAIAuthModePersonalAccessToken,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			account := openAITokenSourceAccount()
+			account.Extra[codexFingerprintModeExtraKey] = scenario.fingerprintMode
+			if scenario.authMode != "" {
+				account.Credentials["auth_mode"] = scenario.authMode
+			}
+			repository := &openAITokenSourceReadRepository{account: account}
+			cache := newOpenAITokenCacheStub()
+			cache.tokens[OpenAITokenCacheKey(account)] = "legacy-cached-access-token"
+			gateway := &OpenAIGatewayService{
+				accountRepo:         repository,
+				openAITokenProvider: NewOpenAITokenProvider(repository, cache, nil),
+			}
+			scope := newPluginAccountScope(pluginAccountScopeEntry{
+				Platform:    PlatformOpenAI,
+				AccountType: AccountTypeOAuth,
+			})
+			identity, err := gateway.ResolvePluginOutboundIdentity(context.Background(), scope, account.ID)
+			require.NoError(t, err)
+			require.NotNil(t, identity)
+			require.Equal(t, "legacy-cached-access-token", identity.Token)
+			require.Equal(t, account.GetChatGPTAccountID(), identity.Headers.Get("ChatGPT-Account-ID"))
+		})
+	}
+}
+
+func TestPluginDevicePATIgnoresThePriorOwnersCachedBearer(t *testing.T) {
+	current := openAITokenSourceAccount()
+	current.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+	delete(current.Credentials, "refresh_token")
+	current.Credentials["access_token"] = "replacement-owner-pat"
+	current.Credentials["chatgpt_user_id"] = "replacement-user"
+	current.Credentials["chatgpt_account_id"] = "replacement-workspace"
+	repository := &openAITokenSourceReadRepository{account: current}
+	cache := newOpenAITokenCacheStub()
+	cache.tokens[OpenAITokenCacheKey(current)] = "prior-owner-pat"
+	gateway := &OpenAIGatewayService{
+		accountRepo:         repository,
+		openAITokenProvider: NewOpenAITokenProvider(repository, cache, nil),
+	}
+	scope := newPluginAccountScope(pluginAccountScopeEntry{Platform: PlatformOpenAI, AccountType: AccountTypeOAuth})
+
+	identity, err := gateway.ResolvePluginOutboundIdentity(context.Background(), scope, current.ID)
+
+	require.NoError(t, err)
+	require.NotNil(t, identity)
+	require.Equal(t, current.GetOpenAIAccessToken(), identity.Token)
+	require.Equal(t, current.GetChatGPTAccountID(), identity.Headers.Get("ChatGPT-Account-ID"))
+}
+
+func TestPluginDevicePATRejectsOwnerChangeDuringVersionLookup(t *testing.T) {
+	selected := openAITokenSourceAccount()
+	selected.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+	delete(selected.Credentials, "refresh_token")
+	current := snapshotOAuthRefreshAccount(selected)
+	current.Credentials["access_token"] = "replacement-owner-pat"
+	current.Credentials["chatgpt_user_id"] = "replacement-user"
+	current.Credentials["chatgpt_account_id"] = "replacement-workspace"
+	const replacementTokenVersion int64 = 1
+	current.Credentials["_token_version"] = replacementTokenVersion
+	directory := &openAITokenSourceReadRepository{account: selected}
+	durable := &openAITokenSourceReadRepository{account: current}
+	gateway := &OpenAIGatewayService{
+		accountRepo:         directory,
+		openAITokenProvider: NewOpenAITokenProvider(durable, newOpenAITokenCacheStub(), nil),
+	}
+	scope := newPluginAccountScope(pluginAccountScopeEntry{Platform: PlatformOpenAI, AccountType: AccountTypeOAuth})
+
+	identity, err := gateway.ResolvePluginOutboundIdentity(context.Background(), scope, selected.ID)
+
+	require.ErrorIs(t, err, errOpenAIDeviceRefreshStateChanged)
+	require.Nil(t, identity)
+}
+
+func TestPluginDevicePATUsesTheBearerCredentialSnapshot(t *testing.T) {
+	const priorToken = "same-owner-prior-pat"
+	const currentToken = "same-owner-current-pat"
+	for _, scenario := range []struct {
+		name                string
+		directoryHasCurrent bool
+		cachedToken         string
+	}{
+		{name: "cache matches current row", directoryHasCurrent: true, cachedToken: currentToken},
+		{name: "cache predates current row", directoryHasCurrent: true, cachedToken: priorToken},
+		{name: "version reread adopts current token and headers"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			prior := openAITokenSourceAccount()
+			prior.Credentials["auth_mode"] = OpenAIAuthModePersonalAccessToken
+			delete(prior.Credentials, "refresh_token")
+			prior.Credentials["access_token"] = priorToken
+			prior.Credentials["expires_at"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+			current := snapshotOAuthRefreshAccount(prior)
+			current.Credentials["access_token"] = currentToken
+			const currentTokenVersion int64 = 1
+			current.Credentials["_token_version"] = currentTokenVersion
+			current.Credentials["chatgpt_account_is_fedramp"] = true
+			directoryAccount := prior
+			if scenario.directoryHasCurrent {
+				directoryAccount = current
+			}
+			directory := &openAITokenSourceReadRepository{account: directoryAccount}
+			durable := &openAITokenSourceReadRepository{account: current}
+			cache := newOpenAITokenCacheStub()
+			if scenario.cachedToken != "" {
+				cache.tokens[OpenAITokenCacheKey(current)] = scenario.cachedToken
+			}
+			executor := &refreshAPIExecutorStub{needsRefresh: true, err: errors.New("PAT must not use RT refresh")}
+			provider := NewOpenAITokenProvider(durable, cache, nil)
+			provider.SetRefreshAPI(NewOAuthRefreshAPI(durable, nil), executor)
+			gateway := &OpenAIGatewayService{accountRepo: directory, openAITokenProvider: provider}
+			scope := newPluginAccountScope(pluginAccountScopeEntry{Platform: PlatformOpenAI, AccountType: AccountTypeOAuth})
+
+			identity, err := gateway.ResolvePluginOutboundIdentity(context.Background(), scope, current.ID)
+
+			require.NoError(t, err)
+			require.NotNil(t, identity)
+			require.Equal(t, currentToken, identity.Token)
+			require.Equal(t, current.GetChatGPTAccountID(), identity.Headers.Get("ChatGPT-Account-ID"))
+			require.Equal(t, "true", identity.Headers.Get("X-OpenAI-FedRAMP"))
+			require.Zero(t, executor.refreshCalls)
+		})
+	}
 }
