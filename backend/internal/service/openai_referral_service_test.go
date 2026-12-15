@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/imroc/req/v3"
 
@@ -18,10 +19,14 @@ type referralClientStub struct {
 	queryErr, sendErr error
 	calls             []OpenAIReferralCall
 	emails            []string
+	onQuery           func()
 }
 
 func (s *referralClientStub) QueryEligibility(_ context.Context, call OpenAIReferralCall) (*OpenAIReferralEligibility, error) {
 	s.calls = append(s.calls, call)
+	if s.onQuery != nil {
+		s.onQuery()
+	}
 	return s.eligibility, s.queryErr
 }
 func (s *referralClientStub) SendInvite(_ context.Context, call OpenAIReferralCall, email string) error {
@@ -119,7 +124,11 @@ func TestOpenAIReferralSendGuards(t *testing.T) {
 func TestOpenAIReferralSendStopsOnQueryError(t *testing.T) {
 	client := &referralClientStub{queryErr: errors.New("eligibility unavailable")}
 	svc, _ := referralTestService(t, "plus", client)
-	_, err := svc.SendReferralInvite(context.Background(), 100, OpenAIReferralSendRequest{Email: "friend@example.com", ProgramID: openAIReferralConsumer, Confirmed: true})
+	_, err := svc.SendReferralInvite(context.Background(), 100, OpenAIReferralSendRequest{
+		Email:     "friend@example.com",
+		ProgramID: openAIReferralConsumer,
+		Confirmed: true,
+	})
 	require.ErrorIs(t, err, client.queryErr)
 	require.Empty(t, client.emails)
 }
@@ -131,7 +140,277 @@ func TestOpenAIReferralSendPreservesUnknownOutcomeWithoutRetry(t *testing.T) {
 		sendErr:     infraerrors.New(502, "OPENAI_REFERRAL_SEND_UNKNOWN", "outcome unknown"),
 	}
 	svc, _ := referralTestService(t, "plus", client)
-	_, err := svc.SendReferralInvite(context.Background(), 100, OpenAIReferralSendRequest{Email: "friend@example.com", ProgramID: openAIReferralConsumer, Confirmed: true})
+	_, err := svc.SendReferralInvite(context.Background(), 100, OpenAIReferralSendRequest{
+		Email:     "friend@example.com",
+		ProgramID: openAIReferralConsumer,
+		Confirmed: true,
+	})
 	require.ErrorIs(t, err, client.sendErr)
 	require.Len(t, client.emails, 1)
+}
+
+type referralAccountAfterFirstRead struct {
+	AccountRepository
+	firstReadAccount *Account
+	currentAccount   *Account
+}
+
+func (repository *referralAccountAfterFirstRead) GetByID(context.Context, int64) (*Account, error) {
+	if repository.firstReadAccount != nil {
+		account := repository.firstReadAccount
+		repository.firstReadAccount = nil
+		return snapshotOAuthRefreshAccount(account), nil
+	}
+	return snapshotOAuthRefreshAccount(repository.currentAccount), nil
+}
+
+func TestOpenAIReferralQueryUsesPreparedCredentialProgram(t *testing.T) {
+	for _, mode := range []string{"off", "device"} {
+		t.Run(mode, func(t *testing.T) {
+			capacity := 2
+			client := &referralClientStub{eligibility: &OpenAIReferralEligibility{
+				ShouldShow: true, RemainingSendCapacity: &capacity,
+			}}
+			quota, repository := referralTestService(t, "plus", client)
+			account := repository.accounts[100]
+			account.Extra = map[string]any{"codex_fingerprint_mode": mode}
+			account.Credentials["access_token"] = "test-token"
+			account.Credentials["refresh_token"] = "refresh-owner"
+			account.Credentials["chatgpt_user_id"] = "owner"
+			account.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+			latest := snapshotOAuthRefreshAccount(account)
+			latest.Credentials["plan_type"] = "team"
+			changingRepository := &referralAccountAfterFirstRead{
+				AccountRepository: repository,
+				firstReadAccount:  snapshotOAuthRefreshAccount(account),
+				currentAccount:    latest,
+			}
+			quota.accountRepo = changingRepository
+			quota.tokenProvider = NewOpenAITokenProvider(changingRepository,
+				&stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(latest): "test-token"}}, nil)
+
+			eligibility, err := quota.QueryReferralEligibility(context.Background(), account.ID)
+
+			require.NoError(t, err)
+			require.Len(t, client.calls, 1)
+			require.Equal(t, openAIReferralWorkspace, client.calls[0].ProgramID)
+			require.Equal(t, openAIReferralWorkspace, eligibility.ProgramID)
+		})
+	}
+}
+
+func TestOpenAIReferralSendRejectsChangedEligibilityProgram(t *testing.T) {
+	capacity := 2
+	client := &referralClientStub{eligibility: &OpenAIReferralEligibility{
+		ShouldShow: true, RemainingSendCapacity: &capacity,
+	}}
+	quota, repository := referralTestService(t, "plus", client)
+	initial := snapshotOAuthRefreshAccount(repository.accounts[100])
+	latest := snapshotOAuthRefreshAccount(initial)
+	latest.Credentials["plan_type"] = "team"
+	quota.accountRepo = &referralAccountAfterFirstRead{
+		AccountRepository: repository,
+		firstReadAccount:  initial,
+		currentAccount:    latest,
+	}
+
+	result, err := quota.SendReferralInvite(context.Background(), initial.ID, OpenAIReferralSendRequest{
+		Email:     "friend@example.com",
+		ProgramID: openAIReferralConsumer,
+		Confirmed: true,
+	})
+
+	require.Equal(t, "OPENAI_REFERRAL_PROGRAM_CHANGED", infraerrors.Reason(err))
+	require.Nil(t, result)
+	require.Len(t, client.calls, 1)
+	require.Equal(t, openAIReferralWorkspace, client.calls[0].ProgramID)
+	require.Empty(t, client.emails)
+}
+
+func TestOpenAIReferralSendKeepsConfirmedProgramAfterEligibility(t *testing.T) {
+	for _, mode := range []string{"off", "device"} {
+		for _, change := range []struct {
+			name           string
+			field          string
+			value          string
+			changesProgram bool
+		}{
+			{
+				name:           "plan changes program",
+				field:          "plan_type",
+				value:          "team",
+				changesProgram: true,
+			},
+			{
+				name:           "account type changes program",
+				field:          "account_type",
+				value:          "workspace",
+				changesProgram: true,
+			},
+			{
+				name:  "plan keeps program",
+				field: "plan_type",
+				value: "pro",
+			},
+		} {
+			t.Run(mode+"/"+change.name, func(t *testing.T) {
+				capacity := 2
+				client := &referralClientStub{eligibility: &OpenAIReferralEligibility{
+					ShouldShow:            true,
+					RemainingSendCapacity: &capacity,
+				}}
+				quota, repository := referralTestService(t, "plus", client)
+				account := repository.accounts[100]
+				account.Extra = map[string]any{"codex_fingerprint_mode": mode}
+				account.Credentials["access_token"] = "test-token"
+				account.Credentials["refresh_token"] = "refresh-owner"
+				account.Credentials["chatgpt_user_id"] = "owner"
+				account.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+				client.onQuery = func() { account.Credentials[change.field] = change.value }
+
+				result, err := quota.SendReferralInvite(context.Background(), account.ID, OpenAIReferralSendRequest{
+					Email:     "friend@example.com",
+					ProgramID: openAIReferralConsumer,
+					Confirmed: true,
+				})
+
+				if change.changesProgram {
+					require.Equal(t, "OPENAI_REFERRAL_PROGRAM_CHANGED", infraerrors.Reason(err))
+					require.Nil(t, result)
+					require.Len(t, client.calls, 1, "only the existing eligibility call may run")
+					require.Empty(t, client.emails)
+					return
+				}
+				require.NoError(t, err)
+				require.True(t, result.Sent)
+				require.Len(t, client.calls, 2)
+				require.Equal(t, []string{"friend@example.com"}, client.emails)
+			})
+		}
+	}
+}
+
+func TestOpenAIReferralSendRequiresStableEligibilitySource(t *testing.T) {
+	tests := []struct {
+		Name             string
+		InitialMode      string
+		InitialOwner     string
+		ChangeAfterQuery string
+		ExpectError      bool
+	}{
+		{
+			Name:         "unchanged",
+			InitialMode:  "device",
+			InitialOwner: "owner-A",
+		},
+		{
+			Name:             "token_rotation",
+			InitialMode:      "device",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "token_rotation",
+		},
+		{
+			Name:             "owner_change",
+			InitialMode:      "device",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "owner_change",
+			ExpectError:      true,
+		},
+		{
+			Name:             "workspace_change",
+			InitialMode:      "device",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "workspace_change",
+			ExpectError:      true,
+		},
+		{
+			Name:             "proxy_change",
+			InitialMode:      "device",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "proxy_change",
+			ExpectError:      true,
+		},
+		{
+			Name:             "unknown_owner_rotation",
+			InitialMode:      "device",
+			ChangeAfterQuery: "token_rotation",
+			ExpectError:      true,
+		},
+		{
+			Name:             "device_to_legacy",
+			InitialMode:      "device",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "device_to_legacy",
+			ExpectError:      true,
+		},
+		{
+			Name:             "legacy_to_device",
+			InitialMode:      "off",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "legacy_to_device",
+			ExpectError:      true,
+		},
+		{
+			Name:             "both_legacy",
+			InitialMode:      "off",
+			InitialOwner:     "owner-A",
+			ChangeAfterQuery: "owner_change",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.Name, func(t *testing.T) {
+			capacity := 2
+			client := &referralClientStub{
+				eligibility: &OpenAIReferralEligibility{
+					ShouldShow:            true,
+					RemainingSendCapacity: &capacity,
+				},
+			}
+			svc, repo := referralTestService(t, "plus", client)
+			account := repo.accounts[100]
+			account.Extra = map[string]any{"codex_fingerprint_mode": test.InitialMode}
+			account.Credentials["access_token"] = "test-token"
+			account.Credentials["refresh_token"] = "refresh-A"
+			account.Credentials["chatgpt_user_id"] = test.InitialOwner
+			account.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+			client.onQuery = func() {
+				switch test.ChangeAfterQuery {
+				case "token_rotation":
+					account.Credentials["access_token"] = "access-B"
+					account.Credentials["refresh_token"] = "refresh-B"
+				case "owner_change":
+					account.Credentials["chatgpt_user_id"] = "owner-B"
+				case "workspace_change":
+					account.Credentials["chatgpt_account_id"] = "workspace-B"
+				case "proxy_change":
+					proxyID := int64(9)
+					account.ProxyID = &proxyID
+					account.Proxy = &Proxy{
+						ID:       proxyID,
+						Protocol: "http",
+						Host:     "127.0.0.1",
+						Port:     8888,
+					}
+				case "device_to_legacy":
+					account.Extra["codex_fingerprint_mode"] = "off"
+				case "legacy_to_device":
+					account.Extra["codex_fingerprint_mode"] = "device"
+				}
+			}
+			result, err := svc.SendReferralInvite(context.Background(), account.ID, OpenAIReferralSendRequest{
+				Email:     "friend@example.com",
+				ProgramID: openAIReferralConsumer,
+				Confirmed: true,
+			})
+			if test.ExpectError {
+				require.Equal(t, "OPENAI_REFERRAL_SOURCE_CHANGED", infraerrors.Reason(err))
+				require.Nil(t, result)
+				require.Empty(t, client.emails, "changed credentials must stop before sending")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, result.Sent)
+			require.Equal(t, []string{"friend@example.com"}, client.emails)
+		})
+	}
 }

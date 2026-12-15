@@ -525,6 +525,7 @@ type openAIQuotaPreparedCall struct {
 	ProxyURL    string
 	FedRAMP     bool
 	Source      *OpenAIResultSource
+	Credential  *Account
 }
 
 // loadOpenAIQuotaCallWithToken reads the selected account, resolves the actual
@@ -621,6 +622,7 @@ func (s *OpenAIQuotaService) loadOpenAIQuotaCallWithToken(ctx context.Context, a
 		ProxyURL:    proxyURL,
 		FedRAMP:     fedRAMP,
 		Source:      source,
+		Credential:  account,
 	}, nil
 }
 

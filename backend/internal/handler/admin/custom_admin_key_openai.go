@@ -105,5 +105,5 @@ func (h *OpenAIOAuthHandler) scopedReferralDTO(c *gin.Context, e *service.OpenAI
 		return e
 	}
 	// 邀请资格只展示容量和流程字段，不回传上游自由文本及收件人资料。
-	return &service.OpenAIReferralEligibility{ShouldShow: e.ShouldShow, RemainingSendCapacity: e.RemainingSendCapacity, RemainingRewardCapacity: e.RemainingRewardCapacity, RequiresExplicitConfirmation: e.RequiresExplicitConfirmation, OfferID: e.OfferID, ProgramID: e.ProgramID, AvailableInvites: e.AvailableInvites, FetchedAt: e.FetchedAt}
+	return e.RestrictedDTO()
 }
