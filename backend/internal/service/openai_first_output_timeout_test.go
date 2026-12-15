@@ -154,6 +154,64 @@ func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing
 	}
 }
 
+// A response body can still have frames buffered in the scanner when Close
+// stops the transport. Release them after Close so the timeout drain, rather
+// than the normal consumer loop, must account for their queued bytes.
+type firstOutputBufferedOnCloseBody struct {
+	reader *strings.Reader
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (body *firstOutputBufferedOnCloseBody) Read(buffer []byte) (int, error) {
+	<-body.closed
+	return body.reader.Read(buffer)
+}
+
+func (body *firstOutputBufferedOnCloseBody) Close() error {
+	body.once.Do(func() { close(body.closed) })
+	return nil
+}
+
+func TestOpenAINativeFirstOutputTimeoutDrainsFramesWithByteBudget(t *testing.T) {
+	const preamble = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_queued\"}}\n\n"
+	body := &firstOutputBufferedOnCloseBody{
+		reader: strings.NewReader(strings.Repeat(preamble, 3)),
+		closed: make(chan struct{}),
+	}
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
+		OpenAIFirstOutputTimeoutSeconds: 1,
+		SSEQueueMaxBytes:                int64(len(preamble) / 2),
+	}}}
+	recorder := httptest.NewRecorder()
+	requestContext, _ := gin.CreateTestContext(recorder)
+	requestContext.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := svc.handleStreamingResponse(requestContext.Request.Context(), response, requestContext,
+			&Account{ID: 1, Platform: PlatformOpenAI}, time.Now().Add(-2*time.Second), "model", "model")
+		finished <- err
+	}()
+
+	select {
+	case err := <-finished:
+		var failover *UpstreamFailoverError
+		require.ErrorAs(t, err, &failover)
+		require.Equal(t, http.StatusGatewayTimeout, failover.StatusCode)
+		require.Contains(t, string(failover.ResponseBody), "first_output_timeout")
+		require.Zero(t, body.reader.Len(), "all frames buffered at body close must be drained")
+		require.Empty(t, recorder.Body.String())
+	case <-time.After(time.Second):
+		t.Fatal("first-output timeout remained blocked while draining budgeted frames")
+	}
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("first-output timeout did not close the response body")
+	}
+}
+
 func TestNewOpenAIFirstOutputTimeoutErrorRecordsCallerProxyAttribution(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
