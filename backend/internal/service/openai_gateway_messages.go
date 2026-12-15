@@ -150,7 +150,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 	compatContinuationDisabled := compatContinuationEnabled &&
 		s.isOpenAICompatSessionContinuationDisabled(ctx, c, account, promptCacheKey)
-	compatTurnState := ""
 	// ChatGPT/Codex credentials rely on session_id + x-codex-turn-state; trimming to a
 	// sliding 12-message window makes the cached prefix stall at system/tools.
 	// Keep full replay there so upstream prompt caching can grow turn by turn.
@@ -226,9 +225,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			zap.String("compat_previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
 		)
 	}
-	if compatTurnState != "" {
-		logFields = append(logFields, zap.Bool("compat_turn_state_attached", true))
-	}
 	logger.L().Debug("openai messages: model mapping applied", logFields...)
 	if account.Platform == PlatformOpenAI {
 		apicompat.IncludeWebSearchSources(responsesReq)
@@ -290,9 +286,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID, codexClientSessionID(c))
 		delete(reqBody, "prompt_cache_key")
-		if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
-		}
 		// OAuth codex transform forces stream=true upstream, so always use
 		// the streaming response handler regardless of what the client asked.
 		isStream = true
@@ -401,6 +394,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
 	}
+	compatTurnState := ""
+	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
+		compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
+	}
 
 	// 6. Build upstream request
 	deviceHeaders := account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account)
@@ -453,8 +450,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if deviceHeaders {
 		restoreCodexResponsesClientSessionHeaders(c, account, upstreamReq.Header)
 	}
-	if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" {
-		upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
+	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
+		s.guardOpenAICodexTurnStateEcho(c, account, upstreamReq.Header)
+	}
+	if compatTurnState != "" && upstreamReq.Header.Get(openAICodexTurnStateHeader) == "" {
+		upstreamReq.Header.Set(openAICodexTurnStateHeader, compatTurnState)
 	}
 
 	// 7. Send request

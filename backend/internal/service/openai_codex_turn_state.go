@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,20 +18,57 @@ import (
 // codex-api/src/sse/responses.rs 与 endpoint/compact.rs）。
 const openAICodexTurnStateHeader = "x-codex-turn-state"
 
-// turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
-// installation/session/thread 标识）下铸造的，同账号回放自洽；跨账号回放
-// （failover 换号后客户端仍回带旧账号的 blob）是代理链独有、真实 Codex
-// 永远不会产生的矛盾信号。溯源表记录每个下游会话最近一次铸造该 blob 的
-// 账号，出站守卫据此剥离已知异账号的回带值。
+func (s *OpenAIGatewayService) usesOpenAIHTTPDeviceTurnState(ctx context.Context, c *gin.Context, account *Account) bool {
+	if account == nil || !account.IsOpenAIOAuth() ||
+		account.GetCodexFingerprintMode() != codexFingerprintDevice ||
+		account.IsOpenAIPassthroughEnabled() || GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
+		return false
+	}
+	credential := openAIAttemptCredentials(ctx, account)
+	if credential == nil {
+		credential = openAICodexTurnStateCredential(c, account)
+	}
+	return !credential.IsOpenAIAgentIdentity()
+}
+
+// HTTP sessions retain the official latest-row record. Device blobs additionally
+// retain their delivered row and OAuth owner across ordinary token refresh.
 type openAICodexTurnStateOrigin struct {
 	accountID int64
+	authOwner string
 	expiresAt time.Time
 }
 
-// openAICodexTurnStateSeed 返回溯源表键：API Key + 客户端原始会话标识。
-// 客户端会话标识取自请求头（与指纹收敛的 thread 派生同源，见
-// extractClientSessionID），确保同一下游会话的记录/守卫两侧使用同一键。
-// 无会话标识时返回空串，表示不做跟踪（保持透传现状）。
+// Use the already captured identity source, including at response commitment
+// where c.Request.Context may not carry the forwarding attempt's credentials.
+func openAICodexTurnStateCredential(c *gin.Context, account *Account) *Account {
+	if c != nil {
+		credentialID := account.ID
+		if account.IsShadow() {
+			credentialID = *account.ParentAccountID
+		}
+		if value, ok := c.Get(codexAccountIdentitySourceContextKey); ok {
+			if source, ok := value.(*Account); ok && source != nil && source.ID == credentialID {
+				account = source
+			}
+		}
+	}
+	return account
+}
+
+// Authentication ownership follows the actual credential used by this attempt;
+// provenance and device routing still retain the selected local row boundary.
+func openAICodexTurnStateAuthOwner(c *gin.Context, account *Account) string {
+	account = openAICodexTurnStateCredential(c, account)
+	workspace, user := account.GetChatGPTAccountID(), account.GetChatGPTUserID()
+	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(user) == "" {
+		return ""
+	}
+	return workspace + "\x00" + user
+}
+
+// The official session identity uses the downstream API key and original
+// client session. Its key domain is separate from device blob provenance.
 func openAICodexTurnStateSeed(c *gin.Context) string {
 	if c == nil || c.Request == nil {
 		return ""
@@ -37,7 +77,7 @@ func openAICodexTurnStateSeed(c *gin.Context) string {
 	if sessionID == "" {
 		return ""
 	}
-	return strconv.FormatInt(getAPIKeyIDFromContext(c), 10) + "\x00" + sessionID
+	return "session:" + strconv.FormatInt(getAPIKeyIDFromContext(c), 10) + "\x00" + sessionID
 }
 
 // relayOpenAICodexTurnState 将上游响应中的 turn-state 显式写入下游响应头，
@@ -49,14 +89,20 @@ func (s *OpenAIGatewayService) relayOpenAICodexTurnState(c *gin.Context, account
 	if c == nil || c.Writer == nil {
 		return
 	}
+	// Header access stops the compact heartbeat before checking commitment.
+	// Once a heartbeat has committed headers, this response cannot deliver state.
+	headers := c.Writer.Header()
+	if c.Writer.Written() {
+		return
+	}
 	canonical := http.CanonicalHeaderKey(openAICodexTurnStateHeader)
 	state := extractOpenAICodexTurnState(upstream)
 	if state == "" {
-		c.Writer.Header().Del(canonical)
+		headers.Del(canonical)
 		return
 	}
-	c.Writer.Header().Set(canonical, state)
-	s.noteOpenAICodexTurnStateProvenance(c, account)
+	headers.Set(canonical, state)
+	s.noteOpenAICodexTurnStateProvenance(c, account, state)
 }
 
 // stageOpenAICodexTurnState 将上游 turn-state 暂存到延迟提交的响应头集合
@@ -82,14 +128,13 @@ func stageOpenAICodexTurnState(dst *http.Header, upstream http.Header) {
 	dst.Set(canonical, state)
 }
 
-// noteStagedOpenAICodexTurnStateCommitted 在暂存响应头真正写入下游时记录
-// 铸造账号——只有此刻客户端才确定收到了该 blob，溯源表才与客户端持有的
-// 值一致（否则被 failover 丢弃的 attempt 会污染溯源，导致后续误剥离）。
+// noteStagedOpenAICodexTurnStateCommitted 在选择提交暂存响应头时登记来源，
+// 避免被 failover 丢弃的 attempt 污染溯源；本地登记不确认网络送达。
 func (s *OpenAIGatewayService) noteStagedOpenAICodexTurnStateCommitted(c *gin.Context, account *Account, staged http.Header) {
 	if staged == nil || strings.TrimSpace(staged.Get(openAICodexTurnStateHeader)) == "" {
 		return
 	}
-	s.noteOpenAICodexTurnStateProvenance(c, account)
+	s.noteOpenAICodexTurnStateProvenance(c, account, extractOpenAICodexTurnState(staged))
 }
 
 func extractOpenAICodexTurnState(upstream http.Header) string {
@@ -99,31 +144,43 @@ func extractOpenAICodexTurnState(upstream http.Header) string {
 	return strings.TrimSpace(upstream.Get(openAICodexTurnStateHeader))
 }
 
-// noteOpenAICodexTurnStateProvenance 记录（下游会话 → 铸造账号）。
-func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context, account *Account) {
+// Register local response state against the session's latest row. Ordinary
+// device HTTP also records the blob and OAuth owner, unless the original
+// downstream request is already canceled or expired at this check.
+func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context, account *Account, state string) {
 	if s == nil || account == nil || account.ID <= 0 {
 		return
 	}
-	seed := openAICodexTurnStateSeed(c)
-	if seed == "" {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	usesDeviceTurnState := s.usesOpenAIHTTPDeviceTurnState(ctx, c, account)
+	if usesDeviceTurnState && ctx.Err() != nil {
+		// A canceled or expired downstream cannot establish new device provenance.
+		// Keep earlier session and blob records unchanged.
 		return
 	}
-	s.openaiCodexTurnStateOrigins.Store(seed, openAICodexTurnStateOrigin{
+	origin := openAICodexTurnStateOrigin{
 		accountID: account.ID,
 		expiresAt: time.Now().Add(s.openAIWSSessionStickyTTL()),
-	})
+	}
+	if seed := openAICodexTurnStateSeed(c); seed != "" {
+		s.openaiCodexTurnStateOrigins.Store(seed, origin)
+	}
+	if usesDeviceTurnState {
+		if owner := openAICodexTurnStateAuthOwner(c, account); owner != "" {
+			origin.authOwner = owner
+			s.openaiCodexTurnStateOrigins.Store(openAICodexTurnStateBlobKey(state), origin)
+		}
+	}
 	s.sweepOpenAICodexTurnStateOrigins()
 }
 
-// guardOpenAICodexTurnStateEcho 出站守卫：客户端回带的 turn-state 若已知由
-// 其他账号铸造则剥离，同账号或无溯源记录时保持原样。只剥离、不注入——
-// /responses 路径的客户端是真实 Codex，会按自身回合语义自行回带；服务端
-// 注入是 Claude 兼容桥（无法回带的客户端）的专属行为。
-func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, account *Account, h http.Header) {
-	if s == nil || h == nil || account == nil {
-		return
-	}
-	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
+// Outside ordinary device HTTP, preserve the official soft guard: unknown,
+// expired and sessionless state passes; a known session crossing rows does not.
+func (s *OpenAIGatewayService) guardOpenAICodexTurnStateSessionEcho(c *gin.Context, account *Account, h http.Header) {
+	if s == nil || h == nil || account == nil || strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
 		return
 	}
 	seed := openAICodexTurnStateSeed(c)
@@ -135,17 +192,48 @@ func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, acc
 		return
 	}
 	origin, ok := raw.(openAICodexTurnStateOrigin)
-	if !ok {
-		s.openaiCodexTurnStateOrigins.Delete(seed)
-		return
-	}
-	if !origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt) {
+	if !ok || (!origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt)) {
 		s.openaiCodexTurnStateOrigins.Delete(seed)
 		return
 	}
 	if origin.accountID != account.ID {
 		h.Del(openAICodexTurnStateHeader)
 	}
+}
+
+// Echo only a known blob from the same local row and auth owner. Never inject
+// replacement state into the native client's turn-level state lifecycle.
+func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, account *Account, h http.Header) {
+	if s == nil || h == nil || account == nil {
+		return
+	}
+	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
+		return
+	}
+	seed := openAICodexTurnStateBlobKey(h.Get(openAICodexTurnStateHeader))
+	raw, ok := s.openaiCodexTurnStateOrigins.Load(seed)
+	if !ok {
+		h.Del(openAICodexTurnStateHeader)
+		return
+	}
+	origin, ok := raw.(openAICodexTurnStateOrigin)
+	if !ok {
+		s.openaiCodexTurnStateOrigins.Delete(seed)
+		h.Del(openAICodexTurnStateHeader)
+		return
+	}
+	if !origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt) {
+		s.openaiCodexTurnStateOrigins.Delete(seed)
+		h.Del(openAICodexTurnStateHeader)
+		return
+	}
+	if origin.accountID != account.ID || origin.authOwner == "" || origin.authOwner != openAICodexTurnStateAuthOwner(c, account) {
+		h.Del(openAICodexTurnStateHeader)
+	}
+}
+
+func openAICodexTurnStateBlobKey(state string) string {
+	return fmt.Sprintf("blob:%x", sha256.Sum256([]byte(strings.TrimSpace(state))))
 }
 
 // sweepOpenAICodexTurnStateOrigins 机会式清扫过期溯源记录：每 256 次写入

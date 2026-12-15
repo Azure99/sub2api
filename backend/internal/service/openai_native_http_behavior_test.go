@@ -414,6 +414,62 @@ func TestNativeHTTPClientFamilyDenialCommitsOnlyOneResponse(t *testing.T) {
 	}
 }
 
+func TestNativeHTTPTurnStateUsesDeliveredBlobAndConfirmedOwner(t *testing.T) {
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			response := nativeHTTPJSONResponse(http.StatusOK, `{"id":"resp_state","usage":{"input_tokens":1,"output_tokens":1}}`)
+			response.Header.Set("x-codex-turn-state", "delivered-state")
+			return response
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:          &config.Config{},
+		httpUpstream: upstream,
+	}
+	account := openAITokenSourceAccount()
+	body := []byte(`{"model":"gpt-5.4","stream":false,"input":"hello"}`)
+	requestContext, recorder := nativeHTTPContext(body)
+	requestContext.Request.Header.Set("x-codex-turn-state", "unproven-state")
+	_, err := gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Empty(t, upstream.requests[0].headers.Get("x-codex-turn-state"))
+	require.Equal(t, "delivered-state", recorder.Header().Get("x-codex-turn-state"))
+
+	account.Credentials["access_token"] = "rotated-token"
+	requestContext, _ = nativeHTTPContext(body)
+	requestContext.Request.Header.Set("session-id", "native-fork-session")
+	requestContext.Request.Header.Set("x-codex-turn-state", "delivered-state")
+	_, err = gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Equal(t, "delivered-state", upstream.requests[1].headers.Get("x-codex-turn-state"))
+	require.Equal(t, "native-fork-session", upstream.requests[1].headers.Get("session-id"))
+
+	account.Credentials["chatgpt_user_id"] = "new-owner"
+	requestContext, _ = nativeHTTPContext(body)
+	requestContext.Request.Header.Set("x-codex-turn-state", "delivered-state")
+	_, err = gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Empty(t, upstream.requests[2].headers.Get("x-codex-turn-state"))
+}
+
+func TestNativeHTTPTurnStateIsNotLearnedAfterHeaderCommit(t *testing.T) {
+	gateway := &OpenAIGatewayService{}
+	account := openAITokenSourceAccount()
+	requestContext, recorder := nativeHTTPContext(nil)
+	requestContext.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = requestContext.Writer.WriteString(": waiting\n\n")
+	requestContext.Writer.Flush()
+	gateway.relayOpenAICodexTurnState(requestContext, account, http.Header{
+		"X-Codex-Turn-State": []string{"undelivered-state"},
+	})
+	require.Empty(t, recorder.Header().Get("x-codex-turn-state"))
+	nextContext, _ := nativeHTTPContext(nil)
+	headers := http.Header{"X-Codex-Turn-State": []string{"undelivered-state"}}
+	gateway.guardOpenAICodexTurnStateEcho(nextContext, account, headers)
+	require.Empty(t, headers.Get("x-codex-turn-state"))
+}
+
 func TestNativeHTTPPreservesDeveloperInstructionsAndProvidedEmptyStreamFields(t *testing.T) {
 	upstream := &nativeHTTPRecordingUpstream{
 		t: t,

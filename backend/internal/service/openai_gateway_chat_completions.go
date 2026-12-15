@@ -437,10 +437,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
 	}
-
 	if deviceHeaders {
 		upstreamReq.Header.Set("User-Agent", CodexCanonicalUserAgent())
 		restoreCodexResponsesClientSessionHeaders(c, account, upstreamReq.Header)
+	}
+	if s.usesOpenAIHTTPDeviceTurnState(ctx, c, account) {
+		s.guardOpenAICodexTurnStateEcho(c, account, upstreamReq.Header)
 	}
 	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", upstreamReq.Header, responsesBody, "not_applicable")
 
