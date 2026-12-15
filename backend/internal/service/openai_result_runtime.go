@@ -3,16 +3,23 @@ package service
 import (
 	"math"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type openAIResultRuntimeEntry struct {
-	until      time.Time
-	generation uint64
+	until          time.Time
+	generation     uint64
+	retryStartedAt time.Time
 }
 
+// Each account retains independent entries so a late result cannot overwrite
+// a replacement source's block or retry window. The existing account mutex owns
+// all access to the map and its entries.
 type openAIResultRuntimeEntries map[string]openAIResultRuntimeEntry
 
+// Block generations and retry starts change independently. Clear only the
+// observed fields so a delayed callback preserves either newer value.
 func (entries openAIResultRuntimeEntries) clearObservedFields(observed openAIResultRuntimeEntries) {
 	for scope, snapshot := range observed {
 		current, exists := entries[scope]
@@ -22,7 +29,10 @@ func (entries openAIResultRuntimeEntries) clearObservedFields(observed openAIRes
 		if current.generation == snapshot.generation && current.until.Equal(snapshot.until) {
 			current.until = time.Time{}
 		}
-		if current.until.IsZero() {
+		if current.retryStartedAt.Equal(snapshot.retryStartedAt) {
+			current.retryStartedAt = time.Time{}
+		}
+		if current.until.IsZero() && current.retryStartedAt.IsZero() {
 			delete(entries, scope)
 		} else {
 			entries[scope] = current
@@ -30,9 +40,13 @@ func (entries openAIResultRuntimeEntries) clearObservedFields(observed openAIRes
 	}
 }
 
-func openAIResultSchedulingScopes(source *OpenAIResultSource) []string {
+func openAIResultSchedulingScopes(source *OpenAIResultSource, target *Account) []string {
 	return []string{
+		"fact:" + OpenAIResultScope(source),
+		"fact:" + openAIResultAccessTokenScope(source),
+		"auth:" + OpenAIResultCredentialScope(source),
 		openAIRefreshRuntimeScope(source.Credential),
+		openAITeamWorkspaceRuntimeScope(target),
 	}
 }
 
@@ -51,6 +65,13 @@ const (
 	openAIResultIgnoreExpiredBlock
 )
 
+type openAIResultRetryWindowAction uint8
+
+const (
+	openAIReadExistingRetryWindow openAIResultRetryWindowAction = iota
+	openAIStartRetryWindowIfAbsent
+)
+
 func openAIRefreshRuntimeScope(account *Account) string {
 	source := &OpenAIResultSource{
 		Selected:   account,
@@ -64,12 +85,28 @@ func openAIRefreshRuntimeScope(account *Account) string {
 	return "refresh:" + openAIResultScope(source, credentialScope)
 }
 
+// Workspace fanout has a different identity from account/token facts. The
+// existing per-account container supplies the target ID; the original getter
+// determines which current roles still belong to a ChatGPT workspace.
+func openAITeamWorkspaceRuntimeScope(account *Account) string {
+	if account.Platform != PlatformOpenAI || account.IsShadow() {
+		return ""
+	}
+	workspace := strings.TrimSpace(account.GetChatGPTAccountID())
+	if workspace == "" {
+		return ""
+	}
+	return "workspace:" + workspace
+}
+
 func (s *OpenAIGatewayService) openAIResultRuntimeEntriesLocked(id int64) openAIResultRuntimeEntries {
 	value, _ := s.openaiResultRuntime.LoadOrStore(id, openAIResultRuntimeEntries{})
 	entries := mustOpenAIResultRuntimeEntries(value)
 	now := time.Now()
 	for scope, entry := range entries {
-		if !entry.until.After(now) {
+		// An expired retry window is a pending close signal, not expired cache
+		// data. Keep it until its own mark429 or success consumes it.
+		if !entry.until.After(now) && entry.retryStartedAt.IsZero() {
 			delete(entries, scope)
 		}
 	}
@@ -96,11 +133,34 @@ func (s *OpenAIGatewayService) blockOpenAIResultScope(account *Account, scope st
 	entries[scope] = entry
 }
 
+func (s *OpenAIGatewayService) BlockOpenAIResultScheduling(source *OpenAIResultSource, account *Account, until time.Time, reason string, policy OpenAIResultMatchPolicy) {
+	if source == nil {
+		s.BlockAccountScheduling(account, until, reason)
+		return
+	}
+	scope := "fact:" + OpenAIResultScope(source)
+	if policy == OpenAIResultMatchAccessToken {
+		scope = "auth:" + OpenAIResultCredentialScope(source)
+	}
+	expiredBlockPolicy := openAIResultBridgeExpiredBlock
+	if reason == AccountSchedulingThresholdReasonSource {
+		expiredBlockPolicy = openAIResultIgnoreExpiredBlock
+	}
+	if reason == "429" && !until.IsZero() {
+		expiredBlockPolicy = openAIResultIgnoreExpiredBlock
+	}
+	s.blockOpenAIResultScope(account, scope, until, expiredBlockPolicy)
+}
+
 func (s *OpenAIGatewayService) BlockOpenAIRefreshScheduling(account *Account, until time.Time) {
 	s.blockOpenAIResultScope(account, openAIRefreshRuntimeScope(account), until, openAIResultBridgeExpiredBlock)
 }
 
 func (s *OpenAIGatewayService) PrepareOpenAIRefreshSchedulingClear(account *Account) func() {
+	source := &OpenAIResultSource{
+		Selected:   account,
+		Credential: account,
+	}
 	var legacyObservation openAIAccountRuntimeBlockSnapshot
 	matchesObservedCooldown := func(until time.Time) bool {
 		if account.TempUnschedulableUntil == nil {
@@ -127,6 +187,9 @@ func (s *OpenAIGatewayService) PrepareOpenAIRefreshSchedulingClear(account *Acco
 	entries := s.openAIResultRuntimeEntriesLocked(account.ID)
 	observed := make(openAIResultRuntimeEntries)
 	for _, scope := range []string{
+		"fact:" + OpenAIResultScope(source),
+		"fact:" + openAIResultAccessTokenScope(source),
+		"auth:" + OpenAIResultCredentialScope(source),
 		openAIRefreshRuntimeScope(account),
 	} {
 		entry, exists := entries[scope]
@@ -156,12 +219,32 @@ func (s *OpenAIGatewayService) PrepareOpenAIRefreshSchedulingClear(account *Acco
 	}
 }
 
-func (s *OpenAIGatewayService) isOpenAIResultRuntimeBlocked(account *Account) bool {
-	if s.isOpenAIAccountRuntimeBlocked(account) {
-		return true
-	}
-	if account == nil || !isOpenAIOAuthAccount(account) {
-		return false
+func (s *OpenAIGatewayService) isOpenAIResultRuntimeBlocked(source *OpenAIResultSource, account *Account) bool {
+	if source == nil {
+		if s.isOpenAIAccountRuntimeBlocked(account) {
+			return true
+		}
+		// Legacy requests can also share a device-shadow AT error or a
+		// workspace notification, while retaining their original retry state.
+		if account == nil || !isOpenAIOAuthAccount(account) {
+			return false
+		}
+		mu := s.openAIAccountRuntimeBlockLock(account.ID)
+		mu.Lock()
+		defer mu.Unlock()
+		value, exists := s.openaiResultRuntime.Load(account.ID)
+		if !exists {
+			return false
+		}
+		credentialSource := &OpenAIResultSource{
+			Selected:   account,
+			Credential: account,
+		}
+		entries := mustOpenAIResultRuntimeEntries(value)
+		now := time.Now()
+		return entries["auth:"+OpenAIResultCredentialScope(credentialSource)].until.After(now) ||
+			entries[openAIRefreshRuntimeScope(account)].until.After(now) ||
+			entries[openAITeamWorkspaceRuntimeScope(account)].until.After(now)
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
@@ -171,8 +254,12 @@ func (s *OpenAIGatewayService) isOpenAIResultRuntimeBlocked(account *Account) bo
 		return false
 	}
 	entries := mustOpenAIResultRuntimeEntries(value)
-	now := time.Now()
-	return entries[openAIRefreshRuntimeScope(account)].until.After(now)
+	for _, scope := range openAIResultSchedulingScopes(source, account) {
+		if entries[scope].until.After(time.Now()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *OpenAIGatewayService) peekOpenAIResultSchedulingBlocks(account *Account) openAIResultRuntimeEntries {
@@ -190,12 +277,15 @@ func (s *OpenAIGatewayService) peekOpenAIResultSchedulingBlocks(account *Account
 	}
 	var observed openAIResultRuntimeEntries
 	now := time.Now()
-	for _, scope := range openAIResultSchedulingScopes(source) {
+	for _, scope := range openAIResultSchedulingScopes(source, account) {
 		entry := entries[scope]
 		if entry.until.IsZero() {
+			// A retry window alone has no corresponding legacy account block.
 			continue
 		}
 		if !entry.until.After(now) {
+			// The existing scheduler peek retires an expired block and its retry
+			// start together. Pure 429 readers keep pending close signals.
 			delete(entries, scope)
 			continue
 		}
@@ -219,6 +309,61 @@ func (s *OpenAIGatewayService) clearOpenAIResultSchedulingBlocksIfUnchanged(acco
 	entries.clearObservedFields(observed)
 }
 
+func (s *OpenAIGatewayService) clearOpenAIResultRetryWindow(source *OpenAIResultSource, accountID int64) {
+	if source == nil {
+		s.openaiOAuth429RetryStartedAt.Delete(accountID)
+		return
+	}
+	mu := s.openAIAccountRuntimeBlockLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	scope := "fact:" + OpenAIResultScope(source)
+	entries := s.openAIResultRuntimeEntriesLocked(accountID)
+	entry := entries[scope]
+	entry.retryStartedAt = time.Time{}
+	if entry.until.After(time.Now()) {
+		entries[scope] = entry
+	} else {
+		delete(entries, scope)
+	}
+}
+
+func (s *OpenAIGatewayService) readOrStartOpenAIResultRetryWindow(source *OpenAIResultSource, account *Account, action openAIResultRetryWindowAction) time.Time {
+	mu := s.openAIAccountRuntimeBlockLock(account.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	scope := "fact:" + OpenAIResultScope(source)
+	if value, exists := s.openaiResultRuntime.Load(account.ID); exists {
+		entry := mustOpenAIResultRuntimeEntries(value)[scope]
+		if !entry.retryStartedAt.IsZero() {
+			return entry.retryStartedAt.Add(openAIOAuth429RetryWindow)
+		}
+	}
+	if action == openAIReadExistingRetryWindow {
+		return time.Time{}
+	}
+	entries := s.openAIResultRuntimeEntriesLocked(account.ID)
+	entry := entries[scope]
+	entry.retryStartedAt = time.Now()
+	entries[scope] = entry
+	return entry.retryStartedAt.Add(openAIOAuth429RetryWindow)
+}
+
+func notifyOpenAIResultSchedulingBlocked(blocker AccountRuntimeBlocker, source *OpenAIResultSource, account *Account, until time.Time, reason string, policy OpenAIResultMatchPolicy) {
+	if blocker == nil {
+		return
+	}
+	if source != nil {
+		if scoped, ok := blocker.(interface {
+			BlockOpenAIResultScheduling(*OpenAIResultSource, *Account, time.Time, string, OpenAIResultMatchPolicy)
+		}); ok {
+			scoped.BlockOpenAIResultScheduling(source, account, until, reason, policy)
+			return
+		}
+	}
+	blocker.BlockAccountScheduling(account, until, reason)
+}
+
 func notifyOpenAIRefreshSchedulingBlocked(blocker AccountRuntimeBlocker, account *Account, until time.Time, reason string) {
 	if account.IsOpenAIOAuth() {
 		if scoped, ok := blocker.(interface {
@@ -229,4 +374,27 @@ func notifyOpenAIRefreshSchedulingBlocked(blocker AccountRuntimeBlocker, account
 		}
 	}
 	blocker.BlockAccountScheduling(account, until, reason)
+}
+
+// BlockOpenAITeamTargetScheduling uses the listed target only to locate its
+// workspace cache entry. It is not an outbound request source or a substitute
+// for the repository's current workspace check.
+func (s *OpenAIGatewayService) BlockOpenAITeamTargetScheduling(targetSnapshot *Account, until time.Time) {
+	scope := openAITeamWorkspaceRuntimeScope(targetSnapshot)
+	if scope != "" {
+		s.blockOpenAIResultScope(targetSnapshot, scope, until, openAIResultBridgeExpiredBlock)
+	}
+}
+
+func notifyOpenAITeamTargetSchedulingBlocked(blocker AccountRuntimeBlocker, targetSnapshot *Account, until time.Time, reason string) {
+	if blocker == nil {
+		return
+	}
+	if scoped, ok := blocker.(interface {
+		BlockOpenAITeamTargetScheduling(*Account, time.Time)
+	}); ok {
+		scoped.BlockOpenAITeamTargetScheduling(targetSnapshot, until)
+		return
+	}
+	blocker.BlockAccountScheduling(targetSnapshot, until, reason)
 }

@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,75 @@ func TestRateLimitService_HandleOpenAIImageRateLimit_DefaultsToOneMinute(t *test
 	require.Equal(t, openAIImageGenerationRateLimitKey, call.scope)
 	require.Equal(t, openAIImageRateLimitReason, call.reason)
 	require.WithinDuration(t, before.Add(time.Minute), call.resetAt, time.Second)
+}
+
+func TestRateLimitService_Image429ExpiredRetryAfterDoesNotMaskFutureReset(t *testing.T) {
+	observedAt := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+	futureBodyResetAt := time.Now().UTC().Truncate(time.Second).Add(10 * time.Minute)
+	for _, scenario := range []struct {
+		name            string
+		headers         http.Header
+		bodyResetAt     *time.Time
+		expectedResetAt time.Time
+	}{
+		{
+			name: "expired retry after leaves future codex window effective",
+			headers: http.Header{
+				"Retry-After":                         {"1"},
+				"X-Codex-Primary-Used-Percent":        {"100"},
+				"X-Codex-Primary-Window-Minutes":      {"300"},
+				"X-Codex-Primary-Reset-After-Seconds": {"900"},
+			},
+			expectedResetAt: observedAt.Add(15 * time.Minute),
+		},
+		{
+			name: "zero retry after leaves explicit future body reset effective",
+			headers: http.Header{
+				"Retry-After": {"0"},
+			},
+			bodyResetAt:     &futureBodyResetAt,
+			expectedResetAt: futureBodyResetAt,
+		},
+		{
+			name: "expired retry after alone is preserved without a new cooldown",
+			headers: http.Header{
+				"Retry-After": {"1"},
+			},
+			expectedResetAt: observedAt.Add(time.Second),
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			repository := &modelNotFoundAccountRepoStub{}
+			limiter := &RateLimitService{accountRepo: repository}
+			account := &Account{
+				ID:       201,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeOAuth,
+			}
+			errorFields := map[string]any{
+				"type":    "rate_limit_exceeded",
+				"message": "Rate limit reached for gpt-image-2-codex on input-images per min.",
+			}
+			if scenario.bodyResetAt != nil {
+				errorFields["resets_at"] = scenario.bodyResetAt.Unix()
+			}
+			body, err := json.Marshal(map[string]any{
+				"error": errorFields,
+			})
+			require.NoError(t, err)
+			ctx := withOpenAIResponseHeadersObservedAt(context.Background(), observedAt)
+
+			handled := limiter.HandleOpenAIImageRateLimit(ctx, account, http.StatusTooManyRequests, scenario.headers, body)
+
+			require.True(t, handled)
+			require.Len(t, repository.modelRateLimitCalls, 1)
+			call := repository.modelRateLimitCalls[0]
+			require.Equal(t, account.ID, call.accountID)
+			require.Equal(t, openAIImageGenerationRateLimitKey, call.scope)
+			require.Equal(t, openAIImageRateLimitReason, call.reason)
+			require.Equal(t, scenario.expectedResetAt, call.resetAt.UTC())
+		})
+	}
 }
 
 func TestOpenAIGatewayService_HandleOpenAIAccountUpstreamError_ImageRateLimitDoesNotBlockWholeAccount(t *testing.T) {
@@ -234,7 +304,11 @@ func TestOpenAIGatewayService_CoolOpenAIImagesOAuthToolUsesConfiguredCooldown(t 
 	}
 
 	before := time.Now()
-	svc.coolOpenAIImagesOAuthTool(context.Background(), &Account{ID: 206, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
+	svc.coolOpenAIImagesOAuthToolForSource(context.Background(), nil, &Account{
+		ID:       206,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+	})
 
 	require.Len(t, accountRepo.modelRateLimitCalls, 1)
 	require.WithinDuration(t, before.Add(7*time.Minute), accountRepo.modelRateLimitCalls[0].resetAt, time.Second)

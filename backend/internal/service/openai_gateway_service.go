@@ -241,8 +241,9 @@ type OpenAIUsage struct {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
-	RequestID  string
-	ResponseID string
+	ResultSource *OpenAIResultSource
+	RequestID    string
+	ResponseID   string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
@@ -282,6 +283,7 @@ type OpenAIForwardResult struct {
 	// upstream Responses WebSocket turn. Empty preserves legacy/non-WS success.
 	UpstreamTerminalEvent string
 	ResponseHeaders       http.Header
+	HeaderObservedAt      time.Time
 	Duration              time.Duration
 	FirstTokenMs          *int
 	ClientDisconnect      bool
@@ -409,19 +411,28 @@ type openAIWSRetryMetrics struct {
 }
 
 type accountWriteThrottle struct {
-	minInterval time.Duration
-	mu          sync.Mutex
-	lastByID    map[int64]time.Time
+	minInterval  time.Duration
+	mu           sync.Mutex
+	lastBySource map[accountWriteKey]time.Time
+}
+
+type accountWriteKey struct {
+	accountID int64
+	scope     string
 }
 
 func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
-		minInterval: minInterval,
-		lastByID:    make(map[int64]time.Time),
+		minInterval:  minInterval,
+		lastBySource: make(map[accountWriteKey]time.Time),
 	}
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
+	return t.AllowSource(id, "", now)
+}
+
+func (t *accountWriteThrottle) AllowSource(id int64, scope string, now time.Time) bool {
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -429,16 +440,20 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if last, ok := t.lastByID[id]; ok && now.Sub(last) < t.minInterval {
+	key := accountWriteKey{
+		accountID: id,
+		scope:     scope,
+	}
+	if last, ok := t.lastBySource[key]; ok && now.Sub(last) < t.minInterval {
 		return false
 	}
-	t.lastByID[id] = now
+	t.lastBySource[key] = now
 
-	if len(t.lastByID) > 4096 {
+	if len(t.lastBySource) > 4096 {
 		cutoff := now.Add(-4 * t.minInterval)
-		for accountID, writtenAt := range t.lastByID {
+		for sourceKey, writtenAt := range t.lastBySource {
 			if writtenAt.Before(cutoff) {
-				delete(t.lastByID, accountID)
+				delete(t.lastBySource, sourceKey)
 			}
 		}
 	}

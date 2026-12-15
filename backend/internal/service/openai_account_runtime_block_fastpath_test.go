@@ -57,8 +57,18 @@ func TestOpenAI429FastPath_KeepsOAuthAccountSchedulableDuringRetryWindow(t *test
 	require.True(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(setupTokenAccount, http.StatusTooManyRequests, false))
 	require.False(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(apiKeyAccount, http.StatusTooManyRequests, false))
 	require.False(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(grokOAuthAccount, http.StatusTooManyRequests, false))
-	require.WithinDuration(t, time.Now().Add(openAIOAuth429RetryWindow), svc.openAIOAuth429RetryDeadline(account), time.Second)
-	require.WithinDuration(t, time.Now().Add(openAIOAuth429RetryWindow), svc.openAIOAuth429RetryDeadline(setupTokenAccount), time.Second)
+	require.WithinDuration(
+		t,
+		time.Now().Add(openAIOAuth429RetryWindow),
+		svc.openAIOAuth429RetryDeadlineForSource(nil, account),
+		time.Second,
+	)
+	require.WithinDuration(
+		t,
+		time.Now().Add(openAIOAuth429RetryWindow),
+		svc.openAIOAuth429RetryDeadlineForSource(nil, setupTokenAccount),
+		time.Second,
+	)
 }
 
 func TestOpenAI429FastPath_BlocksOAuthOnlyAfterRetryWindow(t *testing.T) {
@@ -66,7 +76,7 @@ func TestOpenAI429FastPath_BlocksOAuthOnlyAfterRetryWindow(t *testing.T) {
 	account := &Account{ID: 420, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
 
-	svc.markOpenAIOAuth429RateLimited(context.Background(), account, http.Header{}, nil)
+	svc.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, account, http.Header{}, nil)
 
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 	require.False(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(account, http.StatusTooManyRequests, false))
@@ -83,7 +93,7 @@ func TestOpenAI429FastPath_DoesNotBlockOAuthWhenFallbackDisabled(t *testing.T) {
 	account := &Account{ID: 425, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
 
-	svc.markOpenAIOAuth429RateLimited(context.Background(), account, http.Header{}, []byte(`{"detail":"Rate limit exceeded"}`))
+	svc.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, account, http.Header{}, []byte(`{"detail":"Rate limit exceeded"}`))
 
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account), "disabled 429 fallback must not create an OAuth runtime cooldown")
 	require.Zero(t, repo.setRateLimitedCalls, "disabled 429 fallback must not persist a scheduler cooldown")
@@ -352,7 +362,7 @@ func TestOpenAIHTTP429StillUsesQuotaResetHeaders(t *testing.T) {
 	headers.Set("x-codex-primary-reset-after-seconds", "604800")
 	headers.Set("x-codex-primary-window-minutes", "10080")
 
-	svc.markOpenAIOAuth429RateLimited(context.Background(), account, headers, nil)
+	svc.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, account, headers, nil)
 
 	value, ok := svc.openaiAccountRuntimeBlockUntil.Load(account.ID)
 	require.True(t, ok)
@@ -413,8 +423,8 @@ func TestOpenAI429FastPath_SkipsSparkShadow(t *testing.T) {
 	headers.Set("x-codex-primary-reset-after-seconds", "18000")
 	headers.Set("x-codex-primary-window-minutes", "300")
 
-	svc.markOpenAIOAuth429RateLimited(context.Background(), shadow, headers, nil)
-	svc.markOpenAIOAuth429RateLimited(context.Background(), normal, headers, nil)
+	svc.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, shadow, headers, nil)
+	svc.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, normal, headers, nil)
 
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(shadow), "spark shadow must not be runtime-blocked by /responses global 429")
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(normal), "normal OpenAI OAuth account with an exhausted 5h window must be paused")

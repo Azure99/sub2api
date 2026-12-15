@@ -19,6 +19,13 @@ const (
 	openAITransportProxyAuthCooldown    = 10 * time.Minute
 )
 
+type openAIUpstreamRequestMode uint8
+
+const (
+	openAIStandardUpstreamRequest openAIUpstreamRequestMode = iota
+	openAIPassthroughUpstreamRequest
+)
+
 // openAITransportFailoverBody is the OpenAI-format error body attached to the
 // failover error for a transport-level failure. Kept identical to the legacy
 // inline 502 body so the client-visible payload is unchanged if failover is
@@ -98,6 +105,14 @@ func isClientCanceledTransportError(ctx context.Context, err error) bool {
 //
 // passthrough tags the Ops error event for the OpenAI passthrough forward path.
 func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, passthrough bool) error {
+	requestMode := openAIStandardUpstreamRequest
+	if passthrough {
+		requestMode = openAIPassthroughUpstreamRequest
+	}
+	return s.handleOpenAIUpstreamTransportErrorForSource(ctx, nil, c, account, err, requestMode)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportErrorForSource(ctx context.Context, source *OpenAIResultSource, c *gin.Context, account *Account, err error, requestMode openAIUpstreamRequestMode) error {
 	if isClientCanceledTransportError(ctx, err) {
 		return err
 	}
@@ -110,7 +125,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		AccountID:          account.ID,
 		AccountName:        account.Name,
 		UpstreamStatusCode: 0,
-		Passthrough:        passthrough,
+		Passthrough:        requestMode == openAIPassthroughUpstreamRequest,
 		Kind:               "request_error",
 		Message:            safeErr,
 	})
@@ -140,10 +155,10 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		// over instead of cooling the whole pool account down. Rejected proxy
 		// credentials are a local configuration fault and still cool down below.
 		if !account.IsPoolMode() {
-			s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportReachabilityCooldown)
+			s.tempUnscheduleOpenAITransportErrorForSource(ctx, source, account, safeErr, openAITransportReachabilityCooldown)
 		}
 	case upstreamTransportProxyAuth:
-		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportProxyAuthCooldown)
+		s.tempUnscheduleOpenAITransportErrorForSource(ctx, source, account, safeErr, openAITransportProxyAuthCooldown)
 	}
 
 	return &UpstreamFailoverError{
@@ -163,7 +178,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 //     accountRepo is nil (in-memory only; no persistence).
 //   - "openai.account_temp_unscheduled_transport_failed" — DB write attempted
 //     but returned an error.
-func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Context, account *Account, safeErr string, cooldown time.Duration) {
+func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportErrorForSource(ctx context.Context, source *OpenAIResultSource, account *Account, safeErr string, cooldown time.Duration) {
 	if s == nil || account == nil {
 		return
 	}
@@ -176,7 +191,7 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 	// Immediate in-memory block so this process skips the account until the
 	// persisted cooldown is visible on the scheduling Account. Selection is
 	// fail-open: empty snapshot/DB cooldown fields drop a stale local block.
-	s.BlockAccountScheduling(account, until, "transport_error")
+	s.BlockOpenAIResultScheduling(source, account, until, "transport_error", OpenAIResultMatchOwnerFact)
 
 	if s.accountRepo == nil {
 		// No DB configured — block is in-memory only; emit a distinct event so
@@ -194,11 +209,21 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 
 	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)
 	defer cancel()
-	if err := s.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
+	var writeErr error
+	if source != nil {
+		var result OpenAIResultWrite
+		result, writeErr = mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(bgCtx, source, until, reason)
+		if writeErr == nil && !result.Matched {
+			return
+		}
+	} else {
+		writeErr = s.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason)
+	}
+	if writeErr != nil {
 		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
 			"openai.account_temp_unscheduled_transport_failed",
 			zap.Int64("account_id", account.ID),
-			zap.Error(err),
+			zap.Error(writeErr),
 		)
 		return
 	}

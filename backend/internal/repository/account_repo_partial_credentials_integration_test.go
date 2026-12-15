@@ -146,6 +146,14 @@ func TestPartialCredentialPUTIndependentAndUnknownAuthorization(t *testing.T) {
 			require.Equal(t, "independent-access", stored.GetCredential("access_token"))
 			require.Empty(t, stored.GetCredential("id_token"))
 			require.False(t, stored.IsPrivacySet())
+			if owner == "unknown" {
+				late, err := repo.UpdateOpenAIResultUsage(ctx, &service.OpenAIResultSource{Selected: account, Credential: account}, map[string]any{"privacy_mode": service.PrivacyModeTrainingOff})
+				require.NoError(t, err)
+				require.False(t, late.Matched)
+				stored, err = repo.GetByID(ctx, account.ID)
+				require.NoError(t, err)
+				require.False(t, stored.IsPrivacySet())
+			}
 		})
 	}
 }

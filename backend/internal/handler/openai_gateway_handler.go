@@ -1192,14 +1192,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 		}
+		scheduleOutcome := service.OpenAIAccountScheduleSucceeded
+		if !openAIForwardSucceededForScheduling(result) {
+			scheduleOutcome = service.OpenAIAccountScheduleFailed
+		}
 		if result != nil {
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
-				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
+				h.gatewayService.UpdateCodexUsageSnapshotFromResult(c.Request.Context(), account.ID, result)
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(result.ResultSource, account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), scheduleOutcome, result.FirstTokenMs)
 		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), nil)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(nil, account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), scheduleOutcome, nil)
 		}
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
@@ -1827,9 +1831,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		if result != nil {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(result.ResultSource, account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), service.OpenAIAccountScheduleSucceeded, result.FirstTokenMs)
 		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, nil)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(nil, account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), service.OpenAIAccountScheduleSucceeded, nil)
 		}
 
 		submitMessagesUsage(result)
@@ -5169,6 +5173,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 		}
 		if forwardErrored && gwSvc != nil {
 			gwSvc.RecordCyberPolicyUsageLog(ctx, service.CyberPolicyUsageInput{
+				ResultSource:       mark.ResultSource,
 				APIKey:             apiKey,
 				Account:            account,
 				Subscription:       subscription,

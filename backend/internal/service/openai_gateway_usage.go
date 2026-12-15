@@ -51,6 +51,7 @@ type OpenAIRecordUsageInput struct {
 // 用量按上游真实 token 计费，与 WS cyber 及正常请求口径一致（InputTokens/OutputTokens
 // 取自上游 response.failed 报告的 usage，即 mark.UpstreamInTok/OutTok）。
 type CyberPolicyUsageInput struct {
+	ResultSource  *OpenAIResultSource
 	APIKey        *APIKey
 	Account       *Account
 	Subscription  *UserSubscription
@@ -94,6 +95,7 @@ func (s *OpenAIGatewayService) RecordCyberPolicyUsageLog(ctx context.Context, in
 		upstreamModel = normalizeOpenAIModelForUpstream(in.Account, billingModel)
 	}
 	result := &OpenAIForwardResult{
+		ResultSource:  in.ResultSource,
 		RequestID:     in.RequestID,
 		Model:         in.Model,
 		BillingModel:  billingModel,
@@ -277,7 +279,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	ctx = usagePricingContext(ctx, apiKey, quotaPlatform)
 	if s.rateLimitService != nil && account != nil && account.Platform == PlatformOpenAI {
-		s.rateLimitService.ResetOpenAI403Counter(ctx, account.ID)
+		s.rateLimitService.resetOpenAI403CounterForSource(ctx, account.ID, result.ResultSource)
 	}
 	billingAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
@@ -1113,6 +1115,10 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 // ParseCodexRateLimitHeaders extracts Codex usage limits from response headers.
 // Exported for use in ratelimit_service when handling OpenAI 429 responses.
 func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
+	return parseCodexRateLimitHeadersAt(headers, time.Now())
+}
+
+func parseCodexRateLimitHeadersAt(headers http.Header, observedAt time.Time) *OpenAICodexUsageSnapshot {
 	snapshot := &OpenAICodexUsageSnapshot{}
 	hasData := false
 
@@ -1174,7 +1180,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 		return nil
 	}
 
-	snapshot.UpdatedAt = time.Now().Format(time.RFC3339)
+	snapshot.UpdatedAt = observedAt.UTC().Format(time.RFC3339Nano)
 	return snapshot
 }
 
@@ -1234,7 +1240,7 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if snapshot.PrimaryOverSecondaryPercent != nil {
 		updates["codex_primary_over_secondary_percent"] = *snapshot.PrimaryOverSecondaryPercent
 	}
-	updates["codex_usage_updated_at"] = baseTime.Format(time.RFC3339)
+	updates["codex_usage_updated_at"] = baseTime.UTC().Format(time.RFC3339Nano)
 
 	// 归一化到 5h/7d 规范字段
 	if normalized := snapshot.Normalize(); normalized != nil {
@@ -1273,6 +1279,10 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 // (/wham/usage bengalfox 道)更新,不能被全局头口径污染(外审第7轮 P1)。本函数仅持 accountID,
 // 无法在此自检影子,故守卫前置到各调用点。
 func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, accountID int64, snapshot *OpenAICodexUsageSnapshot) {
+	s.updateCodexUsageSnapshotForSource(ctx, nil, accountID, snapshot)
+}
+
+func (s *OpenAIGatewayService) updateCodexUsageSnapshotForSource(ctx context.Context, source *OpenAIResultSource, accountID int64, snapshot *OpenAICodexUsageSnapshot) {
 	if snapshot == nil {
 		return
 	}
@@ -1285,25 +1295,53 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if len(updates) == 0 {
 		return
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+	if !s.getCodexSnapshotThrottle().AllowSource(accountID, OpenAIResultScope(source), codexSnapshotBaseTime(snapshot, now)) {
 		return
 	}
 
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
+		var err error
+		matched := true
+		if source != nil {
+			var result OpenAIResultWrite
+			result, err = mustOpenAIResultRepository(s.accountRepo).UpdateOpenAIResultUsage(updateCtx, source, updates)
+			matched = result.Matched
+		} else {
+			err = s.accountRepo.UpdateExtra(updateCtx, accountID, updates)
+		}
+		if err != nil {
+			logger.LegacyPrintf("service.openai_gateway", "Codex usage snapshot failed: account=%d error=%v", accountID, err)
+		} else if matched {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {
+	s.UpdateCodexUsageSnapshotFromHeadersForSource(ctx, nil, accountID, headers)
+}
+
+func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeadersForSource(ctx context.Context, source *OpenAIResultSource, accountID int64, headers http.Header) {
 	if accountID <= 0 || headers == nil {
 		return
 	}
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
-		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
+		s.updateCodexUsageSnapshotForSource(ctx, source, accountID, snapshot)
+	}
+}
+
+func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromResult(ctx context.Context, accountID int64, result *OpenAIForwardResult) {
+	if result == nil || accountID <= 0 || result.ResponseHeaders == nil {
+		return
+	}
+	observedAt := result.HeaderObservedAt
+	if observedAt.IsZero() {
+		observedAt = time.Now()
+	}
+	if snapshot := parseCodexRateLimitHeadersAt(result.ResponseHeaders, observedAt); snapshot != nil {
+		s.updateCodexUsageSnapshotForSource(ctx, result.ResultSource, accountID, snapshot)
 	}
 }
 

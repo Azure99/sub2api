@@ -444,13 +444,16 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		proxyURL = account.Proxy.URL()
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	headerObservedAt := time.Now()
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		return nil, s.handleOpenAIUpstreamTransportErrorForSource(ctx, source, c, account, err, openAIStandardUpstreamRequest)
 	}
 	defer func() {
 		cancelUpstream()
 		_ = resp.Body.Close()
 	}()
+	quotaSnapshot := parseCodexRateLimitHeadersAt(resp.Header, headerObservedAt)
+	responseCtx := withOpenAIResponseHeadersObservedAt(ctx, headerObservedAt)
 
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
@@ -490,19 +493,19 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			)
 			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPErrorForSource(responseCtx, source, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
+		return s.handleCompatErrorResponseForSource(responseCtx, source, resp, c, account, writeChatCompletionsError, billingModel)
 	}
 
 	// 9. Handle normal response
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
+		result, handleErr = s.handleChatStreamingResponseForSource(responseCtx, source, resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
 	} else {
-		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleChatBufferedStreamingResponseForSource(responseCtx, source, resp, c, account, originalModel, billingModel, upstreamModel, startTime)
 	}
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 
@@ -532,8 +535,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if handleErr == nil && account.Type == AccountTypeOAuth && !account.IsShadow() {
-		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+		if quotaSnapshot != nil {
+			s.updateCodexUsageSnapshotForSource(ctx, source, account.ID, quotaSnapshot)
 		}
 	} else if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
@@ -756,11 +759,29 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	upstreamModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return s.handleChatBufferedStreamingResponseForSource(ctx, nil, resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+}
+
+func (s *OpenAIGatewayService) handleChatBufferedStreamingResponseForSource(
+	ctx context.Context,
+	source *OpenAIResultSource,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	startTime time.Time,
+) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
 	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
 	if err != nil {
-		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
+		return nil, s.newOpenAICompatBufferedReadFailoverError(ctx, source, c, account, resp, requestID, err)
 	}
 
 	if finalResponse == nil {
@@ -780,6 +801,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
+				ResultSource:   source,
 				Code:           code,
 				Message:        msg,
 				Body:           truncateString(string(payload), 4096),
@@ -796,7 +818,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
 		if openAIStreamFailedEventShouldFailover(payload, message) {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+			return nil, s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payload, message, upstreamModel, resp.Header)
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
@@ -840,6 +862,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	c.JSON(http.StatusOK, chatResp)
 
 	result := &OpenAIForwardResult{
+		ResultSource:                  source,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,
@@ -864,6 +887,8 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 }
 
 func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
+	ctx context.Context,
+	source *OpenAIResultSource,
 	c *gin.Context,
 	account *Account,
 	resp *http.Response,
@@ -874,11 +899,7 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	if !errors.As(err, &readErr) || readErr == nil || errors.Is(readErr.cause, bufio.ErrTooLong) {
 		return err
 	}
-	var requestContext context.Context
-	if c != nil && c.Request != nil {
-		requestContext = c.Request.Context()
-	}
-	if !shouldClassifyOpenAIUpstreamStreamReadError(readErr.cause, requestContext) {
+	if !shouldClassifyOpenAIUpstreamStreamReadError(readErr.cause, ctx) {
 		return err
 	}
 
@@ -898,7 +919,7 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	if resp != nil {
 		responseHeaders = resp.Header
 	}
-	failoverErr := s.newOpenAIStreamFailoverError(c, account, false, requestID, payload, message, responseHeaders)
+	failoverErr := s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payload, message, "", responseHeaders)
 	// 保留稳定错误码，确保重试耗尽后客户端和错误透传规则仍能识别传输故障。
 	failoverErr.ResponseBody = payload
 	return failoverErr
@@ -907,6 +928,25 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 // handleChatStreamingResponse reads Responses SSE events from upstream,
 // converts each to Chat Completions SSE chunks, and writes them to the client.
 func (s *OpenAIGatewayService) handleChatStreamingResponse(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	startTime time.Time,
+	requestBodyLen int,
+) (*OpenAIForwardResult, error) {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return s.handleChatStreamingResponseForSource(ctx, nil, resp, c, account, originalModel, billingModel, upstreamModel, startTime, requestBodyLen)
+}
+
+func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
+	ctx context.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
@@ -963,6 +1003,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		out := &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -1024,6 +1065,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				// [DONE]，让程序化客户端可感知并停止重试（F4）；标记供 handler 事后
 				// 写风控/邮件。
 				MarkOpsCyberPolicy(c, CyberPolicyMark{
+					ResultSource:   source,
 					Code:           code,
 					Message:        msg,
 					Body:           truncateString(string(payloadBytes), 4096),
@@ -1055,10 +1097,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 			}
 			if !clientOutputStarted && shouldFailover {
-				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payloadBytes, message, upstreamModel, resp.Header)
 				return true
 			}
-			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+			s.handleOpenAIStreamTerminalAccountSideEffectsForSource(ctx, source, account, payloadBytes, message, resp.Header, upstreamModel)
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），

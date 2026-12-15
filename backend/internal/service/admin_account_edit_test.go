@@ -257,36 +257,50 @@ func TestAdminAccountOwnerFactsUseOriginalCredentialInput(t *testing.T) {
 
 func TestReauthorizationRuntimeClearKeepsNewResultGeneration(t *testing.T) {
 	account := adminEditOAuthAccount()
+	source := &OpenAIResultSource{Selected: account, Credential: account}
 	gateway := &OpenAIGatewayService{}
 	until := time.Now().Add(time.Hour)
+	gateway.BlockOpenAIResultScheduling(source, account, until, "old", OpenAIResultMatchOwnerFact)
 	gateway.BlockAccountScheduling(account, until, "old")
 	clearOld := gateway.PrepareAccountReauthorizationSchedulingClear(account)
+	gateway.BlockOpenAIResultScheduling(source, account, until, "new", OpenAIResultMatchOwnerFact)
 	gateway.BlockAccountScheduling(account, until, "new")
 	clearOld()
+	require.True(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
 	require.True(t, gateway.isOpenAIAccountRuntimeBlocked(account))
 	clearCurrent := gateway.PrepareAccountReauthorizationSchedulingClear(account)
 	clearCurrent()
+	require.False(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
 	require.False(t, gateway.isOpenAIAccountRuntimeBlocked(account))
 }
 
 func TestReauthorizationRuntimeClearObservesRetryWindowSeparately(t *testing.T) {
 	account := adminEditOAuthAccount()
-	t.Run("legacy clears old window without block", func(t *testing.T) {
-		gateway := &OpenAIGatewayService{}
-		require.True(t, gateway.openAIOAuth429RetryWindowActive(account))
-		clear := gateway.PrepareAccountReauthorizationSchedulingClear(account)
-		clear()
-		require.True(t, gateway.openAIOAuth429RetryDeadline(account).IsZero())
-	})
-	t.Run("legacy preserves window started after snapshot", func(t *testing.T) {
-		gateway := &OpenAIGatewayService{}
-		until := time.Now().Add(time.Hour)
-		gateway.BlockAccountScheduling(account, until, "old block")
-		clear := gateway.PrepareAccountReauthorizationSchedulingClear(account)
-		require.True(t, gateway.openAIOAuth429RetryWindowActive(account))
-		deadline := gateway.openAIOAuth429RetryDeadline(account)
-		clear()
-		require.Equal(t, deadline, gateway.openAIOAuth429RetryDeadline(account))
-		require.False(t, gateway.isOpenAIAccountRuntimeBlocked(account), "the unchanged old block is still cleared")
-	})
+	source := &OpenAIResultSource{Selected: account, Credential: account}
+	for _, path := range []struct {
+		name   string
+		source *OpenAIResultSource
+	}{
+		{name: "legacy"},
+		{name: "scoped", source: source},
+	} {
+		t.Run(path.name+" clears old window without block", func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			require.True(t, gateway.openAIOAuth429RetryWindowActiveForSource(path.source, account))
+			clear := gateway.PrepareAccountReauthorizationSchedulingClear(account)
+			clear()
+			require.True(t, gateway.openAIOAuth429RetryDeadlineForSource(path.source, account).IsZero())
+		})
+		t.Run(path.name+" preserves window started after snapshot", func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			until := time.Now().Add(time.Hour)
+			gateway.BlockOpenAIResultScheduling(path.source, account, until, "old block", OpenAIResultMatchOwnerFact)
+			clear := gateway.PrepareAccountReauthorizationSchedulingClear(account)
+			require.True(t, gateway.openAIOAuth429RetryWindowActiveForSource(path.source, account))
+			deadline := gateway.openAIOAuth429RetryDeadlineForSource(path.source, account)
+			clear()
+			require.Equal(t, deadline, gateway.openAIOAuth429RetryDeadlineForSource(path.source, account))
+			require.False(t, gateway.isOpenAIResultRuntimeBlocked(path.source, account), "the unchanged old block is still cleared")
+		})
+	}
 }

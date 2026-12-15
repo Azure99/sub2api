@@ -3,17 +3,150 @@ package service
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"reflect"
 	"strings"
+	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // OpenAIResultSource binds a selected local row to the credentials actually
 // returned by the token provider for an upstream attempt.
 type OpenAIResultSource struct {
-	Selected   *Account
-	Credential *Account
+	Selected                  *Account
+	Credential                *Account
+	RequireCurrentAccessToken bool
 }
 
+type OpenAIResultWrite struct {
+	Matched bool
+}
+
+// OpenAIResultMatchPolicy distinguishes owner facts from authentication effects.
+// Unknown owners still use the complete tuple for owner facts.
+type OpenAIResultMatchPolicy uint8
+
+const (
+	OpenAIResultMatchAccessToken OpenAIResultMatchPolicy = iota
+	OpenAIResultMatchOwnerFact
+)
+
+type OpenAIResultRepository interface {
+	SetOpenAIResult401(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		diagnosis OpenAI401Diagnosis,
+	) (OpenAI401Effect, error)
+	SetOpenAIResultError(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		reason string,
+		policy OpenAIResultMatchPolicy,
+	) (OpenAIResultWrite, error)
+	SetOpenAIResultPenaltyCooldown(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		until time.Time,
+		reason string,
+	) (OpenAIResultWrite, error)
+	SetOpenAIResultOverloaded(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		until time.Time,
+	) (OpenAIResultWrite, error)
+	SetOpenAIResultModelRateLimit(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		scope string,
+		resetAt time.Time,
+		reason string,
+	) (OpenAIResultWrite, error)
+	UpdateOpenAIResultUsage(
+		ctx context.Context,
+		source *OpenAIResultSource,
+		updates map[string]any,
+	) (OpenAIResultWrite, error)
+}
+
+func mustOpenAIResultRepository(repository AccountRepository) OpenAIResultRepository {
+	resultRepository, supportsSourceWrites := repository.(OpenAIResultRepository)
+	if !supportsSourceWrites {
+		panic("account repository does not support OpenAI result source writes")
+	}
+	return resultRepository
+}
+
+type OpenAIDeviceSchedulingThresholdRepository interface {
+	ApplyOpenAIDeviceSchedulingThreshold(
+		ctx context.Context,
+		accountID int64,
+		parentID *int64,
+		thresholds map[string]int,
+	) (*OpenAIResultSource, bool, error)
+}
+
+// Credential-specific 403 effects belong to the actual bearer while retaining
+// the selected row as the target of the existing penalty policy.
+func openAIResultSourceForError(source *OpenAIResultSource, statusCode int, body []byte) *OpenAIResultSource {
+	if source == nil || source.RequireCurrentAccessToken {
+		return source
+	}
+	if statusCode != http.StatusForbidden || !openAIStreamCredentialAuthFailure(body) {
+		return source
+	}
+	authenticationSource := *source
+	authenticationSource.RequireCurrentAccessToken = true
+	return &authenticationSource
+}
+
+func matchOpenAIResultRoute(expected, current *Account) bool {
+	if current.ID != expected.ID || current.Platform != expected.Platform || current.Type != expected.Type {
+		return false
+	}
+	if current.GetCodexFingerprintMode() != expected.GetCodexFingerprintMode() {
+		return false
+	}
+	if current.IsOpenAIAgentIdentity() != expected.IsOpenAIAgentIdentity() {
+		return false
+	}
+	if current.IsOpenAIPersonalAccessToken() != expected.IsOpenAIPersonalAccessToken() {
+		return false
+	}
+	return reflect.DeepEqual(current.ProxyID, expected.ProxyID)
+}
+
+// MatchOpenAIResultSource compares both rows while the repository holds their
+// locks. Authentication effects use the actual AT; owner facts can survive a
+// normal rotation of an already confirmed owner.
+func MatchOpenAIResultSource(expected *OpenAIResultSource, selected, credential *Account, policy OpenAIResultMatchPolicy) bool {
+	if !matchOpenAIResultRoute(expected.Selected, selected) {
+		return false
+	}
+	if !reflect.DeepEqual(selected.ParentAccountID, expected.Selected.ParentAccountID) {
+		return false
+	}
+	if !matchOpenAIResultRoute(expected.Credential, credential) || credential.IsShadow() {
+		return false
+	}
+	if selected.IsShadow() {
+		if selected.ParentAccountID == nil || *selected.ParentAccountID != credential.ID {
+			return false
+		}
+	} else if selected.ID != credential.ID {
+		return false
+	}
+	if policy == OpenAIResultMatchOwnerFact && !expected.RequireCurrentAccessToken {
+		return matchOpenAIResultOwnerFact(expected.Credential, credential)
+	}
+	if expected.Credential.GetOpenAIAccessToken() != credential.GetOpenAIAccessToken() {
+		return false
+	}
+	return sameOpenAIRefreshOwnerAndProxy(expected.Credential, credential)
+}
+
+// Legacy accounts may persist only the organization ID used by quota calls.
 func openAIQuotaWorkspaceID(account *Account) string {
 	if workspace := strings.TrimSpace(account.GetCredential("chatgpt_account_id")); workspace != "" {
 		return workspace
@@ -74,4 +207,120 @@ func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selecte
 		Credential: snapshotOAuthRefreshAccount(actual),
 	}
 	return token, source, nil
+}
+
+type OpenAI401Diagnosis struct {
+	PermanentReason      string
+	MissingRefreshReason string
+	CooldownReason       string
+	Until                time.Time
+}
+
+type OpenAI401Effect struct {
+	OpenAIResultWrite
+	Permanent  bool
+	Invalidate bool
+	Reason     string
+	Until      time.Time
+}
+
+func (diagnosis OpenAI401Diagnosis) Resolve(credential *Account) OpenAI401Effect {
+	if diagnosis.PermanentReason != "" {
+		return OpenAI401Effect{
+			Permanent: true,
+			Reason:    diagnosis.PermanentReason,
+		}
+	}
+	if strings.TrimSpace(credential.GetOpenAIRefreshToken()) == "" {
+		return OpenAI401Effect{
+			Permanent:  true,
+			Invalidate: true,
+			Reason:     diagnosis.MissingRefreshReason,
+		}
+	}
+	return OpenAI401Effect{
+		Invalidate: true,
+		Reason:     diagnosis.CooldownReason,
+		Until:      diagnosis.Until,
+	}
+}
+
+func classifyOpenAIOAuth401(body []byte, upstreamMessage string, until time.Time) OpenAI401Diagnosis {
+	diagnosis := OpenAI401Diagnosis{Until: until}
+	code := extractUpstreamErrorCode(body)
+	if code == "token_invalidated" || code == "token_revoked" {
+		diagnosis.PermanentReason = "Token revoked (401): account authentication permanently revoked"
+		if upstreamMessage != "" {
+			diagnosis.PermanentReason = "Token revoked (401): " + upstreamMessage
+		}
+		return diagnosis
+	}
+	if gjson.GetBytes(body, "detail").String() == "Unauthorized" {
+		diagnosis.PermanentReason = "Unauthorized (401): account authentication failed permanently"
+		if upstreamMessage != "" {
+			diagnosis.PermanentReason = "Unauthorized (401): " + upstreamMessage
+		}
+		return diagnosis
+	}
+	diagnosis.MissingRefreshReason = "Authentication failed (401): refresh_token missing, cannot recover"
+	diagnosis.CooldownReason = "Authentication failed (401): invalid or expired credentials"
+	if upstreamMessage != "" {
+		diagnosis.MissingRefreshReason = "OAuth 401 (no refresh_token): " + upstreamMessage
+		diagnosis.CooldownReason = "OAuth 401: " + upstreamMessage
+	}
+	return diagnosis
+}
+
+func (s *RateLimitService) handleOpenAIOAuth401(ctx context.Context, source *OpenAIResultSource, account *Account, body []byte, upstreamMessage string) bool {
+	minutes := s.cfg.RateLimit.OAuth401CooldownMinutes
+	if minutes <= 0 {
+		minutes = 10
+	}
+	until := time.Now().Add(time.Duration(minutes) * time.Minute)
+	diagnosis := classifyOpenAIOAuth401(body, upstreamMessage, until)
+	decision := diagnosis.Resolve(account)
+	if source != nil {
+		effect, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResult401(ctx, source, diagnosis)
+		if err != nil {
+			slog.Warn("openai_result_401_write_failed", "account_id", account.ID, "error", err)
+			return false
+		}
+		if !effect.Matched {
+			return false
+		}
+		decision = effect
+		if decision.Permanent {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, time.Time{}, "auth_error", OpenAIResultMatchAccessToken)
+		} else {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "oauth_401", OpenAIResultMatchAccessToken)
+		}
+		if decision.Invalidate && s.tokenCacheInvalidator != nil {
+			invalidator, ok := s.tokenCacheInvalidator.(interface {
+				InvalidateOpenAITokenIfCurrent(context.Context, *Account) error
+			})
+			if !ok {
+				err = fmt.Errorf("OpenAI result token invalidator requires compare-and-delete support")
+			} else {
+				err = invalidator.InvalidateOpenAITokenIfCurrent(ctx, account)
+			}
+			if err != nil {
+				slog.Warn("oauth_401_invalidate_cache_failed", "account_id", account.ID, "error", err)
+			}
+		}
+		return true
+	}
+	if decision.Invalidate && s.tokenCacheInvalidator != nil {
+		if err := s.tokenCacheInvalidator.InvalidateToken(ctx, account); err != nil {
+			slog.Warn("oauth_401_invalidate_cache_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	if decision.Permanent {
+		s.handleAuthError(ctx, account, decision.Reason)
+	} else {
+		s.notifyAccountSchedulingBlocked(account, until, "oauth_401")
+		if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, decision.Reason); err != nil {
+			slog.Warn("oauth_401_set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	return true
 }

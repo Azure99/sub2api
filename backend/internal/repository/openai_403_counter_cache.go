@@ -31,7 +31,11 @@ func NewOpenAI403CounterCache(rdb *redis.Client) service.OpenAI403CounterCache {
 }
 
 func (c *openAI403CounterCache) IncrementOpenAI403Count(ctx context.Context, accountID int64, windowMinutes int) (int64, error) {
-	key := fmt.Sprintf("%s%d", openAI403CounterPrefix, accountID)
+	return c.IncrementOpenAI403CountForScope(ctx, accountID, "", windowMinutes)
+}
+
+func (c *openAI403CounterCache) IncrementOpenAI403CountForScope(ctx context.Context, accountID int64, scope string, windowMinutes int) (int64, error) {
+	key := openAIResultCacheKey(openAI403CounterPrefix, accountID, scope)
 
 	ttlSeconds := windowMinutes * 60
 	if ttlSeconds < 60 {
@@ -46,6 +50,10 @@ func (c *openAI403CounterCache) IncrementOpenAI403Count(ctx context.Context, acc
 }
 
 func (c *openAI403CounterCache) ResetOpenAI403Count(ctx context.Context, accountID int64) error {
-	key := fmt.Sprintf("%s%d", openAI403CounterPrefix, accountID)
+	return c.ResetOpenAI403CountForScope(ctx, accountID, "")
+}
+
+func (c *openAI403CounterCache) ResetOpenAI403CountForScope(ctx context.Context, accountID int64, scope string) error {
+	key := openAIResultCacheKey(openAI403CounterPrefix, accountID, scope)
 	return c.rdb.Del(ctx, key).Err()
 }

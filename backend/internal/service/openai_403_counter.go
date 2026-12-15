@@ -9,3 +9,18 @@ type OpenAI403CounterCache interface {
 	// ResetOpenAI403Count 成功后清零计数器。
 	ResetOpenAI403Count(ctx context.Context, accountID int64) error
 }
+
+// OpenAIResult403CounterCache isolates device request counters by their sent source.
+type OpenAIResult403CounterCache interface {
+	IncrementOpenAI403CountForScope(
+		ctx context.Context,
+		accountID int64,
+		scope string,
+		windowMinutes int,
+	) (int64, error)
+	ResetOpenAI403CountForScope(
+		ctx context.Context,
+		accountID int64,
+		scope string,
+	) error
+}

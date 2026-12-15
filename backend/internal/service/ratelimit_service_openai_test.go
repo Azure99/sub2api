@@ -13,8 +13,6 @@ import (
 )
 
 func TestCalculateOpenAI429ResetTime_7dExhausted(t *testing.T) {
-	svc := &RateLimitService{}
-
 	// Simulate headers when 7d limit is exhausted (100% used)
 	// Primary = 7d (10080 minutes), Secondary = 5h (300 minutes)
 	headers := http.Header{}
@@ -26,7 +24,7 @@ func TestCalculateOpenAI429ResetTime_7dExhausted(t *testing.T) {
 	headers.Set("x-codex-secondary-window-minutes", "300")        // 5 hours
 
 	before := time.Now()
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 	after := time.Now()
 
 	if resetAt == nil {
@@ -44,8 +42,6 @@ func TestCalculateOpenAI429ResetTime_7dExhausted(t *testing.T) {
 }
 
 func TestCalculateOpenAI429ResetTime_5hExhausted(t *testing.T) {
-	svc := &RateLimitService{}
-
 	// Simulate headers when 5h limit is exhausted (100% used)
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "50")
@@ -56,7 +52,7 @@ func TestCalculateOpenAI429ResetTime_5hExhausted(t *testing.T) {
 	headers.Set("x-codex-secondary-window-minutes", "300")       // 5 hours
 
 	before := time.Now()
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 	after := time.Now()
 
 	if resetAt == nil {
@@ -74,8 +70,6 @@ func TestCalculateOpenAI429ResetTime_5hExhausted(t *testing.T) {
 }
 
 func TestCalculateOpenAI429ResetTime_NeitherExhausted_ReturnsNil(t *testing.T) {
-	svc := &RateLimitService{}
-
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "80")
 	headers.Set("x-codex-primary-reset-after-seconds", "100000")
@@ -84,17 +78,15 @@ func TestCalculateOpenAI429ResetTime_NeitherExhausted_ReturnsNil(t *testing.T) {
 	headers.Set("x-codex-secondary-reset-after-seconds", "5000")
 	headers.Set("x-codex-secondary-window-minutes", "300")
 
-	require.Nil(t, svc.calculateOpenAI429ResetTime(headers))
+	require.Nil(t, calculateOpenAI429ResetTimeAt(headers, time.Now()))
 }
 
 func TestCalculateOpenAI429ResetTime_NoCodexHeaders(t *testing.T) {
-	svc := &RateLimitService{}
-
 	// No codex headers at all
 	headers := http.Header{}
 	headers.Set("content-type", "application/json")
 
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 
 	if resetAt != nil {
 		t.Errorf("expected nil resetAt when no codex headers, got %v", resetAt)
@@ -145,8 +137,6 @@ func TestParseOpenAIRateLimitResetTime_DoesNotParseUnknownErrorMessage(t *testin
 }
 
 func TestCalculateOpenAI429ResetTime_ReversedWindowOrder(t *testing.T) {
-	svc := &RateLimitService{}
-
 	// Test when OpenAI sends primary as 5h and secondary as 7d (reversed)
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "100")         // This is 5h
@@ -157,7 +147,7 @@ func TestCalculateOpenAI429ResetTime_ReversedWindowOrder(t *testing.T) {
 	headers.Set("x-codex-secondary-window-minutes", "10080") // 7 days - larger!
 
 	before := time.Now()
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 	after := time.Now()
 
 	if resetAt == nil {
@@ -211,7 +201,7 @@ func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 	headers.Set("x-codex-secondary-reset-after-seconds", "18000")
 	headers.Set("x-codex-secondary-window-minutes", "300")
 
-	svc.handle429(context.Background(), account, headers, nil)
+	svc.handle429ForSource(context.Background(), nil, account, headers, nil)
 
 	if repo.rateLimitedID != account.ID {
 		t.Fatalf("rateLimitedID = %d, want %d", repo.rateLimitedID, account.ID)
@@ -238,7 +228,7 @@ func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
 	}
 	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
 
-	svc.handle429(context.Background(), account, http.Header{}, body)
+	svc.handle429ForSource(context.Background(), nil, account, http.Header{}, body)
 
 	require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
 	require.Equal(t, "free", repo.bulkUpdatedPayload.Credentials["plan_type"])
@@ -269,7 +259,7 @@ func TestHandle429_SkipsSparkShadow(t *testing.T) {
 		QuotaDimension:  QuotaDimensionSpark,
 	}
 
-	shadowSvc.handle429(context.Background(), shadow, headers, nil)
+	shadowSvc.handle429ForSource(context.Background(), nil, shadow, headers, nil)
 
 	require.Zero(t, shadowRepo.rateLimitedID, "spark shadow must not be SetRateLimited from /responses global 429")
 	require.Empty(t, shadowRepo.updatedExtra, "spark shadow must not get a codex snapshot from /responses 429")
@@ -279,7 +269,7 @@ func TestHandle429_SkipsSparkShadow(t *testing.T) {
 	normalSvc := NewRateLimitService(normalRepo, nil, nil, nil, nil)
 	normal := &Account{ID: 902, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 
-	normalSvc.handle429(context.Background(), normal, headers, nil)
+	normalSvc.handle429ForSource(context.Background(), nil, normal, headers, nil)
 
 	require.Equal(t, normal.ID, normalRepo.rateLimitedID, "normal OpenAI OAuth account should still be rate limited")
 }
@@ -470,15 +460,13 @@ func TestHandle429_AnthropicPlatformUnaffected(t *testing.T) {
 	// Verify that Anthropic platform accounts still use the original logic
 	// This test ensures we don't break existing Claude account rate limiting
 
-	svc := &RateLimitService{}
-
 	// Simulate Anthropic 429 headers
 	headers := http.Header{}
 	headers.Set("anthropic-ratelimit-unified-reset", "1737820800") // A future Unix timestamp
 
-	// For Anthropic platform, calculateOpenAI429ResetTime should return nil
+	// For Anthropic platform, calculateOpenAI429ResetTimeAt should return nil
 	// because it only handles OpenAI platform
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 
 	// Should return nil since there are no x-codex-* headers
 	if resetAt != nil {
@@ -493,8 +481,6 @@ func TestCalculateOpenAI429ResetTime_UserProvidedScenario(t *testing.T) {
 	// codex_5h_used_percent: 3
 	// codex_5h_reset_after_seconds: 17369 (约4.8小时后重置)
 
-	svc := &RateLimitService{}
-
 	// Simulate headers matching user's data
 	// Note: We need to map the canonical 5h/7d back to primary/secondary
 	// Based on typical OpenAI behavior: primary=7d (larger window), secondary=5h (smaller window)
@@ -507,7 +493,7 @@ func TestCalculateOpenAI429ResetTime_UserProvidedScenario(t *testing.T) {
 	headers.Set("x-codex-secondary-window-minutes", "300") // 5 hours = 300 minutes
 
 	before := time.Now()
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 	after := time.Now()
 
 	if resetAt == nil {
@@ -539,13 +525,11 @@ func TestCalculateOpenAI429ResetTime_5MinFallbackWhenNoReset(t *testing.T) {
 	// Test that we return nil when there's used_percent but no reset_after_seconds
 	// This should cause the caller to use the default 5-minute fallback
 
-	svc := &RateLimitService{}
-
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "100")
 	// No reset_after_seconds!
 
-	resetAt := svc.calculateOpenAI429ResetTime(headers)
+	resetAt := calculateOpenAI429ResetTimeAt(headers, time.Now())
 
 	// Should return nil since there's no reset time available
 	if resetAt != nil {

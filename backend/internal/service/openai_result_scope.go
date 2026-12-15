@@ -4,7 +4,44 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 )
+
+// OpenAIResultScope binds cached effects to the same route and owner policy as SQL writes.
+// A nil source retains the existing account-ID-only cache key.
+func OpenAIResultScope(source *OpenAIResultSource) string {
+	if source == nil {
+		return ""
+	}
+	if source.RequireCurrentAccessToken {
+		return openAIResultAccessTokenScope(source)
+	}
+	return openAIResultScope(source, openAIResultOwnerScope(source.Credential))
+}
+
+// OpenAIResultCredentialScope binds authentication effects to the actual sent AT.
+func OpenAIResultCredentialScope(source *OpenAIResultSource) string {
+	if source == nil {
+		return ""
+	}
+	credential := source.Credential
+	target := &OpenAIResultSource{
+		Selected:   credential,
+		Credential: credential,
+	}
+	return openAIResultAccessTokenScope(target)
+}
+
+// Unlike the 401 credential scope, this retains the selected row as the target.
+func openAIResultAccessTokenScope(source *OpenAIResultSource) string {
+	credential := source.Credential
+	return openAIResultScope(source, []string{
+		credential.GetOpenAIAccessToken(),
+		credential.GetChatGPTAccountID(),
+		confirmedOpenAIRefreshUser(credential),
+		openAIQuotaWorkspaceID(credential),
+	})
+}
 
 func openAIResultScope(source *OpenAIResultSource, credentialScope []string) string {
 	route := func(account *Account) []any {
@@ -26,6 +63,13 @@ func openAIResultScope(source *OpenAIResultSource, credentialScope []string) str
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+func openAIResultOwnerScope(account *Account) []string {
+	if strings.TrimSpace(account.GetChatGPTAccountID()) != "" && confirmedOpenAIRefreshUser(account) != "" {
+		return []string{account.GetChatGPTAccountID(), confirmedOpenAIRefreshUser(account)}
+	}
+	return openAIResultAuthenticationTupleScope(account)
 }
 
 // Preserve the existing ordered JSON fields and raw workspace suffix used by

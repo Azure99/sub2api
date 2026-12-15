@@ -260,6 +260,8 @@ func TestAdminAccountReauthorizationStoresOneOwnerAndRetainsConfiguration(t *tes
 	cooldown := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
 	require.NoError(t, repo.SetRateLimited(ctx, account.ID, cooldown))
 	require.NoError(t, repo.SetTempUnschedulable(ctx, account.ID, cooldown, "old failure"))
+	oldAuthorization, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
 	input := &service.UpdateAccountInput{
 		Type:                  service.AccountTypeOAuth,
 		CredentialsUpdateMode: service.AccountCredentialsOAuthReauthorization,
@@ -285,6 +287,11 @@ func TestAdminAccountReauthorizationStoresOneOwnerAndRetainsConfiguration(t *tes
 	require.False(t, stored.IsPrivacySet())
 	require.Equal(t, true, stored.Extra["auto_reset_credit_enabled"])
 	require.EqualValues(t, 40, stored.Extra["base_rpm"])
+	lateResult, err := repo.UpdateOpenAIResultUsage(ctx,
+		&service.OpenAIResultSource{Selected: oldAuthorization, Credential: oldAuthorization},
+		map[string]any{"privacy_mode": service.PrivacyModeTrainingOff})
+	require.NoError(t, err)
+	require.False(t, lateResult.Matched, "old-owner results cannot recreate privacy after replacement")
 
 	// The same locked write can register a fresh result belonging to its new authorization.
 	input.Credentials = map[string]any{
@@ -466,6 +473,7 @@ func TestAdminAccountCRSRawAuthorizationUsesLockedCurrentRefresh(t *testing.T) {
 	require.Equal(t, "fresh@example.invalid", stored.Extra["email"])
 	require.True(t, stored.IsPrivacySet())
 	require.Contains(t, stored.Credentials, "model_mapping")
+	oldSource := &service.OpenAIResultSource{Selected: stored, Credential: stored}
 	rawUpdate = &service.CRSOpenAIAccountUpdate{
 		Credentials: map[string]any{"access_token": "unconfirmed-replacement"},
 		Extra: map[string]any{
@@ -483,4 +491,7 @@ func TestAdminAccountCRSRawAuthorizationUsesLockedCurrentRefresh(t *testing.T) {
 	for _, key := range []string{"refresh_token", "id_token", "chatgpt_account_id", "chatgpt_user_id"} {
 		require.NotContains(t, stored.Credentials, key)
 	}
+	lateResult, err := repo.UpdateOpenAIResultUsage(ctx, oldSource, map[string]any{"privacy_mode": service.PrivacyModeTrainingOff})
+	require.NoError(t, err)
+	require.False(t, lateResult.Matched)
 }

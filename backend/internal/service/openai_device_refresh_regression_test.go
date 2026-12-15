@@ -103,13 +103,13 @@ func TestOrdinaryOpenAIRefreshClearPreservesInFlight429RetryWindow(t *testing.T)
 	gateway.BlockAccountScheduling(account, until, "original refresh cooldown")
 	clearObserved := gateway.PrepareOpenAIRefreshSchedulingClear(account)
 
-	gateway.markOpenAIOAuth429RateLimited(context.Background(), account, http.Header{}, nil)
-	originalDeadline := gateway.openAIOAuth429RetryDeadline(account)
+	gateway.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, account, http.Header{}, nil)
+	originalDeadline := gateway.openAIOAuth429RetryDeadlineForSource(nil, account)
 	require.True(t, originalDeadline.After(time.Now()))
 	clearObserved()
 
 	require.True(t, gateway.ShouldRetryOpenAIOAuth429(account, http.Header{}, nil))
-	require.Equal(t, originalDeadline, gateway.openAIOAuth429RetryDeadline(account), "clearing the earlier refresh cooldown cannot reset this 429 window")
+	require.Equal(t, originalDeadline, gateway.openAIOAuth429RetryDeadlineForSource(nil, account), "clearing the earlier refresh cooldown cannot reset this 429 window")
 }
 
 func TestOrdinaryOpenAIRefreshPreparePreservesRetryBesideExpiredLegacyBlock(t *testing.T) {
@@ -121,13 +121,13 @@ func TestOrdinaryOpenAIRefreshPreparePreservesRetryBesideExpiredLegacyBlock(t *t
 		account.TempUnschedulableUntil = &persistedUntil
 		gateway.BlockAccountScheduling(account, time.Now().Add(time.Second), "earlier short cooldown")
 		time.Sleep(2 * time.Second)
-		gateway.markOpenAIOAuth429RateLimited(context.Background(), account, http.Header{}, nil)
-		originalDeadline := gateway.openAIOAuth429RetryDeadline(account)
+		gateway.markOpenAIOAuth429RateLimitedForSource(context.Background(), nil, account, http.Header{}, nil)
+		originalDeadline := gateway.openAIOAuth429RetryDeadlineForSource(nil, account)
 		require.True(t, originalDeadline.After(time.Now()))
 
 		_ = gateway.PrepareOpenAIRefreshSchedulingClear(account)
 
-		require.Equal(t, originalDeadline, gateway.openAIOAuth429RetryDeadline(account), "observation before an unmatched SQL write must not consume the new 429 window")
+		require.Equal(t, originalDeadline, gateway.openAIOAuth429RetryDeadlineForSource(nil, account), "observation before an unmatched SQL write must not consume the new 429 window")
 	})
 }
 
