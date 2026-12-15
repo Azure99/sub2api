@@ -1836,7 +1836,7 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)
-	if clientVersion == "" {
+	if clientVersion == "" || account.GetCodexFingerprintMode() == codexFingerprintDevice {
 		clientVersion = CodexCanonicalClientVersion()
 	}
 
@@ -1894,7 +1894,7 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	}
 	headers.Set("Accept", "application/json")
 	overrideUA := ""
-	if !useAPIKeyUpstream {
+	if !useAPIKeyUpstream && account.GetCodexFingerprintMode() != codexFingerprintDevice {
 		overrideUA = credAccount.GetOpenAIUserAgent()
 	}
 	identity := resolveCodexOutboundIdentity(overrideUA)

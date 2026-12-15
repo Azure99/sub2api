@@ -115,7 +115,9 @@ func TestLatestCodexStableReleaseVersion(t *testing.T) {
 }
 
 func TestOpenAICodexVersionSyncWritesLatestStableVersion(t *testing.T) {
-	repo := newCodexVersionSyncSettingRepoStub(nil)
+	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+	})
 	github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{
 		{TagName: "rust-v0.145.0"},
 		{TagName: "rust-v0.146.0"},
@@ -129,7 +131,8 @@ func TestOpenAICodexVersionSyncWritesLatestStableVersion(t *testing.T) {
 // 只向前推进：上游偶发返回旧数据或重新发布历史 tag 时不把已同步版本降级。
 func TestOpenAICodexVersionSyncNeverMovesBackwards(t *testing.T) {
 	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
-		SettingKeyOpenAICodexClientVersionSynced: "0.146.0",
+		SettingKeyOpenAICodexClientVersionSynced:    "0.146.0",
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
 	})
 	github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{{TagName: "rust-v0.145.0"}}}
 
@@ -151,9 +154,8 @@ func TestOpenAICodexVersionSyncSkippedWhenDisabled(t *testing.T) {
 	require.Empty(t, repo.syncedWrites())
 }
 
-// 面板开关缺失或为空一律视为开启，与设置默认值一致。
-func TestOpenAICodexVersionSyncEnabledByDefault(t *testing.T) {
-	for _, value := range []string{"", "true"} {
+func TestOpenAICodexVersionSyncRequiresExplicitEnablement(t *testing.T) {
+	for _, value := range []string{"", "false", "true"} {
 		repo := newCodexVersionSyncSettingRepoStub(map[string]string{
 			SettingKeyOpenAICodexVersionAutoSyncEnabled: value,
 		})
@@ -161,14 +163,30 @@ func TestOpenAICodexVersionSyncEnabledByDefault(t *testing.T) {
 
 		newCodexVersionSyncService(repo, github).runOnce()
 
-		require.Equal(t, []string{"0.146.0"}, repo.syncedWrites(), "开关值 %q", value)
+		if value == "true" {
+			require.Equal(t, []string{"0.146.0"}, repo.syncedWrites())
+		} else {
+			require.Empty(t, repo.syncedWrites())
+			require.Zero(t, github.latestCalls)
+			require.Zero(t, github.calls)
+		}
+	}
+	for _, readError := range []error{nil, errors.New("synthetic settings read failure")} {
+		repo := newCodexVersionSyncSettingRepoStub(nil)
+		repo.getErr = readError
+		github := &codexVersionSyncGitHubStub{}
+		newCodexVersionSyncService(repo, github).runOnce()
+		require.Zero(t, github.latestCalls)
+		require.Zero(t, github.calls)
+		require.Empty(t, repo.syncedWrites())
 	}
 }
 
 // 抓取失败保持既有值，不清空、不降级。两条取数路径都失败才算真正拿不到。
 func TestOpenAICodexVersionSyncKeepsValueOnFetchError(t *testing.T) {
 	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
-		SettingKeyOpenAICodexClientVersionSynced: "0.146.0",
+		SettingKeyOpenAICodexClientVersionSynced:    "0.146.0",
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
 	})
 	github := &codexVersionSyncGitHubStub{
 		latestErr: errors.New("network down"),
@@ -188,7 +206,9 @@ func TestOpenAICodexVersionSyncKeepsValueOnFetchError(t *testing.T) {
 // 主路径 /releases/latest：该端点已排除 draft / prerelease，直接给出最新正式发布，
 // 因此不受该仓库预发布密度影响，也不必再去拉 ~10MB 的列表页。
 func TestOpenAICodexVersionSyncUsesLatestReleaseEndpoint(t *testing.T) {
-	repo := newCodexVersionSyncSettingRepoStub(nil)
+	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+	})
 	github := &codexVersionSyncGitHubStub{
 		latest: &GitHubRelease{TagName: "rust-v0.146.0"},
 		// 列表若被调用会给出不同答案，用于证明取值确实来自主路径。
@@ -221,7 +241,9 @@ func TestOpenAICodexVersionSyncFallsBackToReleaseList(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repo := newCodexVersionSyncSettingRepoStub(nil)
+			repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+				SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+			})
 			github := &codexVersionSyncGitHubStub{
 				latest:    tt.latest,
 				latestErr: tt.latestErr,
@@ -244,7 +266,9 @@ func TestOpenAICodexVersionSyncFallsBackToReleaseList(t *testing.T) {
 // 两条路径共用同一套过滤：主路径的单条 latest 同样要过前缀 / 版本号形态校验，
 // 不能因为「端点保证是正式发布」就直接采信 tag。
 func TestOpenAICodexVersionSyncLatestSharesFiltering(t *testing.T) {
-	repo := newCodexVersionSyncSettingRepoStub(nil)
+	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+	})
 	github := &codexVersionSyncGitHubStub{
 		// 仓库里确实存在 rust-vv0.99.0-alpha.8 / rust-vrust-v0.145.0-alpha.6 这类畸形 tag：
 		// 剥掉前缀后不是合法版本号，必须被拒绝而不是写成 v0.99.0。
@@ -335,7 +359,7 @@ func TestGetOpenAICodexCanonicalUserAgentBuildsFromVersion(t *testing.T) {
 	}}, nil)
 
 	require.Equal(t,
-		"codex_cli_rs/0.200.1"+codexCLIUserAgentSuffix,
+		"codex_cli_rs/0.200.1 (Ubuntu 24.4.0; x86_64) xterm-256color (codex_cli_rs; 0.200.1)",
 		svc.GetOpenAICodexCanonicalUserAgent(context.Background()),
 	)
 }
@@ -422,7 +446,8 @@ func (r *codexVersionSyncSettingRepoStub) Get(_ context.Context, key string) (*S
 // 放大成对 GitHub 的连续请求。
 func TestOpenAICodexVersionSyncInitialSkipsWhenRecentlySynced(t *testing.T) {
 	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
-		SettingKeyOpenAICodexClientVersionSynced: "0.146.0",
+		SettingKeyOpenAICodexClientVersionSynced:    "0.146.0",
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
 	})
 	repo.updatedAt = time.Now().Add(-time.Hour)
 	github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{{TagName: "rust-v0.147.0"}}}
@@ -436,7 +461,8 @@ func TestOpenAICodexVersionSyncInitialSkipsWhenRecentlySynced(t *testing.T) {
 func TestOpenAICodexVersionSyncInitialRunsWhenStaleOrMissing(t *testing.T) {
 	t.Run("同步值已过期", func(t *testing.T) {
 		repo := newCodexVersionSyncSettingRepoStub(map[string]string{
-			SettingKeyOpenAICodexClientVersionSynced: "0.146.0",
+			SettingKeyOpenAICodexClientVersionSynced:    "0.146.0",
+			SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
 		})
 		repo.updatedAt = time.Now().Add(-7 * time.Hour)
 		github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{{TagName: "rust-v0.147.0"}}}
@@ -449,7 +475,9 @@ func TestOpenAICodexVersionSyncInitialRunsWhenStaleOrMissing(t *testing.T) {
 
 	// 首次部署尚无同步值：必须立刻同步，不能被防抖挡住。
 	t.Run("尚无同步值", func(t *testing.T) {
-		repo := newCodexVersionSyncSettingRepoStub(nil)
+		repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+			SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+		})
 		repo.updatedAt = time.Now()
 		github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{{TagName: "rust-v0.146.0"}}}
 
@@ -471,7 +499,8 @@ func TestCodexVersionComparisonIsNumericNotLexical(t *testing.T) {
 	}))
 
 	repo := newCodexVersionSyncSettingRepoStub(map[string]string{
-		SettingKeyOpenAICodexClientVersionSynced: "0.146.0",
+		SettingKeyOpenAICodexClientVersionSynced:    "0.146.0",
+		SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
 	})
 	github := &codexVersionSyncGitHubStub{releases: []*GitHubRelease{{TagName: "rust-v0.99.0"}}}
 

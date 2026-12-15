@@ -180,6 +180,8 @@ Please read the following carefully before using this project:
 
 Sub2API is an AI API gateway platform designed to distribute and manage API quotas from AI product subscriptions. Users can access upstream AI services through platform-generated API Keys, while the platform handles authentication, billing, load balancing, and request forwarding.
 
+For ordinary HTTP setup, see the [Codex 0.177.4 HTTP configuration guide](docs/CODEX_DEVICE_HTTP.md).
+
 ## Features
 
 - **Multi-Account Management** - Support multiple upstream account types (OAuth, API Key)

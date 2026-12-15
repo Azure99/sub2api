@@ -699,17 +699,33 @@ func normalizedCodexClientMarkers(markers []string) map[string]struct{} {
 	return normalized
 }
 
-// GetCodexRestrictionPolicy 读取 codex_cli_only 全局加固策略（黑/白名单、最低版本、引擎指纹门）。
-// 仅在调用方已确认账号 codex_cli_only 开启时读取；进程内 atomic.Value 缓存（60s TTL）避免热路径访问 DB。
-// 任意键缺失/解析失败 → 安全默认：空名单、空版本、默认种子指纹信号。
+// GetCodexRestrictionPolicy reads the shared account restriction policy.
+// Successful minimum reads retain the existing 60s policy cache. If reading the
+// minimum fails, return the other loaded fields without caching this policy.
 func (s *SettingService) GetCodexRestrictionPolicy(ctx context.Context) CodexRestrictionPolicy {
+	policy, _ := s.getCodexRestrictionPolicy(ctx)
+	return policy
+}
+
+// GetCodexMinimumVersion uses the release baseline only when the minimum setting cannot be read.
+func (s *SettingService) GetCodexMinimumVersion(ctx context.Context) string {
+	policy, err := s.getCodexRestrictionPolicy(ctx)
+	if err != nil {
+		slog.Warn("failed to read Codex minimum version setting; using release baseline", "error", err, "minimum", codexCLIVersion)
+		return codexCLIVersion
+	}
+	return policy.MinCodexVersion
+}
+
+func (s *SettingService) getCodexRestrictionPolicy(ctx context.Context) (CodexRestrictionPolicy, error) {
 	if cached, ok := s.codexRestrictionPolicyCache.Load().(*cachedCodexRestrictionPolicy); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
-			return cached.value
+			return cached.value, nil
 		}
 	}
-	result, _, _ := s.codexRestrictionPolicySF.Do("codex_restriction_policy", func() (any, error) {
-		if cached, ok := s.codexRestrictionPolicyCache.Load().(*cachedCodexRestrictionPolicy); ok && cached != nil {
+	result, err, _ := s.codexRestrictionPolicySF.Do("codex_restriction_policy", func() (any, error) {
+		observedCache := s.codexRestrictionPolicyCache.Load()
+		if cached, ok := observedCache.(*cachedCodexRestrictionPolicy); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return cached.value, nil
 			}
@@ -718,8 +734,11 @@ func (s *SettingService) GetCodexRestrictionPolicy(ctx context.Context) CodexRes
 		defer cancel()
 
 		pol := CodexRestrictionPolicy{EngineFingerprintSignals: openai.DefaultEngineFingerprintSignals} // 安全默认：默认种子指纹信号
+		var minimumVersionError error
 		if v, err := s.settingRepo.GetValue(dbCtx, SettingKeyMinCodexVersion); err == nil {
 			pol.MinCodexVersion = strings.TrimSpace(v)
+		} else if !errors.Is(err, ErrSettingNotFound) {
+			minimumVersionError = err
 		}
 		if v, err := s.settingRepo.GetValue(dbCtx, SettingKeyMaxCodexVersion); err == nil {
 			pol.MaxCodexVersion = strings.TrimSpace(v)
@@ -731,16 +750,18 @@ func (s *SettingService) GetCodexRestrictionPolicy(ctx context.Context) CodexRes
 		pol.Whitelist = s.loadCodexClientEntries(dbCtx, SettingKeyCodexCLIOnlyWhitelist)
 		pol.Blacklist = s.loadCodexClientEntries(dbCtx, SettingKeyCodexCLIOnlyBlacklist)
 
-		s.codexRestrictionPolicyCache.Store(&cachedCodexRestrictionPolicy{
-			value:     pol,
-			expiresAt: time.Now().Add(codexRestrictionPolicyCacheTTL).UnixNano(),
-		})
-		return pol, nil
+		if minimumVersionError == nil {
+			s.codexRestrictionPolicyCache.CompareAndSwap(observedCache, &cachedCodexRestrictionPolicy{
+				value:     pol,
+				expiresAt: time.Now().Add(codexRestrictionPolicyCacheTTL).UnixNano(),
+			})
+		}
+		return pol, minimumVersionError
 	})
 	if pol, ok := result.(CodexRestrictionPolicy); ok {
-		return pol
+		return pol, err
 	}
-	return CodexRestrictionPolicy{EngineFingerprintSignals: openai.DefaultEngineFingerprintSignals}
+	return CodexRestrictionPolicy{EngineFingerprintSignals: openai.DefaultEngineFingerprintSignals}, err
 }
 
 // loadCodexClientEntries 读取并解析 []openai.AllowedClientEntry JSON 设置；缺失/空/非法 → nil（安全忽略）。

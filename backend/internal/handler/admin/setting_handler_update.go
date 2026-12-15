@@ -1473,15 +1473,23 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 
 	// codex_cli_only 加固：最低/最高 Codex 版本（空=禁用，或合法 semver；max>=min）
-	if req.MinCodexVersion != "" && !semverPattern.MatchString(req.MinCodexVersion) {
+	minCodexVersion := strings.TrimSpace(req.MinCodexVersion)
+	maxCodexVersion := strings.TrimSpace(req.MaxCodexVersion)
+	if _, sent := sentFields["min_codex_version"]; !sent {
+		minCodexVersion = strings.TrimSpace(previousSettings.MinCodexVersion)
+	}
+	if _, sent := sentFields["max_codex_version"]; !sent {
+		maxCodexVersion = strings.TrimSpace(previousSettings.MaxCodexVersion)
+	}
+	if minCodexVersion != "" && !semverPattern.MatchString(minCodexVersion) {
 		response.Error(c, http.StatusBadRequest, "min_codex_version must be empty or a valid semver (e.g. 0.141.0)")
 		return
 	}
-	if req.MaxCodexVersion != "" && !semverPattern.MatchString(req.MaxCodexVersion) {
+	if maxCodexVersion != "" && !semverPattern.MatchString(maxCodexVersion) {
 		response.Error(c, http.StatusBadRequest, "max_codex_version must be empty or a valid semver (e.g. 0.200.0)")
 		return
 	}
-	if req.MinCodexVersion != "" && req.MaxCodexVersion != "" && service.CompareVersions(req.MaxCodexVersion, req.MinCodexVersion) < 0 {
+	if minCodexVersion != "" && maxCodexVersion != "" && service.CompareVersions(maxCodexVersion, minCodexVersion) < 0 {
 		response.Error(c, http.StatusBadRequest, "max_codex_version must be greater than or equal to min_codex_version")
 		return
 	}
@@ -1805,8 +1813,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.ClaudeCodeVersionAutoSyncEnabled
 		}(),
-		MinCodexVersion:       strings.TrimSpace(req.MinCodexVersion),
-		MaxCodexVersion:       strings.TrimSpace(req.MaxCodexVersion),
+		MinCodexVersion:       minCodexVersion,
+		MaxCodexVersion:       maxCodexVersion,
 		CodexCLIOnlyBlacklist: strings.TrimSpace(req.CodexCLIOnlyBlacklist),
 		CodexCLIOnlyWhitelist: strings.TrimSpace(req.CodexCLIOnlyWhitelist),
 		CodexCLIOnlyAllowAppServerClients: func() bool {

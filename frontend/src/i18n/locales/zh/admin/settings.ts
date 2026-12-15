@@ -594,7 +594,7 @@ export default {
         codexHardeningTitle: 'Codex 设置',
         codexClientRestrictionTitle: 'Codex 客户端限制',
         codexHardeningDesc:
-          '仅对已开启「仅允许 Codex 官方客户端」的 OpenAI OAuth 账号生效（全局）。在 User-Agent/Originator 之外，用版本区间、引擎指纹门与黑/白名单巩固判定。',
+          '最低版本会在 OpenAI/Composite 分组入口、选号前对识别到的官方 Codex 客户端独立检查，不受账号「仅允许 Codex 官方客户端」开关影响。最高版本、引擎指纹门与黑/白名单仍按原规则用于开启该开关的 OpenAI OAuth 账号。',
         minCodexVersion: '最低 Codex 版本',
         minCodexVersionPlaceholder: '例如 0.142.0',
         maxCodexVersion: '最高 Codex 版本',
