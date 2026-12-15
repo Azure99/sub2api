@@ -26,6 +26,7 @@ import (
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -128,7 +129,16 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.Create(ctx, account)
+		if err := scoped.Create(ctx, account); err != nil {
+			return err
+		}
+		// Scoped services own their final snapshot publication.
+		if adminaccess.RestrictedFromContext(ctx) == nil {
+			service.AfterAccountCommit(ctx, func(commitCtx context.Context) {
+				r.syncSchedulerAccountSnapshot(commitCtx, account.ID)
+			})
+		}
+		return nil
 	}
 	if err := createAccountRecord(ctx, r.client, account); err != nil {
 		return err
@@ -167,6 +177,9 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 
 	if account.ProxyID != nil {
 		builder.SetProxyID(*account.ProxyID)
+	}
+	if account.ProxyFallbackOriginID != nil {
+		builder.SetProxyFallbackOriginID(*account.ProxyFallbackOriginID)
 	}
 	if account.LastUsedAt != nil {
 		builder.SetLastUsedAt(*account.LastUsedAt)
@@ -506,6 +519,7 @@ func (r *accountRepository) updateAccount(
 		client,
 		account,
 		settings,
+		tx,
 	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
@@ -538,24 +552,44 @@ func (r *accountRepository) updateLockedAccount(
 	client *dbent.Client,
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
+	ownedTransaction *dbent.Tx,
 ) (*dbent.Account, error) {
 	lockIDs := []int64{account.ID}
+	if settings.ShadowProxyUpdate != nil {
+		lockIDs = append(lockIDs, settings.ShadowProxyUpdate.ParentAccountID)
+	}
 	currentRows, err := client.Account.Query().Where(dbaccount.IDIn(lockIDs...)).
-		ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(ctx)
+		Order(dbaccount.ByID()).ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var current *service.Account
+	var current, parent *service.Account
 	for _, row := range currentRows {
 		if row.ID == account.ID {
 			current = accountEntityToService(row)
+		}
+		if settings.ShadowProxyUpdate != nil && row.ID == settings.ShadowProxyUpdate.ParentAccountID {
+			parent = accountEntityToService(row)
 		}
 	}
 	if current == nil {
 		return nil, service.ErrAccountNotFound
 	}
 	incomingCredentials := account.Credentials
-	if settings.CRSOpenAIUpdate != nil {
+	if settings.ShadowProxyUpdate != nil {
+		if parent == nil {
+			return nil, service.ErrAccountNotFound
+		}
+		if current.ParentAccountID == nil || *current.ParentAccountID != parent.ID {
+			return nil, infraerrors.Conflict("SPARK_SHADOW_PARENT_CHANGED", "shadow account no longer belongs to the requested parent")
+		}
+		groupIDs := account.GroupIDs
+		*account = *current
+		account.GroupIDs = groupIDs
+		account.ProxyID = parent.ProxyID
+		account.ProxyFallbackOriginID = parent.ProxyFallbackOriginID
+		incomingCredentials = current.Credentials
+	} else if settings.CRSOpenAIUpdate != nil {
 		incomingCredentials = settings.CRSOpenAIUpdate.Credentials
 		if err := service.MergeCRSOpenAIAccountUpdateWithCurrent(current, account, settings.CRSOpenAIUpdate); err != nil {
 			return nil, err
@@ -564,6 +598,23 @@ func (r *accountRepository) updateLockedAccount(
 		incomingCredentials = settings.AdminInput.Credentials
 		if err := service.MergeAdminAccountEditWithCurrent(current, account, settings.AdminInput); err != nil {
 			return nil, err
+		}
+	}
+	if current.IsOpenAIOAuth() && !account.IsOpenAIOAuth() {
+		if ownedTransaction == nil {
+			if err := service.RequireReadCommittedAccountTransaction(ctx, client); err != nil {
+				return nil, err
+			}
+		}
+		hasShadows, err := client.Account.Query().Where(
+			dbaccount.ParentAccountIDEQ(current.ID),
+			dbaccount.QuotaDimensionEQ(service.QuotaDimensionSpark),
+		).Exist(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if hasShadows {
+			return nil, infraerrors.BadRequest("SPARK_SHADOW_PARENT_IMMUTABLE_TYPE", "cannot change account platform or type while it has a spark shadow; delete the shadow first")
 		}
 	}
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
@@ -596,6 +647,13 @@ func (r *accountRepository) updateLockedAccount(
 		SetErrorMessage(account.ErrorMessage).
 		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
+	if settings.ShadowProxyUpdate != nil {
+		if account.ProxyFallbackOriginID == nil {
+			builder.ClearProxyFallbackOriginID()
+		} else {
+			builder.SetProxyFallbackOriginID(*account.ProxyFallbackOriginID)
+		}
+	}
 	if settings.AdminInput != nil && settings.AdminInput.CredentialsUpdateMode == service.AccountCredentialsOAuthReauthorization {
 		builder.ClearTempUnschedulableUntil().ClearTempUnschedulableReason()
 	}
@@ -1048,7 +1106,16 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.Delete(ctx, id)
+		if err := scoped.Delete(ctx, id); err != nil {
+			return err
+		}
+		// Scoped services own their final snapshot publication.
+		if adminaccess.RestrictedFromContext(ctx) == nil {
+			service.AfterAccountCommit(ctx, func(commitCtx context.Context) {
+				r.deleteSchedulerAccountSnapshot(commitCtx, id)
+			})
+		}
+		return nil
 	}
 	groupIDs, err := r.loadAccountGroupIDs(ctx, id)
 	if err != nil {

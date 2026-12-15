@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -783,7 +786,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	// 将 proxy 变更传播到 spark 影子账号（同步；Update 内部已触发调度快照）。
 	// 影子自身 proxy 不可独立编辑(见上),故对影子的更新不触发传播。
 	if input.ProxyID != nil && !account.IsCredentialShadow() {
-		if err := s.propagateProxyToShadows(ctx, id, account.ProxyID); err != nil {
+		if err := s.propagateProxyToShadows(ctx, id); err != nil {
 			return nil, err
 		}
 	}
@@ -1122,12 +1125,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// 将 proxy 变更传播到每个目标账号的 spark 影子账号
 	if repoUpdates.ProxyID != nil {
-		var effectiveProxyID *int64
-		if *repoUpdates.ProxyID != 0 {
-			effectiveProxyID = repoUpdates.ProxyID
-		}
 		for _, accountID := range input.AccountIDs {
-			if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
+			if err := s.propagateProxyToShadows(ctx, accountID); err != nil {
 				return nil, err
 			}
 		}
@@ -1274,6 +1273,18 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 }
 
 func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
+	_, err := s.withReadCommittedAccountTransaction(ctx, func(txctx context.Context, tx *dbent.Tx) (*Account, error) {
+		// A repeated delete still removes legacy orphan shadows by parent ID.
+		if _, err := tx.Client().Account.Query().Where(dbaccount.IDEQ(id)).
+			ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(txctx); err != nil {
+			return nil, err
+		}
+		return nil, s.deleteAccountAndShadowsInTransaction(txctx, id)
+	})
+	return err
+}
+
+func (s *adminServiceImpl) deleteAccountAndShadowsInTransaction(ctx context.Context, id int64) error {
 	// 级联删除 spark 影子账号（先删影子，再删母账号）
 	shadows, err := s.accountRepo.ListShadowsByParent(ctx, id)
 	if err != nil {
@@ -1367,25 +1378,32 @@ func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, 
 }
 
 func (s *adminServiceImpl) RevertAccountProxyFallback(ctx context.Context, id int64) error {
+	account, err := s.accountRepo.GetByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return ErrAccountNotInFallback
+		}
+		return err
+	}
+	if account.IsCredentialShadow() {
+		return infraerrors.BadRequest("SPARK_SHADOW_PROXY_MANAGED_BY_PARENT", "spark shadow proxy is managed by its parent; revert proxy fallback on the parent account")
+	}
 	if err := s.accountRepo.RevertProxyFallback(ctx, id); err != nil {
 		return err
 	}
-	// 加载回退后的账号以获取实际 ProxyID，再传播到影子账号
-	account, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("get account after proxy revert: %w", err)
-	}
-	return s.propagateProxyToShadows(ctx, id, account.ProxyID)
+	return s.propagateProxyToShadows(ctx, id)
 }
 
 // CreateShadow 为指定 OpenAI OAuth 母账号创建 spark 维度影子账号（一母一影）。
 // 安全不变量：Credentials 恒不含 auth token（仅 model_mapping，守卫 isAllowedSparkShadowCredentialsUpdate 放行）。
 func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error) {
-	// 1. 加载母账号并校验平台/类型
-	parent, err := s.accountRepo.GetByID(ctx, parentID)
-	if err != nil {
-		return nil, fmt.Errorf("get parent account: %w", err)
-	}
+	return s.withLockedAccountTransaction(ctx, parentID, func(txctx context.Context, parent *Account) (*Account, error) {
+		return s.createShadowAndBindGroupsWithLockedParent(txctx, parent, opts)
+	})
+}
+
+func (s *adminServiceImpl) createShadowAndBindGroupsWithLockedParent(ctx context.Context, parent *Account, opts ShadowOptions) (*Account, error) {
+	parentID := parent.ID
 	if !parent.IsOpenAIOAuth() {
 		return nil, infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_INVALID_PARENT",
 			"spark shadow requires an OpenAI OAuth parent account")
@@ -1459,42 +1477,28 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 		priority = parent.Priority
 	}
 	shadow := &Account{
-		Name:            name,
-		Platform:        PlatformOpenAI,
-		Type:            AccountTypeOAuth,
-		Status:          StatusActive,
-		Credentials:     map[string]any{"model_mapping": defaultSparkShadowModelMapping()},
-		ParentAccountID: &parentID,
-		QuotaDimension:  QuotaDimensionSpark,
-		ProxyID:         parent.ProxyID,
-		Priority:        priority,
-		Concurrency:     concurrency,
-		Schedulable:     true,
+		Name:                  name,
+		Platform:              PlatformOpenAI,
+		Type:                  AccountTypeOAuth,
+		Status:                StatusActive,
+		Credentials:           map[string]any{"model_mapping": defaultSparkShadowModelMapping()},
+		ParentAccountID:       &parentID,
+		QuotaDimension:        QuotaDimensionSpark,
+		ProxyID:               parent.ProxyID,
+		ProxyFallbackOriginID: parent.ProxyFallbackOriginID,
+		Priority:              priority,
+		Concurrency:           concurrency,
+		Schedulable:           true,
 		Extra: map[string]any{
 			openAILongContextBillingEnabledKey: parent.IsOpenAILongContextBillingEnabled(),
 		},
 	}
 
-	// 5. 持久化（Create 填充 shadow.ID）。并发竞态:预查(步骤2)放行后另一请求抢先建成,本次会撞
-	// 一母一影唯一索引。复查确认确为"已存在"竞态时返回结构化 409 而非裸 500——外审 A/P1。
 	if err := s.accountRepo.Create(ctx, shadow); err != nil {
-		if existing, qerr := s.accountRepo.ListShadowsByParent(ctx, parentID); qerr == nil && len(existing) > 0 {
-			return nil, infraerrors.New(http.StatusConflict, "SPARK_SHADOW_ALREADY_EXISTS",
-				"parent account already has a spark shadow account")
-		}
 		return nil, fmt.Errorf("create spark shadow: %w", err)
 	}
-
-	// 6. 绑定分组。注意:create+bind 非单一 DB 事务(通用 Create 走 r.client、outbox 走 r.sql,
-	// 无现成共享事务路径),故绑组失败时做 best-effort 补偿删除刚建的影子,避免半成品影子(否则
-	// 一母一影唯一索引会挡住重试)——外审 C/P1。补偿删除用 detached ctx,即便请求 ctx 已取消/超时
-	// 仍能完成清理(外审第4轮);进程崩溃这种极端仍可能残留,属已知权衡。
 	if len(groupIDs) > 0 {
 		if err := s.accountRepo.BindGroups(ctx, shadow.ID, groupIDs); err != nil {
-			if delErr := s.accountRepo.Delete(context.WithoutCancel(ctx), shadow.ID); delErr != nil {
-				slog.Error("spark_shadow_bind_groups_rollback_failed",
-					"shadow_id", shadow.ID, "parent_id", parentID, "delete_err", delErr)
-			}
 			return nil, fmt.Errorf("bind groups for spark shadow: %w", err)
 		}
 		shadow.GroupIDs = groupIDs
@@ -1503,25 +1507,32 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 	return shadow, nil
 }
 
-// propagateProxyToShadows syncs proxyID to all spark shadow accounts of parentID.
-// It is called synchronously so that proxy changes are immediately consistent;
-// accountRepo.Update triggers the scheduler outbox + cache propagation internally.
-// Calling this for a non-parent account is a harmless no-op.
-func (s *adminServiceImpl) propagateProxyToShadows(ctx context.Context, parentID int64, proxyID *int64) error {
-	return propagateAccountProxyToShadows(ctx, s.accountRepo, parentID, proxyID)
+// propagateProxyToShadows synchronously applies the current parent proxy and
+// fallback origin to each shadow through the existing account update transaction.
+func (s *adminServiceImpl) propagateProxyToShadows(ctx context.Context, parentID int64) error {
+	return propagateAccountProxyToShadows(ctx, s.accountRepo, parentID)
 }
 
 // propagateAccountProxyToShadows 把母账号的 proxy 同步到其所有 spark 影子(影子 proxy 恒继承母账号)。
 // 供 AdminService 编辑路径与 CRS 同步路径共用——后者改动母账号 proxy 后必须同样传播,否则影子保留
 // 旧 proxy 出现出站漂移(外审第8轮)。
-func propagateAccountProxyToShadows(ctx context.Context, repo AccountRepository, parentID int64, proxyID *int64) error {
+func propagateAccountProxyToShadows(ctx context.Context, repo AccountRepository, parentID int64) error {
 	shadows, err := repo.ListShadowsByParent(ctx, parentID)
 	if err != nil {
 		return fmt.Errorf("list spark shadows for proxy propagation: %w", err)
 	}
+	if len(shadows) == 0 {
+		return nil
+	}
+	updater, supportsLockedUpdate := repo.(AccountBillingSettingsRepository)
+	if !supportsLockedUpdate {
+		return fmt.Errorf("spark shadow proxy propagation requires atomic account updates")
+	}
 	for _, shadow := range shadows {
-		shadow.ProxyID = proxyID
-		if err := repo.Update(ctx, shadow); err != nil {
+		err := updater.UpdateWithAccountBillingSettings(ctx, shadow, AccountBillingSettingsUpdate{
+			ShadowProxyUpdate: &AccountShadowProxyUpdate{ParentAccountID: parentID},
+		})
+		if err != nil {
 			return fmt.Errorf("update spark shadow %d proxy: %w", shadow.ID, err)
 		}
 	}

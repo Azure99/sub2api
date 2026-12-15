@@ -102,6 +102,47 @@ func (s *sparkShadowRepoStub) Update(_ context.Context, account *Account) error 
 	return nil
 }
 
+// BulkUpdate persists the proxy field exercised by shadow propagation tests.
+func (s *sparkShadowRepoStub) BulkUpdate(ctx context.Context, ids []int64, updates AccountBulkUpdate) (int64, error) {
+	if updates.ProxyID == nil {
+		return 0, nil
+	}
+	var updatedCount int64
+	for _, accountID := range ids {
+		current, exists := s.accounts[accountID]
+		if !exists {
+			continue
+		}
+		updated := *current
+		updated.ProxyID = nil
+		if *updates.ProxyID != 0 {
+			proxyID := *updates.ProxyID
+			updated.ProxyID = &proxyID
+		}
+		if err := s.Update(ctx, &updated); err != nil {
+			return 0, err
+		}
+		updatedCount++
+	}
+	return updatedCount, nil
+}
+
+func (s *sparkShadowRepoStub) UpdateWithAccountBillingSettings(ctx context.Context, account *Account, settings AccountBillingSettingsUpdate) error {
+	if settings.ShadowProxyUpdate != nil {
+		parent, err := s.GetByID(ctx, settings.ShadowProxyUpdate.ParentAccountID)
+		if err != nil {
+			return err
+		}
+		current, err := s.GetByID(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		*account = *current
+		account.ProxyID = parent.ProxyID
+	}
+	return s.Update(ctx, account)
+}
+
 func (s *sparkShadowRepoStub) Delete(_ context.Context, id int64) error {
 	delete(s.accounts, id)
 	delete(s.mockAccountRepoForGemini.accountsByID, id)
@@ -115,6 +156,15 @@ func (s *sparkShadowRepoStub) ListByGroup(_ context.Context, _ int64) ([]Account
 }
 func (s *sparkShadowRepoStub) ListWithFilters(_ context.Context, _ pagination.PaginationParams, _, _, _, _ string, _ int64, _ string) ([]Account, *pagination.PaginationResult, error) {
 	return nil, nil, nil
+}
+
+// Locking and rollback are exercised through the public service in PostgreSQL.
+func (s *adminServiceImpl) createShadowForBusinessTest(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error) {
+	parent, err := s.accountRepo.GetByID(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	return s.createShadowAndBindGroupsWithLockedParent(ctx, parent, opts)
 }
 
 // TestCreateShadow はメインのシナリオを検証する。
@@ -141,7 +191,7 @@ func TestCreateShadow(t *testing.T) {
 	require.NoError(t, repo.Create(ctx, parent))
 
 	// Test 1: 基本生成
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "p-spark", Priority: 50})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "p-spark", Priority: 50})
 	require.NoError(t, err)
 	require.NotNil(t, shadow)
 	require.Equal(t, parent.ID, *shadow.ParentAccountID)
@@ -153,7 +203,7 @@ func TestCreateShadow(t *testing.T) {
 	require.Equal(t, parent.ProxyID, shadow.ProxyID)
 
 	// Test 2: 一母一影 — 再作成は拒否
-	_, err = svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "dup"})
+	_, err = svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "dup"})
 	require.Error(t, err)
 }
 
@@ -181,7 +231,7 @@ func TestCreateShadowInheritsParentEffectiveOpenAILongContextBillingValue(t *tes
 			}
 			require.NoError(t, repo.Create(context.Background(), parent))
 
-			shadow, err := svc.CreateShadow(context.Background(), parent.ID, ShadowOptions{Name: "shadow"})
+			shadow, err := svc.createShadowForBusinessTest(context.Background(), parent.ID, ShadowOptions{Name: "shadow"})
 
 			require.NoError(t, err)
 			require.Equal(t, tt.want, shadow.Extra[openAILongContextBillingEnabledKey])
@@ -209,7 +259,7 @@ func TestCreateShadow_BindGroups(t *testing.T) {
 	require.NoError(t, repo.Create(ctx, parent))
 
 	const testGroupID = int64(42)
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{
 		Name:     "p-spark",
 		GroupIDs: []int64{testGroupID},
 	})
@@ -240,7 +290,7 @@ func TestCreateShadow_InheritsParentConcurrency(t *testing.T) {
 		}
 		require.NoError(t, repo.Create(ctx, parent))
 
-		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "conc-shadow"})
+		shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "conc-shadow"})
 		require.NoError(t, err)
 		require.Equal(t, 3, shadow.Concurrency, "未指定并发应继承母账号(非 0=无限)")
 		require.Equal(t, 3, repo.accounts[shadow.ID].Concurrency)
@@ -256,7 +306,7 @@ func TestCreateShadow_InheritsParentConcurrency(t *testing.T) {
 		}
 		require.NoError(t, repo.Create(ctx, parent))
 
-		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "conc-shadow2", Concurrency: 2})
+		shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "conc-shadow2", Concurrency: 2})
 		require.NoError(t, err)
 		require.Equal(t, 2, shadow.Concurrency, "显式正并发应保留")
 	})
@@ -279,7 +329,7 @@ func TestCreateShadow_InheritsParentPriorityWhenOmitted(t *testing.T) {
 		require.NoError(t, repo.Create(ctx, parent))
 
 		// 模拟前端一键创建:只传 name,priority 省略=0。
-		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "prio-shadow"})
+		shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "prio-shadow"})
 		require.NoError(t, err)
 		require.Equal(t, 30, shadow.Priority, "未指定优先级应继承母账号(而非 0=最高优先级)")
 		require.Equal(t, 30, repo.accounts[shadow.ID].Priority)
@@ -295,7 +345,7 @@ func TestCreateShadow_InheritsParentPriorityWhenOmitted(t *testing.T) {
 		}
 		require.NoError(t, repo.Create(ctx, parent))
 
-		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "prio-shadow2", Priority: 7})
+		shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "prio-shadow2", Priority: 7})
 		require.NoError(t, err)
 		require.Equal(t, 7, shadow.Priority, "显式正优先级应保留")
 	})
@@ -415,7 +465,7 @@ func TestResetAccountQuota_RejectsShadow(t *testing.T) {
 		Credentials: map[string]any{"chatgpt_account_id": "o"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "rq-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "rq-shadow"})
 	require.NoError(t, err)
 
 	err = svc.ResetAccountQuota(ctx, shadow.ID)
@@ -455,7 +505,7 @@ func TestCreateShadow_DefaultGroupBinding(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "grp-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "grp-shadow"})
 	require.NoError(t, err)
 	require.Equal(t, []int64{99}, repo.groupsOf[shadow.ID], "未指定分组应回落绑定 openai-default(id=99)")
 }
@@ -476,7 +526,7 @@ func TestCreateShadow_InheritsParentGroups(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "grp-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "grp-shadow"})
 	require.NoError(t, err)
 	require.Equal(t, []int64{11, 22}, repo.groupsOf[shadow.ID], "未指定分组应继承母账号分组,而非 openai-default")
 }
@@ -492,11 +542,11 @@ func TestCreateShadow_RejectsShadowAsParent(t *testing.T) {
 		Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "org-x"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	firstShadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "first-shadow"})
+	firstShadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "first-shadow"})
 	require.NoError(t, err)
 
 	// 把一级影子当母 → 必须被拒(400)。
-	_, err = svc.CreateShadow(ctx, firstShadow.ID, ShadowOptions{Name: "second-shadow"})
+	_, err = svc.createShadowForBusinessTest(ctx, firstShadow.ID, ShadowOptions{Name: "second-shadow"})
 	require.Error(t, err)
 	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err), "影子当母应返回 400")
 }
@@ -510,7 +560,7 @@ func TestCreateShadow_StructuredErrors(t *testing.T) {
 		svc := &adminServiceImpl{accountRepo: repo}
 		parent := &Account{Name: "apikey-parent", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive}
 		require.NoError(t, repo.Create(ctx, parent))
-		_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s"})
+		_, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s"})
 		require.Error(t, err)
 		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err), "非 OAuth 母账号应 400")
 	})
@@ -520,9 +570,9 @@ func TestCreateShadow_StructuredErrors(t *testing.T) {
 		svc := &adminServiceImpl{accountRepo: repo}
 		parent := &Account{Name: "p", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "o"}}
 		require.NoError(t, repo.Create(ctx, parent))
-		_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s1"})
+		_, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s1"})
 		require.NoError(t, err)
-		_, err = svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s2"})
+		_, err = svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s2"})
 		require.Error(t, err)
 		require.Equal(t, http.StatusConflict, infraerrors.Code(err), "重复创建应 409")
 	})
@@ -538,7 +588,7 @@ func TestUpdateAccount_RejectsTypeChangeOnShadow(t *testing.T) {
 		Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "org-t"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "type-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "type-shadow"})
 	require.NoError(t, err)
 
 	// 试图把影子 type 改成 apikey → 必须被拒(400)。
@@ -563,7 +613,7 @@ func TestBulkUpdateAccounts_RejectsCredentialWriteToShadow(t *testing.T) {
 		Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "org-b", "access_token": "t"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "bulk-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "bulk-shadow"})
 	require.NoError(t, err)
 
 	_, err = svc.BulkUpdateAccounts(ctx, &BulkUpdateAccountsInput{
@@ -591,7 +641,7 @@ func TestDeleteAccount_CascadeToShadow(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "cascade-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "cascade-shadow"})
 	require.NoError(t, err)
 	shadowID := shadow.ID
 
@@ -601,7 +651,7 @@ func TestDeleteAccount_CascadeToShadow(t *testing.T) {
 	_, ok = repo.accounts[shadowID]
 	require.True(t, ok)
 
-	require.NoError(t, svc.DeleteAccount(ctx, parent.ID))
+	require.NoError(t, svc.deleteAccountAndShadowsInTransaction(ctx, parent.ID))
 
 	// Parent is gone.
 	_, ok = repo.accounts[parent.ID]
@@ -629,7 +679,7 @@ func TestUpdateAccount_PropagatesProxyToShadow(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "proxy-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "proxy-shadow"})
 	require.NoError(t, err)
 	shadowID := shadow.ID
 
@@ -663,7 +713,7 @@ func TestUpdateAccount_RejectsCredentialWriteToShadow(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "cred-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "cred-shadow"})
 	require.NoError(t, err)
 	require.Empty(t, shadow.GetOpenAIAccessToken(), "前提:影子创建后不持有 access_token")
 	require.Empty(t, shadow.GetOpenAIRefreshToken(), "前提:影子创建后不持有 refresh_token")
@@ -707,7 +757,7 @@ func TestBulkUpdateAccounts_PropagatesProxyToShadow(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "bulk-shadow"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "bulk-shadow"})
 	require.NoError(t, err)
 	shadowID := shadow.ID
 
@@ -719,6 +769,11 @@ func TestBulkUpdateAccounts_PropagatesProxyToShadow(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	storedParent, err := repo.GetByID(ctx, parent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, storedParent.ProxyID)
+	require.Equal(t, newProxy, *storedParent.ProxyID)
+
 	// Shadow must carry the new ProxyID.
 	storedShadow, ok := repo.accounts[shadowID]
 	require.True(t, ok)
@@ -728,25 +783,7 @@ func TestBulkUpdateAccounts_PropagatesProxyToShadow(t *testing.T) {
 
 // ── 外审 P1/P2 加固:专用测试桩 ───────────────────────────────────────────
 
-// raceCreateRepoStub 模拟并发竞态:对影子的 Create 撞一母一影唯一索引(返回错误),
-// 且复查时另一并发请求的影子已存在 → CreateShadow 应映射为结构化 409(外审 A/P1)。
-type raceCreateRepoStub struct {
-	*sparkShadowRepoStub
-}
-
-func (s *raceCreateRepoStub) Create(ctx context.Context, account *Account) error {
-	if account.ParentAccountID != nil {
-		// 模拟另一并发请求已抢先建成影子:注入底层 map,本次 Create 撞唯一索引失败。
-		s.sparkShadowRepoStub.nextID++
-		phantom := *account
-		phantom.ID = s.sparkShadowRepoStub.nextID
-		s.sparkShadowRepoStub.accounts[phantom.ID] = &phantom
-		return errors.New(`duplicate key value violates unique constraint "uq_accounts_spark_shadow_per_parent"`)
-	}
-	return s.sparkShadowRepoStub.Create(ctx, account)
-}
-
-// bindFailRepoStub 让 BindGroups 失败,用于验证绑组失败时补偿删除刚建的影子(外审 C/P1)。
+// bindFailRepoStub checks that a group-binding error reaches the transaction owner.
 type bindFailRepoStub struct {
 	*sparkShadowRepoStub
 }
@@ -782,27 +819,9 @@ func TestCreateShadow_DefaultsNameFromParent(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "   "})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "   "})
 	require.NoError(t, err, "空/空白 name 不应 500,应默认命名")
 	require.Equal(t, "mum (Spark)", shadow.Name)
-}
-
-// TestCreateShadow_ConcurrentCreateReturns409 验证外审 A/P1:并发竞态下预查放行后
-// Create 撞唯一索引,应映射结构化 409 而非裸 500。
-func TestCreateShadow_ConcurrentCreateReturns409(t *testing.T) {
-	ctx := context.Background()
-	base := newSparkShadowRepoStub()
-	repo := &raceCreateRepoStub{sparkShadowRepoStub: base}
-	svc := &adminServiceImpl{accountRepo: repo}
-	parent := &Account{
-		Name: "p", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-		Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "o"},
-	}
-	require.NoError(t, base.Create(ctx, parent))
-
-	_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s"})
-	require.Error(t, err)
-	require.Equal(t, http.StatusConflict, infraerrors.Code(err), "并发竞态撞唯一索引应映射 409 而非 500")
 }
 
 // TestCreateShadow_InvalidGroupRejectedNoOrphan 验证外审 C/P1:显式无效分组应在
@@ -818,7 +837,7 @@ func TestCreateShadow_InvalidGroupRejectedNoOrphan(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s", GroupIDs: []int64{999}})
+	_, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s", GroupIDs: []int64{999}})
 	require.Error(t, err, "无效分组应在创建前被拒")
 
 	shadows, qerr := repo.ListShadowsByParent(ctx, parent.ID)
@@ -826,9 +845,8 @@ func TestCreateShadow_InvalidGroupRejectedNoOrphan(t *testing.T) {
 	require.Empty(t, shadows, "无效分组应在创建前被拒,不应建出影子")
 }
 
-// TestCreateShadow_BindFailureRollsBackShadow 验证外审 C/P1:绑组失败时补偿删除
-// 刚建的影子,不留孤儿(否则一母一影唯一索引会挡住重试)。
-func TestCreateShadow_BindFailureRollsBackShadow(t *testing.T) {
+// The public transaction rollback is covered by the repository integration test.
+func TestCreateShadow_BindFailureIsReported(t *testing.T) {
 	ctx := context.Background()
 	base := newSparkShadowRepoStub()
 	repo := &bindFailRepoStub{sparkShadowRepoStub: base}
@@ -840,12 +858,9 @@ func TestCreateShadow_BindFailureRollsBackShadow(t *testing.T) {
 	}
 	require.NoError(t, base.Create(ctx, parent))
 
-	_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s", GroupIDs: []int64{7}})
+	_, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s", GroupIDs: []int64{7}})
 	require.Error(t, err, "绑组失败应返回错误")
 
-	shadows, qerr := base.ListShadowsByParent(ctx, parent.ID)
-	require.NoError(t, qerr)
-	require.Empty(t, shadows, "绑组失败后应补偿删除影子,不留孤儿")
 }
 
 // TestUpdateAccount_RejectsParentTypeChangeWithShadow 验证外审 D/P1:母账号有 spark 影子时,
@@ -859,7 +874,7 @@ func TestUpdateAccount_RejectsParentTypeChangeWithShadow(t *testing.T) {
 		Status: StatusActive, Credentials: map[string]any{"chatgpt_account_id": "o"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	_, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s"})
+	_, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s"})
 	require.NoError(t, err)
 
 	_, err = svc.UpdateAccount(ctx, parent.ID, &UpdateAccountInput{Type: AccountTypeAPIKey})
@@ -885,7 +900,7 @@ func TestUpdateAccount_IgnoresProxyChangeOnShadow(t *testing.T) {
 		Credentials: map[string]any{"chatgpt_account_id": "o"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s"})
 	require.NoError(t, err)
 	require.NotNil(t, repo.accounts[shadow.ID].ProxyID)
 	require.Equal(t, parentProxy, *repo.accounts[shadow.ID].ProxyID, "前提:影子继承母 proxy=7")
@@ -1009,7 +1024,7 @@ func TestBulkUpdateAccounts_RejectsProxyChangeOnShadow(t *testing.T) {
 		Credentials: map[string]any{"chatgpt_account_id": "o"},
 	}
 	require.NoError(t, repo.Create(ctx, parent))
-	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "s"})
+	shadow, err := svc.createShadowForBusinessTest(ctx, parent.ID, ShadowOptions{Name: "s"})
 	require.NoError(t, err)
 
 	newProxy := int64(42)

@@ -726,6 +726,7 @@ export default {
       fallbackActive: '已回退',
       fallbackActiveTip: '原代理 {origin} 已到期，当前使用备用代理',
       revertProxy: '切回原代理',
+      shadowProxyManagedByParent: '请在母账号还原代理',
       revertProxySuccess: '已成功切回原代理',
       revertProxyFailed: '切回原代理失败',
       createSparkShadow: '创建 Spark 影子账号',

@@ -595,6 +595,7 @@ export default {
       fallbackActive: 'Fallback',
       fallbackActiveTip: 'Origin proxy {origin} expired',
       revertProxy: 'Revert proxy',
+      shadowProxyManagedByParent: 'Revert the proxy on the parent account',
       revertProxySuccess: 'Successfully reverted to original proxy',
       revertProxyFailed: 'Failed to revert proxy',
       createSparkShadow: 'Create Spark Shadow',

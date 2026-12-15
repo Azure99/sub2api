@@ -17,6 +17,7 @@ const {
   getAllGroups,
   duplicateAccount,
   createSparkShadow,
+  revertProxyFallback,
   showSuccess,
   showError
 } = vi.hoisted(() => ({
@@ -27,6 +28,7 @@ const {
   getAllGroups: vi.fn(),
   duplicateAccount: vi.fn(),
   createSparkShadow: vi.fn(),
+  revertProxyFallback: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn()
 }))
@@ -40,6 +42,7 @@ vi.mock('@/api/admin', () => ({
       duplicate: duplicateAccount,
       getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({ enabled: true, interval_minutes: 30 }),
       createSparkShadow,
+      revertProxyFallback,
       delete: vi.fn(),
       batchClearError: vi.fn(),
       batchRefresh: vi.fn(),
@@ -221,9 +224,10 @@ const mountViewWithRow = () =>
         DataTable: {
           props: ['data', 'columns', 'loading'],
           template: `<div>
-            <div v-for="(row, idx) in (data || [])" :key="idx">
+            <div v-for="(row, idx) in (data || [])" :key="idx" :data-account-id="row.id">
               <slot name="cell-name" :row="row" :value="row.name" />
               <slot name="cell-platform_type" :row="row" />
+              <slot name="cell-proxy" :row="row" />
             </div>
           </div>`
         },
@@ -273,6 +277,53 @@ describe('admin AccountsView — 账号行展示', () => {
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('影子只提示母账号还原，母账号保留原还原操作', async () => {
+    const parentID = 201
+    const shadowID = 202
+    listAccounts.mockResolvedValue({
+      items: [
+        {
+          id: parentID,
+          name: 'fallback-parent',
+          platform: 'openai',
+          type: 'oauth',
+          proxy_fallback_origin_id: 11,
+          proxy_fallback_origin_name: 'original-proxy',
+        },
+        {
+          id: shadowID,
+          name: 'fallback-shadow',
+          platform: 'openai',
+          type: 'oauth',
+          parent_account_id: parentID,
+          proxy_fallback_origin_id: 11,
+          proxy_fallback_origin_name: 'original-proxy',
+        },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    revertProxyFallback.mockReset()
+    revertProxyFallback.mockResolvedValue({ message: 'reverted' })
+    const wrapper = mountViewWithRow()
+    await flushPromises()
+
+    const shadow = wrapper.get(`[data-account-id="${shadowID}"]`)
+    expect(shadow.text()).toContain('admin.accounts.shadowProxyManagedByParent')
+    expect(shadow.find('button').exists()).toBe(false)
+    const parent = wrapper.get(`[data-account-id="${parentID}"]`)
+    expect(parent.text()).toContain('admin.accounts.revertProxy')
+    await parent.get('button').trigger('click')
+    await flushPromises()
+
+    expect(revertProxyFallback).toHaveBeenCalledTimes(1)
+    expect(revertProxyFallback).toHaveBeenCalledWith(parentID)
+    expect(showSuccess).toHaveBeenCalledWith('admin.accounts.revertProxySuccess')
+    wrapper.unmount()
   })
 
   it('影子行 email 单元格显示 parent_email，PlatformTypeBadge 接收 parent_plan_type/parent_privacy_mode', async () => {

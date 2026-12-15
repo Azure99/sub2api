@@ -702,12 +702,14 @@ func sortedUniqueAccountIDs(accountIDs []int64) []int64 {
 // 若 r.client 已绑定事务（测试注入场景），直接在 r.sql 上执行，由外层事务保证原子性。
 func (r *proxyRepository) sweepOneExpiredProxy(ctx context.Context, snapshot service.Proxy, now time.Time, target *int64, change bool) ([]int64, error) {
 	// 尝试开启子事务；若 r.client 已是事务 client，则返回 ErrTxStarted，退回使用 r.sql。
-	tx, txErr := r.client.Tx(ctx)
+	tx, txErr := beginReadCommittedAccountTransaction(ctx, r.client)
 	if txErr != nil {
 		if txErr != dbent.ErrTxStarted {
 			return nil, txErr
 		}
-		// 已在外层事务中（集成测试场景），直接用 r.sql 执行
+		if err := service.RequireReadCommittedAccountTransaction(ctx, r.sql); err != nil {
+			return nil, err
+		}
 		return r.sweepOneExpiredProxyOnExec(ctx, r.sql, snapshot, now, target, change)
 	}
 
@@ -757,6 +759,14 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 			return nil, err
 		}
 		return nil, nil
+	}
+	// Shadow creation holds its parent row. Use a fresh UPDATE snapshot after
+	// waiting for these locks so newly committed shadows join the fallback.
+	if _, err := exec.ExecContext(ctx, `
+		SELECT id FROM accounts
+		WHERE proxy_id=$1 AND deleted_at IS NULL
+		ORDER BY id FOR NO KEY UPDATE`, proxyID); err != nil {
+		return nil, err
 	}
 	var rows *sql.Rows
 	// Match the current proxy even after an earlier fallback. Keep the first

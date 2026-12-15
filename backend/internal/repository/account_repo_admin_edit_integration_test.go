@@ -85,7 +85,7 @@ func (s *adminReauthorizationAfterSave) UpdateAccount(ctx context.Context, id in
 	return account, nil
 }
 
-func newAdminAccountWriteTestService(repo *accountRepository, client *dbent.Client) service.AdminService {
+func newAdminAccountWriteTestService(repo service.AdminAccountRepository, client *dbent.Client) service.AdminService {
 	return service.NewAdminService(
 		nil, // config
 		nil, // users
@@ -297,6 +297,80 @@ func TestAdminAccountReauthorizationStoresOneOwnerAndRetainsConfiguration(t *tes
 	require.NoError(t, err)
 	require.True(t, stored.IsPrivacySet())
 	require.Equal(t, "new@example.invalid", stored.Extra["email"])
+}
+
+func TestAdminAccountShadowProxyPropagationRetainsCurrentRuntime(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	cache := &schedulerCacheRecorder{}
+	repo := newAccountRepositoryWithSQL(client, integrationDB, cache)
+	proxy, err := client.Proxy.Create().
+		SetName("admin-shadow-proxy").
+		SetProtocol("http").
+		SetHost("127.0.0.1").
+		SetPort(18080).
+		Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, client.Proxy.DeleteOneID(proxy.ID).Exec(ctx))
+	})
+	parent := &service.Account{
+		Name:        "admin-shadow-proxy-parent",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "synthetic-access"},
+	}
+	require.NoError(t, repo.Create(ctx, parent))
+	t.Cleanup(func() {
+		_, err := client.Account.Delete().Where(dbaccount.IDEQ(parent.ID)).Exec(ctx)
+		require.NoError(t, err)
+	})
+	shadow := &service.Account{
+		Name:            "admin-shadow-proxy-child",
+		Platform:        service.PlatformOpenAI,
+		Type:            service.AccountTypeOAuth,
+		Status:          service.StatusActive,
+		Schedulable:     true,
+		ParentAccountID: &parent.ID,
+		QuotaDimension:  service.QuotaDimensionSpark,
+		ProxyID:         &proxy.ID,
+		Credentials:     map[string]any{},
+	}
+	require.NoError(t, repo.Create(ctx, shadow))
+	t.Cleanup(func() {
+		_, err := client.Account.Delete().Where(dbaccount.IDEQ(shadow.ID)).Exec(ctx)
+		require.NoError(t, err)
+	})
+	parent.ProxyID = &proxy.ID
+	require.NoError(t, repo.Update(ctx, parent))
+	staleShadow, err := repo.GetByID(ctx, shadow.ID)
+	require.NoError(t, err)
+	cooldown := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	require.NoError(t, repo.SetError(ctx, shadow.ID, "new shadow error"))
+	require.NoError(t, repo.SetRateLimited(ctx, shadow.ID, cooldown))
+	parent.ProxyID = nil
+	require.NoError(t, repo.Update(ctx, parent))
+	freshShadow, err := repo.GetByID(ctx, shadow.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, freshShadow, service.AccountBillingSettingsUpdate{
+		ShadowProxyUpdate: &service.AccountShadowProxyUpdate{ParentAccountID: parent.ID},
+	}))
+	// P1's delayed propagation runs after P2's parent save and propagation.
+	// The command must use the actual current parent proxy, not staleShadow.ProxyID.
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, staleShadow, service.AccountBillingSettingsUpdate{
+		ShadowProxyUpdate: &service.AccountShadowProxyUpdate{ParentAccountID: parent.ID},
+	}))
+	stored, err := repo.GetByID(ctx, shadow.ID)
+	require.NoError(t, err)
+	require.Nil(t, stored.ProxyID, "an explicit propagation command can clear the inherited proxy")
+	require.Equal(t, service.StatusError, stored.Status)
+	require.Equal(t, "new shadow error", stored.ErrorMessage)
+	require.Equal(t, cooldown, *stored.RateLimitResetAt)
+	require.Empty(t, stored.Credentials)
+	require.Nil(t, cache.accounts[shadow.ID].ProxyID, "the existing immediate scheduler sync still runs")
+	require.Equal(t, service.StatusError, cache.accounts[shadow.ID].Status)
 }
 
 func TestAdminAccountCRSRawAuthorizationUsesLockedCurrentRefresh(t *testing.T) {

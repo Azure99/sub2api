@@ -136,17 +136,25 @@ type AccountDuplicateRepository interface {
 	CreateWithAccountGroups(ctx context.Context, account *Account, groups []AccountGroup) error
 }
 
-// AccountBillingSettingsUpdate carries explicit edits to fields shared with the billing probe.
-// Omitted fields retain the values in the locked row.
+// AccountBillingSettingsUpdate carries the original admin, authorization or
+// shadow propagation intent alongside explicit billing edits. The repository
+// applies each intent against the current row in its existing save transaction.
 type AccountBillingSettingsUpdate struct {
-	AdminInput      *UpdateAccountInput
-	CRSOpenAIUpdate *CRSOpenAIAccountUpdate
+	AdminInput        *UpdateAccountInput
+	ShadowProxyUpdate *AccountShadowProxyUpdate
+	CRSOpenAIUpdate   *CRSOpenAIAccountUpdate
 	// PreserveCRSLocalFingerprintSeed retains only the locked row's seed when
 	// a non-OpenAI-OAuth CRS update replaces its other fields.
 	PreserveCRSLocalFingerprintSeed                 bool
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+}
+
+// AccountShadowProxyUpdate synchronizes the current parent's proxy. The caller
+// supplies the expected parent relationship, not an earlier proxy snapshot.
+type AccountShadowProxyUpdate struct {
+	ParentAccountID int64
 }
 
 // CRSOpenAIAccountUpdate carries this sync's raw authorization, extra and
