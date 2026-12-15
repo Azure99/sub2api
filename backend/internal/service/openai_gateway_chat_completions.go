@@ -394,6 +394,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	// 6. Build upstream request
+	deviceHeaders := account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account)
+	stageCodexFingerprintIDs(c, nil)
+	if deviceHeaders {
+		stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromRequest(account, c.Request.Header))
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	cancelUpstream := func() {}
 	if clientStream {
@@ -413,6 +418,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
 		}
 		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+	}
+
+	if deviceHeaders {
+		upstreamReq.Header.Set("User-Agent", CodexCanonicalUserAgent())
+		restoreCodexResponsesClientSessionHeaders(c, account, upstreamReq.Header)
 	}
 
 	// 7. Send request

@@ -3360,6 +3360,7 @@ func TestOpenAIBuildUpstreamRequestPreservesCodexIdentityHeaders(t *testing.T) {
 	c.Request.Header.Set("X-Codex-Window-ID", "window-http")
 	c.Request.Header.Set("X-Codex-Installation-ID", "installation-http")
 	c.Request.Header.Set("X-Test", "blocked")
+	c.Request.Header.Set("x-openai-subagent", "collab_spawn")
 
 	body := []byte(`{"model":"gpt-5","input":"hello"}`)
 	svc := &OpenAIGatewayService{cfg: &config.Config{
@@ -3374,6 +3375,7 @@ func TestOpenAIBuildUpstreamRequestPreservesCodexIdentityHeaders(t *testing.T) {
 	require.Equal(t, "window-http", req.Header.Get("X-Codex-Window-ID"))
 	require.Equal(t, "installation-http", req.Header.Get("X-Codex-Installation-ID"))
 	require.Empty(t, req.Header.Get("X-Test"))
+	require.Equal(t, "collab_spawn", req.Header.Get("x-openai-subagent"))
 	require.True(t, openai.EvaluateEngineFingerprint(req.Header, body, openai.DefaultEngineFingerprintSignals))
 }
 
