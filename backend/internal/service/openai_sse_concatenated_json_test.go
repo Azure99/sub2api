@@ -234,7 +234,7 @@ func TestSplitOpenAIConcatenatedJSONDocumentsRejectsPayloadOverRepairLimit(t *te
 	line := "data: " + payload
 	scanner := bufio.NewScanner(strings.NewReader(line))
 	scanner.Buffer(make([]byte, 1024), len(line)+1)
-	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
+	documentScanner := newOpenAISSEJSONDocumentScanner(scanner, nil)
 	require.True(t, documentScanner.Scan())
 	require.Equal(t, line, documentScanner.Text())
 	require.False(t, documentScanner.Scan())

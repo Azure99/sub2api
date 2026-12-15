@@ -179,7 +179,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 	if stageFirstOutput {
 		scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, openAIFirstOutputDynamicScanLines(&firstOutputScanGuard)))
 	}
-	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
+	var lastReadAt int64
+	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	documentScanner := newOpenAISSEJSONDocumentScanner(scanner, func() {
+		atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	})
 
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
@@ -275,6 +279,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 	afterOutputFailureRecorded := false
 	pendingSSEEventType := ""
 	eventInProgress := false
+	// Error metadata can precede either a normal structured value or a bare
+	// error. Publish it only for a dispatch that actually contains public data.
+	deferredCodexErrorEventLine := ""
+	deferredCodexErrorIDLine := ""
+	eventPublicDataWritten := false
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
@@ -387,7 +396,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
 		if stageFirstOutput && eventInProgress {
-			// EOF dispatches the final SSE event even without a trailing blank line.
+			// Flush residual staged bytes at EOF; this does not add an SSE boundary.
 			completeGuardedEvent(true)
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
@@ -543,7 +552,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
 			eventType = strings.TrimSpace(eventType)
-			suppressCurrentEvent = codexFailureTerminal && (eventType == "error" || (sawBareError && !sawResponseFailed && eventType != "response.failed"))
+			suppressCurrentEvent = codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed"
+			if codexFailureTerminal && eventType == "error" {
+				deferredCodexErrorEventLine = line
+				return
+			}
 			if forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
@@ -551,10 +564,19 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				return
 			}
 		}
+		if deferredCodexErrorEventLine != "" && (line == "id" || strings.HasPrefix(line, "id:")) {
+			if !strings.ContainsRune(line, '\x00') {
+				deferredCodexErrorIDLine = line
+			}
+			return
+		}
 		// Extract data from SSE line (supports both "data: " and "data:" formats)
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			if account != nil && account.Platform == PlatformOpenAI {
+				eventType = resolveOpenAIHTTPEventType(dataBytes, pendingSSEEventType)
+			}
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
@@ -604,6 +626,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 					suppressCurrentEvent = true
 				} else if codexFailureTerminal && eventType == "response.failed" {
 					sawResponseFailed = true
+					suppressCurrentEvent = false
 				}
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
 				if failedMessage == "" {
@@ -796,6 +819,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 					handlePendingWriteError(err)
 				} else {
 					eventInProgress = true
+					eventPublicDataWritten = true
 				}
 			}
 
@@ -807,6 +831,26 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			return
+		}
+		if line == "" {
+			if eventPublicDataWritten {
+				// A late error declaration belongs to the normal data already
+				// written in this dispatch. It cannot suppress that data's boundary.
+				if !clientDisconnected && !failureDelivered && deferredCodexErrorEventLine != "" {
+					if _, err := writePendingString(deferredCodexErrorEventLine + "\n"); err != nil {
+						handlePendingWriteError(err)
+					}
+					if !clientDisconnected && deferredCodexErrorIDLine != "" {
+						if _, err := writePendingString(deferredCodexErrorIDLine + "\n"); err != nil {
+							handlePendingWriteError(err)
+						}
+					}
+				}
+				suppressCurrentEvent = false
+			}
+			deferredCodexErrorEventLine = ""
+			deferredCodexErrorIDLine = ""
+			eventPublicDataWritten = false
 		}
 
 		// A blank line dispatches a guarded event from the attempt-local stage.
@@ -956,8 +1000,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 			close(ev.processed)
 		}
 	}
-	var lastReadAt int64
-	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
@@ -971,7 +1013,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 			_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
 		}()
 		for documentScanner.Scan() {
-			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
 				return
 			}
@@ -990,8 +1031,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 			}
 			if !ok {
 				if stageFirstOutput && eventInProgress {
-					// EOF dispatches the final SSE event even without a trailing blank
-					// line. Do not synthesize extra bytes on the downstream wire.
+					// Flush residual staged bytes without adding a downstream boundary.
 					completeGuardedEvent(true)
 				}
 				return finalizeStream()
@@ -1141,6 +1181,9 @@ func extractOpenAISSEDataLine(line string) (string, bool) {
 }
 
 func extractOpenAISSEEventLine(line string) (string, bool) {
+	if line == "event" {
+		return "", true
+	}
 	if !strings.HasPrefix(line, "event:") {
 		return "", false
 	}

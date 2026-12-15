@@ -157,7 +157,7 @@ func transformResponsesClientToolStream(
 	defer putSSEScannerBuf64K(scanBuf)
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
-	documents := newOpenAISSEJSONDocumentScanner(scanner)
+	documents := newOpenAISSEJSONDocumentScanner(scanner, nil)
 	restorer := apicompat.NewResponsesClientToolStreamRestorer(mapping)
 	buffered := bufio.NewWriterSize(destination, 4*1024)
 	pendingFields := make([]string, 0, 2)
