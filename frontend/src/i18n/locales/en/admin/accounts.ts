@@ -30,6 +30,8 @@ export default {
       dataImportTitle: 'Import Data',
       dataImportHint: 'Upload the exported JSON file to import accounts and proxies.',
       dataImportWarning: 'Import will create new accounts/proxies; groups must be bound manually. Ensure existing data does not conflict.',
+      dataImportPreserveDeviceIdentity: 'Migrate and preserve device identity',
+      dataImportPreserveDeviceIdentityHint: 'When this option is enabled, disable the source account and finish handing over its latest credentials first. Every account in this import must be OpenAI OAuth device; device identity conflicts fail without merging or overwriting.',
       dataImportFile: 'Data file',
       dataImportButton: 'Start Import',
       dataImporting: 'Importing...',

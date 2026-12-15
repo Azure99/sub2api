@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -511,7 +512,10 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
 	delete(accountExtra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(accountExtra, OpenCodeGoUsageSnapshotExtraKey)
-	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
+	accountExtra, err := prepareAccountCreationFingerprint(input, accountExtra)
+	if err != nil {
+		return nil, err
+	}
 	account := &Account{
 		Name:        input.Name,
 		Notes:       normalizeAccountNotes(input.Notes),
@@ -641,6 +645,24 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
+	var migrationTx *dbent.Tx
+	if input.CreationMode == AccountCreationDeviceIdentityMigration {
+		if dbent.TxFromContext(ctx) != nil {
+			return nil, infraerrors.BadRequest("ACCOUNT_DEVICE_MIGRATION_OUTER_TRANSACTION_UNSUPPORTED", "device identity migration must own its creation transaction")
+		}
+		if s.entClient == nil {
+			return nil, infraerrors.InternalServer("ACCOUNT_MIGRATION_TRANSACTION_REQUIRED", "device identity migration requires a database transaction")
+		}
+		migrationTx, err = s.entClient.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = migrationTx.Rollback() }()
+		ctx = dbent.NewTxContext(ctx, migrationTx)
+		if err := lockAndCheckMigratedDeviceIdentity(ctx, migrationTx, account); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, err
 	}
@@ -680,6 +702,11 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		}
 	})
 
+	if migrationTx != nil {
+		if err := migrationTx.Commit(); err != nil {
+			return nil, err
+		}
+	}
 	return account, nil
 }
 

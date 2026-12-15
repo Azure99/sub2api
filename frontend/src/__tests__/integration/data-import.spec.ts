@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
+import type { AdminDataImportResult } from '@/types'
 
 const showError = vi.fn()
 const showSuccess = vi.fn()
@@ -130,7 +131,8 @@ describe('ImportDataModal', () => {
       data: expect.objectContaining({
         accounts: [{ name: 'a' }]
       }),
-      skip_default_group_bind: true
+      skip_default_group_bind: true,
+      preserve_device_identity: false
     })
   })
 
@@ -170,7 +172,8 @@ describe('ImportDataModal', () => {
         proxies: [{ proxy_key: 'p' }],
         accounts: [{ name: 'a' }, { name: 'b' }]
       }),
-      skip_default_group_bind: true
+      skip_default_group_bind: true,
+      preserve_device_identity: false
     })
     expect(showSuccess).toHaveBeenCalledWith('admin.accounts.dataImportSuccess')
   })
@@ -210,5 +213,121 @@ describe('ImportDataModal', () => {
 
     expect(wrapper.emitted('imported')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('sends the whole migration batch and displays duplicate and ineligible account errors', async () => {
+    const { adminAPI } = await import('@/api/admin')
+    const deviceAccount = {
+      name: 'migrated-device',
+      platform: 'openai',
+      type: 'oauth',
+      credentials: {
+        access_token: 'fixture-access-token',
+        refresh_token: 'fixture-refresh-token',
+        id_token: 'fixture-id-token'
+      },
+      extra: {
+        codex_fingerprint_mode: 'device',
+        codex_fingerprint_seed: '11111111-1111-4111-8111-111111111111'
+      }
+    }
+    const ineligibleAccount = {
+      name: 'other-platform',
+      platform: 'anthropic',
+      type: 'oauth',
+      credentials: { access_token: 'fixture-other-token' }
+    }
+    vi.mocked(adminAPI.accounts.importData).mockResolvedValue({
+      proxy_created: 0,
+      proxy_reused: 0,
+      proxy_failed: 0,
+      account_created: 1,
+      account_failed: 2,
+      errors: [
+        { kind: 'account', name: deviceAccount.name, message: 'Device identity already exists' },
+        { kind: 'account', name: ineligibleAccount.name, message: 'OpenAI OAuth device account required' }
+      ]
+    })
+
+    const wrapper = mountModal()
+    const input = wrapper.find('input[type="file"]')
+    setInputFiles(input.element, [
+      makeJsonFile('source.json', JSON.stringify({ proxies: [], accounts: [deviceAccount] })),
+      makeJsonFile('duplicate.json', JSON.stringify({
+        proxies: [],
+        accounts: [deviceAccount, ineligibleAccount]
+      }))
+    ])
+    await input.trigger('change')
+    await wrapper.find('input[type="checkbox"]').setValue(true)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(adminAPI.accounts.importData).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.importData).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        accounts: [deviceAccount, deviceAccount, ineligibleAccount]
+      }),
+      skip_default_group_bind: true,
+      preserve_device_identity: true
+    })
+    expect(wrapper.text()).toContain('migrated-device — Device identity already exists')
+    expect(wrapper.text()).toContain('other-platform — OpenAI OAuth device account required')
+    expect(showError).toHaveBeenCalledWith('admin.accounts.dataImportCompletedWithErrors')
+    expect(wrapper.emitted('imported')).toBeUndefined()
+
+    const cancelButton = wrapper.findAll('button').find((button) => button.text() === 'common.cancel')
+    expect(cancelButton).toBeDefined()
+    await cancelButton!.trigger('click')
+    expect(wrapper.emitted('imported')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('starts with ordinary import and resets the migration choice when reopened', async () => {
+    const wrapper = mountModal()
+    const checkbox = wrapper.find<HTMLInputElement>('input[type="checkbox"]')
+    expect(checkbox.element.checked).toBe(false)
+
+    await checkbox.setValue(true)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+
+    expect(checkbox.element.checked).toBe(false)
+  })
+
+  it('disables the migration choice while the import is pending', async () => {
+    const { adminAPI } = await import('@/api/admin')
+    let completeImport!: (result: AdminDataImportResult) => void
+    const pendingImport = new Promise<AdminDataImportResult>((resolve) => {
+      completeImport = resolve
+    })
+    vi.mocked(adminAPI.accounts.importData).mockReturnValue(pendingImport)
+
+    const wrapper = mountModal()
+    const input = wrapper.find('input[type="file"]')
+    setInputFiles(input.element, [
+      makeJsonFile('source.json', JSON.stringify({ proxies: [], accounts: [{ name: 'source' }] }))
+    ])
+    await input.trigger('change')
+    const checkbox = wrapper.find<HTMLInputElement>('input[type="checkbox"]')
+    await checkbox.setValue(true)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(checkbox.element.disabled).toBe(true)
+    expect(adminAPI.accounts.importData).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.importData).toHaveBeenCalledWith(expect.objectContaining({
+      preserve_device_identity: true
+    }))
+
+    completeImport({
+      proxy_created: 0,
+      proxy_reused: 0,
+      proxy_failed: 0,
+      account_created: 1,
+      account_failed: 0
+    })
+    await flushPromises()
+    expect(checkbox.element.disabled).toBe(false)
   })
 })

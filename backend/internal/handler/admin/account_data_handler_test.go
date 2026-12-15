@@ -102,12 +102,19 @@ func TestExportDataIncludesSecrets(t *testing.T) {
 	}
 	adminSvc.accounts = []service.Account{
 		{
-			ID:          21,
-			Name:        "account",
-			Platform:    service.PlatformOpenAI,
-			Type:        service.AccountTypeOAuth,
-			Credentials: map[string]any{"token": "secret"},
-			Extra:       map[string]any{"note": "x"},
+			ID:       21,
+			Name:     "account",
+			Platform: service.PlatformOpenAI,
+			Type:     service.AccountTypeOAuth,
+			Credentials: map[string]any{
+				"token":         "secret",
+				"refresh_token": "latest-exported-refresh",
+				"id_token":      "exported-id-token",
+			},
+			Extra: map[string]any{
+				"note":                   "x",
+				"codex_fingerprint_seed": "7c055f22-a817-4f1f-8e71-b714d2cf37a1",
+			},
 			ProxyID:     &proxyID,
 			Concurrency: 3,
 			Priority:    50,
@@ -129,6 +136,9 @@ func TestExportDataIncludesSecrets(t *testing.T) {
 	require.Equal(t, "pass", resp.Data.Proxies[0].Password)
 	require.Len(t, resp.Data.Accounts, 1)
 	require.Equal(t, "secret", resp.Data.Accounts[0].Credentials["token"])
+	require.Equal(t, "latest-exported-refresh", resp.Data.Accounts[0].Credentials["refresh_token"])
+	require.Equal(t, "exported-id-token", resp.Data.Accounts[0].Credentials["id_token"])
+	require.Equal(t, "7c055f22-a817-4f1f-8e71-b714d2cf37a1", resp.Data.Accounts[0].Extra["codex_fingerprint_seed"])
 }
 
 func TestExportDataWithoutProxies(t *testing.T) {

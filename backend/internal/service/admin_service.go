@@ -408,7 +408,8 @@ type UpdateGroupInput struct {
 }
 
 type CreateAccountInput struct {
-	ProxyMode          string // 受限写入在验权后选择代理。
+	CreationMode       AccountCreationMode `json:"-"` // Only the data-import handler supplies migration intent.
+	ProxyMode          string              // 受限写入在验权后选择代理。
 	Name               string
 	Notes              *string
 	Platform           string

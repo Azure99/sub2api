@@ -73,8 +73,9 @@ type DataAccount struct {
 }
 
 type DataImportRequest struct {
-	Data                 DataPayload `json:"data"`
-	SkipDefaultGroupBind *bool       `json:"skip_default_group_bind"`
+	Data                   DataPayload `json:"data"`
+	SkipDefaultGroupBind   *bool       `json:"skip_default_group_bind"`
+	PreserveDeviceIdentity bool        `json:"preserve_device_identity,omitempty"`
 }
 
 type DataImportResult struct {
@@ -431,9 +432,15 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 			}
 		}
 
-		enrichCredentialsFromIDToken(&item)
+		creationMode := service.AccountCreationMode("")
+		if req.PreserveDeviceIdentity {
+			creationMode = service.AccountCreationDeviceIdentityMigration
+		} else {
+			enrichCredentialsFromIDToken(&item)
+		}
 
 		accountInput := &service.CreateAccountInput{
+			CreationMode:         creationMode,
 			Name:                 item.Name,
 			Notes:                item.Notes,
 			Platform:             item.Platform,
