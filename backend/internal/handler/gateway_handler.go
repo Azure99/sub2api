@@ -1123,7 +1123,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			if delegated {
-				h.recordDelegatedCyberPolicyIfMarked(c, currentAPIKey, account, currentSubscription, reqModel, err != nil, attemptBody, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
+				h.recordDelegatedCyberPolicyIfMarked(
+					c, currentAPIKey, account, currentSubscription, reqModel,
+					err != nil, delegatedResult, attemptBody,
+					clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""),
+				)
 			}
 
 			// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"

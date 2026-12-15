@@ -132,9 +132,10 @@ func TestReadOpenAICompatBufferedTerminal_EmptyTerminalOutputGainsHostedItems(t 
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 
-	response, _, acc, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	terminal, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(bufferedHostedItemsSSE), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
+	response := terminal.Response
 	require.NotNil(t, response)
 
 	var types []string
@@ -144,7 +145,7 @@ func TestReadOpenAICompatBufferedTerminal_EmptyTerminalOutputGainsHostedItems(t 
 	require.Equal(t, []string{"web_search_call", "image_generation_call", "message"}, types)
 
 	// The handler supplements the output afterwards; the text must not be added twice.
-	acc.SupplementResponseOutput(response)
+	terminal.Accumulator.SupplementResponseOutput(response)
 	require.Len(t, response.Output, 3)
 }
 
@@ -160,9 +161,10 @@ func TestReadOpenAICompatBufferedTerminal_HostedItemsWithoutOutputIndexKeepArriv
 		bufferedHostedItemsCompleted,
 	)
 
-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	terminal, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
+	response := terminal.Response
 
 	var ids []string
 	for _, item := range response.Output {
@@ -352,9 +354,10 @@ func readBufferedOutputItems(t *testing.T, sse string) []string {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+	terminal, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
 	require.NoError(t, err)
+	response := terminal.Response
 	require.NotNil(t, response)
 	var items []string
 	for _, item := range response.Output {

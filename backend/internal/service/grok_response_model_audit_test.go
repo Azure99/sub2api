@@ -477,10 +477,10 @@ func grokAuditReadBufferedPriors(t *testing.T, account *Account, sse string) (st
 	t.Helper()
 	c, _ := grokAuditContext("/v1/messages")
 	resp := grokAuditHTTPResponse("text/event-stream", sse)
-	response, _, _, prior, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", "req-bound")
+	terminal, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", "req-bound")
 	require.NoError(t, err)
-	require.NotNil(t, response)
-	return response.Model, prior
+	require.NotNil(t, terminal.Response)
+	return terminal.Response.Model, terminal.PriorModels
 }
 
 func grokAuditPriorModelSSE(repeats int, repeated, late, terminal string) string {

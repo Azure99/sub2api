@@ -1394,14 +1394,18 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
 	// usage from compatible upstreams on any event type.
-	if !bytes.Contains(data, []byte(`"usage"`)) {
+	if !bytes.Contains(data, []byte(`"usage"`)) && !JSONMayEscapePlainASCII(data) {
 		return
 	}
 	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
 	if !ok {
 		return
 	}
-	if openAIStreamEventTypeIsTerminal(effectiveOpenAISSEEventType(data, eventType)) {
+	mergeOpenAISSEUsageForEvent(usage, parsedUsage, effectiveOpenAISSEEventType(data, eventType))
+}
+
+func mergeOpenAISSEUsageForEvent(usage *OpenAIUsage, parsedUsage OpenAIUsage, eventType string) {
+	if openAIStreamEventTypeIsTerminal(eventType) {
 		if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
 			return
 		}
