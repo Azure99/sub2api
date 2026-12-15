@@ -696,13 +696,15 @@ type codexModelsPinnedHTTPUpstream struct {
 	service.HTTPUpstream
 	mu       sync.Mutex
 	calls    []int64
+	requests []*http.Request
 	bodies   map[int64]string
 	statuses map[int64]int
 }
 
-func (u *codexModelsPinnedHTTPUpstream) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+func (u *codexModelsPinnedHTTPUpstream) Do(request *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
 	u.calls = append(u.calls, accountID)
+	u.requests = append(u.requests, request.Clone(context.Background()))
 	u.mu.Unlock()
 	if status, ok := u.statuses[accountID]; ok {
 		return &http.Response{
@@ -730,6 +732,12 @@ func (u *codexModelsPinnedHTTPUpstream) accountIDs() []int64 {
 	ids := append([]int64(nil), u.calls...)
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
+}
+
+func (u *codexModelsPinnedHTTPUpstream) sentRequests() []*http.Request {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]*http.Request(nil), u.requests...)
 }
 
 func newPinnedCodexAccount(id int64, status string, schedulable bool, rateLimited bool) service.Account {

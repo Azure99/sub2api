@@ -38,13 +38,14 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		return
 	}
 
+	modelsRequestContext := service.WithCodexModelsNativeResidency(c.Request.Context(), c.Request.Header)
 	ifNoneMatch := c.GetHeader("If-None-Match")
 	// 固定账号分支：开启后只用选定账号拉取 manifest，不经过调度器；
 	// 全部不可用/全部失败时按 FallbackToScheduler 决定回退调度器或返回错误。
 	if apiKey.Group.Platform == service.PlatformOpenAI &&
 		apiKey.Group.CodexModelsManifestConfig.Enabled {
 		pinnedManifest, pinnedAccount, pinnedErr := h.gatewayService.FetchPinnedCodexModelsManifest(
-			c.Request.Context(),
+			modelsRequestContext,
 			apiKey.Group,
 			c.Query("client_version"),
 		)
@@ -102,6 +103,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	switchCount := 0
 	var lastUpstreamErr error
+	lastCredentialWasDevice := false
 
 	for {
 		account, err := h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, "", "", failedAccountIDs)
@@ -110,7 +112,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 				return
 			}
 			if lastUpstreamErr != nil {
-				if h.writeLocalCodexModelsFallback(c, apiKey.Group, lastUpstreamErr) {
+				if !lastCredentialWasDevice && h.writeLocalCodexModelsFallback(c, apiKey.Group, lastUpstreamErr) {
 					return
 				}
 				h.errorResponse(c, infraerrors.Code(lastUpstreamErr), "upstream_error", infraerrors.Message(lastUpstreamErr))
@@ -124,7 +126,10 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 
 		// The client ETag represents the final group-specific body, so fetch the
 		// source manifest before applying local filtering and alias metadata.
-		manifest, err := h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), "")
+		manifest, credentialMode, err := h.gatewayService.FetchCodexModelsManifestWithCredentialMode(modelsRequestContext, account, c.Query("client_version"), "")
+		if credentialMode != "" {
+			lastCredentialWasDevice = credentialMode == "device"
+		}
 		if err != nil {
 			if c.Request.Context().Err() != nil {
 				return
@@ -140,7 +145,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 				// upstream without a usable /models endpoint must not break the
 				// client model picker while the group can describe its models
 				// locally (#5252).
-				if h.writeLocalCodexModelsFallback(c, apiKey.Group, err) {
+				if !lastCredentialWasDevice && h.writeLocalCodexModelsFallback(c, apiKey.Group, err) {
 					return
 				}
 			}
@@ -149,7 +154,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		}
 		// A 2xx manifest with no models is as unusable as a failed request for
 		// Codex clients. Prefer the local catalog when one exists.
-		if service.CodexModelsManifestIsEmpty(manifest.Body) && h.writeLocalCodexModelsFallback(c, apiKey.Group, errors.New("upstream returned an empty models manifest")) {
+		if !lastCredentialWasDevice && service.CodexModelsManifestIsEmpty(manifest.Body) && h.writeLocalCodexModelsFallback(c, apiKey.Group, errors.New("upstream returned an empty models manifest")) {
 			return
 		}
 		if err := h.gatewayService.CompleteAPIKeyCodexModelsManifestForClient(manifest, account); err != nil {

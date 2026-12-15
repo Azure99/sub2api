@@ -119,6 +119,8 @@ type OpenAIModelsResponse struct {
 	upstreamSourceBody           []byte
 	convertedFromOpenAIModelList bool
 	NotModified                  bool
+	// credentialMode is the mode used for the successful fetch or revalidation.
+	credentialMode codexFingerprintMode
 }
 
 // BuildGroupConfiguredCodexModelsManifest builds a Codex catalog from configured
@@ -1624,11 +1626,12 @@ func codexModelWithVisibility(rawModel json.RawMessage, visibility string) (json
 }
 
 type codexModelsManifestUpstreamError struct {
-	err        error
-	retryable  bool
-	statusCode int
-	headers    http.Header
-	body       []byte
+	err            error
+	retryable      bool
+	statusCode     int
+	headers        http.Header
+	body           []byte
+	credentialMode codexFingerprintMode
 }
 
 func (e *codexModelsManifestUpstreamError) Error() string { return e.err.Error() }
@@ -1736,8 +1739,10 @@ type openAIModelsRequest struct {
 	accountID           int64
 	credentialAccountID int64
 	credentialAccount   *Account
+	selectedAccount     *Account
 	accountConcurrency  int
 	useAPIKeyUpstream   bool
+	deviceMode          bool
 	// Cached bodies have already been converted to their requested format.
 	standardModelsList bool
 }
@@ -1820,20 +1825,48 @@ func (c *openAIModelsCache) set(key string, manifest *OpenAIModelsResponse, now 
 	}
 }
 
-// FetchCodexModelsManifest fetches the live Codex models manifest from either
-// the ChatGPT backend for OAuth accounts or a custom upstream for API key accounts.
+// FetchCodexModelsManifestWithCredentialMode fetches the live Codex models manifest
+// from the ChatGPT backend for OAuth accounts or a custom upstream for API key accounts.
 //
 // After validating the stable top-level envelope, OAuth response bodies are
 // passed through verbatim. Custom API key manifests receive only the narrowly
 // scoped compatibility adjustments required by custom-provider Codex clients.
-func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+//
+// It returns the credential mode used by a valid
+// cached/shared manifest or an actual upstream attempt. Preparation failures
+// return no mode, so they cannot replace a preceding attempt's source.
+func (s *OpenAIGatewayService) FetchCodexModelsManifestWithCredentialMode(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*OpenAIModelsResponse, codexFingerprintMode, error) {
+	return s.fetchCodexModelsManifest(ctx, account, clientVersion, ifNoneMatch, codexModelsScheduledDiscovery)
+}
+
+type codexModelsDiscoveryMode uint8
+
+const (
+	codexModelsScheduledDiscovery codexModelsDiscoveryMode = iota
+	codexModelsPinnedDiscovery
+)
+
+func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string, discoveryMode codexModelsDiscoveryMode) (*OpenAIModelsResponse, codexFingerprintMode, error) {
 	if account == nil {
-		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
+		return nil, "", infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
 	credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
+		return nil, "", infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
 	}
+	credAccount = snapshotOAuthRefreshAccount(credAccount)
+	manifest, err := s.fetchCodexModelsManifestForCredential(ctx, account, credAccount, clientVersion, ifNoneMatch, discoveryMode)
+	var upstreamErr *codexModelsManifestUpstreamError
+	if errors.As(err, &upstreamErr) && upstreamErr.credentialMode != "" {
+		return manifest, upstreamErr.credentialMode, err
+	}
+	if manifest != nil {
+		return manifest, manifest.credentialMode, err
+	}
+	return nil, "", err
+}
+
+func (s *OpenAIGatewayService) fetchCodexModelsManifestForCredential(ctx context.Context, account, credAccount *Account, clientVersion, ifNoneMatch string, discoveryMode codexModelsDiscoveryMode) (*OpenAIModelsResponse, error) {
 
 	clientVersion = strings.TrimSpace(clientVersion)
 	if clientVersion == "" || account.GetCodexFingerprintMode() == codexFingerprintDevice {
@@ -1909,6 +1942,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		headerVersion = identity.version
 	}
 	headers.Set("Version", headerVersion)
+	if values := codexModelsNativeResidencyValues(ctx, account); values != nil {
+		headers[http.CanonicalHeaderKey("x-openai-internal-codex-residency")] = append([]string(nil), values...)
+	}
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1922,8 +1958,10 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		accountID:           account.ID,
 		credentialAccountID: credAccount.ID,
 		credentialAccount:   credAccount,
+		selectedAccount:     account,
 		accountConcurrency:  account.Concurrency,
 		useAPIKeyUpstream:   useAPIKeyUpstream,
+		deviceMode:          account.GetCodexFingerprintMode() == codexFingerprintDevice && !credAccount.IsOpenAIAgentIdentity(),
 	}
 	if useAPIKeyUpstream {
 		return s.fetchCachedOpenAIModels(ctx, request, s.fetchCodexModelsManifestUpstreamForRequest(request), ifNoneMatch)
@@ -1931,28 +1969,46 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	// OAuth 账号同样经过账号级缓存；闭包保留 agent identity 任务恢复逻辑，
 	// 错误时仍交给 handleCodexModelsManifestAccountAuthError 处理账号状态。
 	oauthFetch := func(fetchCtx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error) {
-		manifest, fetchErr := s.fetchCodexModelsManifestUpstream(fetchCtx, request, ifNoneMatch)
-		if !credAccount.IsOpenAIAgentIdentity() || !isAgentIdentityTaskInvalidCodexModelsError(fetchErr) {
-			s.handleCodexModelsManifestAccountAuthError(fetchCtx, account, credAccount, fetchErr)
-			return manifest, fetchErr
-		}
-		expectedTaskID := strings.TrimSpace(credAccount.GetCredential("task_id"))
-		if recoverErr := s.recoverAgentIdentityTask(fetchCtx, credAccount, expectedTaskID); recoverErr != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "agent identity task recovery failed: %v", recoverErr)
-		}
-		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(fetchCtx, credAccount, "")
-		if authErr != nil {
-			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication after task recovery: %v", authErr)
-		}
-		request.headers.Del("Authorization")
-		request.headers.Del("ChatGPT-Account-ID")
-		for key, values := range authHeaders {
-			for _, value := range values {
-				request.headers.Add(key, value)
+		// A stale hit returns before this closure finishes. Task recovery must
+		// not mutate the resolved credential or the prepared request headers.
+		fetchCredential := snapshotOAuthRefreshAccount(credAccount)
+		fetchRequest := request
+		fetchRequest.headers = request.headers.Clone()
+		fetchRequest.credentialAccount = fetchCredential
+		if discoveryMode == codexModelsPinnedDiscovery {
+			if err := validatePinnedDeviceModelCredentials(account, fetchCredential); err != nil {
+				return nil, err
 			}
 		}
-		setOpenAIChatGPTAccountHeaders(request.headers, credAccount)
-		return s.fetchCodexModelsManifestUpstream(fetchCtx, request, ifNoneMatch)
+		manifest, fetchErr := s.fetchCodexModelsManifestUpstream(fetchCtx, fetchRequest, ifNoneMatch)
+		if !fetchCredential.IsOpenAIAgentIdentity() || !isAgentIdentityTaskInvalidCodexModelsError(fetchErr) {
+			s.handleCodexModelsManifestAccountAuthError(fetchCtx, account, fetchCredential, fetchErr)
+			return manifest, fetchErr
+		}
+		previouslySentMode := fetchCredential.GetCodexFingerprintMode()
+		expectedTaskID := strings.TrimSpace(fetchCredential.GetCredential("task_id"))
+		if recoverErr := s.recoverAgentIdentityTask(fetchCtx, fetchCredential, expectedTaskID); recoverErr != nil {
+			return nil, &codexModelsManifestUpstreamError{
+				err:            infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "agent identity task recovery failed: %v", recoverErr),
+				credentialMode: previouslySentMode,
+			}
+		}
+		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(fetchCtx, fetchCredential, "")
+		if authErr != nil {
+			return nil, &codexModelsManifestUpstreamError{
+				err:            infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication after task recovery: %v", authErr),
+				credentialMode: previouslySentMode,
+			}
+		}
+		fetchRequest.headers.Del("Authorization")
+		fetchRequest.headers.Del("ChatGPT-Account-ID")
+		for key, values := range authHeaders {
+			for _, value := range values {
+				fetchRequest.headers.Add(key, value)
+			}
+		}
+		setOpenAIChatGPTAccountHeaders(fetchRequest.headers, fetchCredential)
+		return s.fetchCodexModelsManifestUpstream(fetchCtx, fetchRequest, ifNoneMatch)
 	}
 	return s.fetchCachedOpenAIModels(ctx, request, oauthFetch, ifNoneMatch)
 }
@@ -1991,7 +2047,14 @@ func (s *OpenAIGatewayService) handleCodexModelsManifestAccountAuthError(ctx con
 	if headers == nil {
 		headers = http.Header{}
 	}
-	s.handleOpenAIAccountUpstreamError(ctx, account, upstreamErr.statusCode, headers, upstreamErr.body)
+	var source *OpenAIResultSource
+	if account.GetCodexFingerprintMode() == codexFingerprintDevice {
+		source = &OpenAIResultSource{
+			Selected:   snapshotOAuthRefreshAccount(account),
+			Credential: snapshotOAuthRefreshAccount(credAccount),
+		}
+	}
+	s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, upstreamErr.statusCode, headers, upstreamErr.body)
 }
 
 func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, request openAIModelsRequest, fetch func(ctx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error), ifNoneMatch string) (*OpenAIModelsResponse, error) {
@@ -2040,8 +2103,10 @@ func (s *OpenAIGatewayService) refreshCachedOpenAIModels(cacheKey string, reques
 			return nil, err
 		}
 		if manifest.NotModified && cached != nil {
-			s.openAIModelsCache.set(cacheKey, cached, time.Now())
-			return cached, nil
+			revalidated := *cached
+			revalidated.credentialMode = manifest.credentialMode
+			s.openAIModelsCache.set(cacheKey, &revalidated, time.Now())
+			return &revalidated, nil
 		}
 		if !manifest.NotModified {
 			s.openAIModelsCache.set(cacheKey, manifest, time.Now())
@@ -2075,6 +2140,15 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 		}
 		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		resp, err = s.httpUpstream.Do(req, request.proxyURL, request.accountID, request.accountConcurrency)
+	} else if request.deviceMode {
+		if s.httpUpstream == nil {
+			return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_UPSTREAM_NOT_CONFIGURED", "Codex models upstream HTTP client is not configured")
+		}
+		if request.selectedAccount.ProxyID != nil && request.proxyURL == "" {
+			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_PROXY_INVALID", "bound Codex models proxy was not resolved")
+		}
+		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+		resp, err = doOpenAIDeviceUpstream(s.httpUpstream, req, request.proxyURL, request.selectedAccount)
 	} else {
 		handled := false
 		if s.pluginManager != nil {
@@ -2137,7 +2211,17 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 	return &OpenAIModelsResponse{Body: body, ETag: etag, upstreamETag: etag}, nil
 }
 
-func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstream(ctx context.Context, request openAIModelsRequest, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstream(ctx context.Context, request openAIModelsRequest, ifNoneMatch string) (manifest *OpenAIModelsResponse, err error) {
+	credentialMode := request.credentialAccount.GetCodexFingerprintMode()
+	defer func() {
+		if manifest != nil {
+			manifest.credentialMode = credentialMode
+		}
+		var upstreamErr *codexModelsManifestUpstreamError
+		if errors.As(err, &upstreamErr) {
+			upstreamErr.credentialMode = credentialMode
+		}
+	}()
 	response, err := s.fetchOpenAIModelsUpstream(ctx, request, ifNoneMatch)
 	if err != nil || response.NotModified {
 		return response, err
@@ -2193,12 +2277,14 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstream(ctx context.Cont
 		}
 	}
 	etag := response.upstreamETag
-	manifest := &OpenAIModelsResponse{
+	manifest = &OpenAIModelsResponse{
 		Body:                         body,
 		ETag:                         etag,
 		upstreamETag:                 etag,
-		upstreamSourceBody:           append([]byte(nil), upstreamBody...),
 		convertedFromOpenAIModelList: convertedFromOpenAIModelList,
+	}
+	if !request.deviceMode || request.useAPIKeyUpstream {
+		manifest.upstreamSourceBody = append([]byte(nil), upstreamBody...)
 	}
 	if request.useAPIKeyUpstream && !bytes.Equal(body, upstreamBody) {
 		manifest.ETag = codexModelsManifestBodyETag(body)
@@ -2807,7 +2893,11 @@ func openAIModelsResponseForClient(manifest *OpenAIModelsResponse, ifNoneMatch s
 		return nil
 	}
 	if codexModelsManifestETagMatches(ifNoneMatch, manifest.ETag) {
-		return &OpenAIModelsResponse{ETag: manifest.ETag, NotModified: true}
+		return &OpenAIModelsResponse{
+			ETag:           manifest.ETag,
+			NotModified:    true,
+			credentialMode: manifest.credentialMode,
+		}
 	}
 	return cloneOpenAIModelsResponse(manifest)
 }
