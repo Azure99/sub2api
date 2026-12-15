@@ -70,7 +70,10 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	if len(body) == 0 {
 		return nil
 	}
+	return encodeAndReplaceCodexRequestBody(req, body)
+}
 
+func encodeAndReplaceCodexRequestBody(req *http.Request, body []byte) error {
 	encoder, err := codexRequestZstdEncoder()
 	if err != nil {
 		return fmt.Errorf("create zstd encoder: %w", err)

@@ -139,6 +139,7 @@ func TestNativeHTTPBridgePreservesSessionsAndUsesTheSelectedRowInstallation(t *t
 				require.NoError(t, err)
 				sent := upstream.requests[len(upstream.requests)-1]
 				require.Equal(t, row.ID, sent.accountID)
+				require.Equal(t, tlsfingerprint.Codex0177, sent.profile)
 				require.Equal(t, "native-session", sent.headers.Get("session-id"))
 				require.Equal(t, "native-thread", sent.headers.Get("thread-id"))
 				require.Equal(t, "native-window", sent.headers.Get("x-codex-window-id"))

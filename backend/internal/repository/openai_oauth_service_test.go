@@ -37,7 +37,10 @@ func (s *OpenAIOAuthServiceSuite) TearDownTest() {
 
 func (s *OpenAIOAuthServiceSuite) setupServer(handler http.HandlerFunc) {
 	s.srv = newLocalTestServer(s.T(), handler)
-	s.svc = &openaiOAuthService{tokenURL: s.srv.URL}
+	s.svc = &openaiOAuthService{
+		tokenURL:      s.srv.URL,
+		clientFactory: NewOpenAIPrivacyClientFactory(NewHTTPUpstream(nil)),
+	}
 }
 
 func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
@@ -55,6 +58,11 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
 		}
 		if got := r.PostForm.Get("grant_type"); got != "authorization_code" {
 			errCh <- "grant_type mismatch"
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Accept-Encoding") == "zstd,gzip" {
+			errCh <- "device refresh encoding was applied to ExchangeCode"
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -350,7 +358,7 @@ func (s *OpenAIOAuthServiceSuite) TestRefreshToken_NonSuccessStatus() {
 }
 
 func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
-	client := NewOpenAIOAuthClient()
+	client := NewOpenAIOAuthClient(NewOpenAIPrivacyClientFactory(NewHTTPUpstream(nil)))
 	svc, ok := client.(*openaiOAuthService)
 	require.True(t, ok)
 	require.Equal(t, openai.TokenURL, svc.tokenURL)
