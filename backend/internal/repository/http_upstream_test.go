@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,9 +20,78 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
+
+func TestHTTPUpstreamLogsDoNotExposeProxyCredentials(t *testing.T) {
+	var logOutput bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	configuration := &config.Config{}
+	configuration.Gateway.OpenAIHTTP2 = config.GatewayOpenAIHTTP2Config{
+		Enabled:                   true,
+		AllowProxyFallbackToHTTP1: true,
+		FallbackErrorThreshold:    1,
+	}
+	upstream, isHTTPUpstreamService := NewHTTPUpstream(configuration).(*httpUpstreamService)
+	require.True(t, isHTTPUpstreamService)
+	const accountID int64 = 101
+	const proxyURL = "http://test-proxy-user:test-proxy-password@proxy.example:8080"
+	markInFlight := false
+	enforceClientLimit := true
+	entry, err := upstream.getClientEntryWithTLS(proxyURL, accountID, 0, tlsfingerprint.Codex0177, service.HTTPUpstreamProfileOpenAI, markInFlight, enforceClientLimit)
+	require.NoError(t, err)
+	entry.client.Transport = req.HttpRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Header:     http.Header{},
+			Body:       http.NoBody,
+			Request:    request,
+		}, nil
+	})
+	ctx := service.WithHTTPUpstreamProfile(t.Context(), service.HTTPUpstreamProfileOpenAI)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://chatgpt.com/backend-api/codex/models", nil)
+	require.NoError(t, err)
+	response, err := upstream.DoWithTLS(request, proxyURL, accountID, 0, tlsfingerprint.Codex0177)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	configuration.Gateway.OpenAIResponseHeaderTimeout = 1800
+	rebuiltEntry, err := upstream.getClientEntryWithTLS(proxyURL, accountID, 0, tlsfingerprint.Codex0177, service.HTTPUpstreamProfileOpenAI, markInFlight, enforceClientLimit)
+	require.NoError(t, err)
+	upstream.recordOpenAIHTTP2Failure(service.HTTPUpstreamProfileOpenAI, upstreamProtocolModeOpenAIH2, proxyURL, errors.New("http2: protocol error"))
+	require.True(t, upstream.isOpenAIHTTP2FallbackActive(proxyURL))
+	const otherProxyURL = "http://test-proxy-user:other-proxy-password@proxy.example:8080"
+	otherCredentials, err := upstream.getClientEntryWithTLS(otherProxyURL, accountID, 0, tlsfingerprint.Codex0177, service.HTTPUpstreamProfileOpenAI, markInFlight, enforceClientLimit)
+	require.NoError(t, err)
+	require.NotSame(t, rebuiltEntry, otherCredentials, "cache isolation still distinguishes proxy credentials")
+	require.False(t, upstream.isOpenAIHTTP2FallbackActive(otherProxyURL), "fallback state still distinguishes proxy credentials")
+	for _, invalidProxyURL := range []string{
+		"http://test-proxy-user:test-proxy-password@proxy.example%zz:8080",
+		"http://test-proxy-user:test-proxy-password@:0/",
+	} {
+		_, err := upstream.DoWithTLS(request, invalidProxyURL, accountID, 0, tlsfingerprint.Codex0177)
+		require.Error(t, err)
+	}
+	logs := logOutput.String()
+	for _, event := range []string{
+		"tls_fingerprint_enabled",
+		"tls_fingerprint_creating_new_client",
+		"tls_fingerprint_reusing_client",
+		"tls_fingerprint_evicting_stale_client",
+		"tls_fingerprint_acquire_client_failed",
+		"openai_http2_proxy_fallback_activated",
+	} {
+		require.Contains(t, logs, event)
+	}
+	for _, credential := range []string{"test-proxy-user", "test-proxy-password", "other-proxy-password"} {
+		require.NotContains(t, logs, credential)
+	}
+	require.Contains(t, logs, "proxy.example:8080")
+	requireNoUpstreamInFlight(t, upstream)
+}
 
 func TestHTTPUpstreamDoCanDisableRedirectsPerRequest(t *testing.T) {
 	var redirectedCalls atomic.Int64

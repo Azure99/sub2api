@@ -5,6 +5,43 @@ import (
 	"testing"
 )
 
+func TestParseErrorsDoNotExposeProxyCredentials(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		proxyURL      string
+		errorCategory string
+	}{
+		{
+			name:          "invalid URL escape",
+			proxyURL:      "http://test-proxy-user:test-proxy-password@proxy.example%zz:8080",
+			errorCategory: "invalid proxy URL",
+		},
+		{
+			name:          "missing host",
+			proxyURL:      "http://test-proxy-user:test-proxy-password@:0/",
+			errorCategory: "proxy URL missing host",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			trimmed, parsed, err := Parse(scenario.proxyURL)
+			if err == nil {
+				t.Fatal("invalid proxy configuration must fail")
+			}
+			if trimmed != "" || parsed != nil {
+				t.Fatal("invalid proxy configuration must not return a usable proxy")
+			}
+			if !strings.Contains(err.Error(), scenario.errorCategory) {
+				t.Errorf("expected %q error category, got %v", scenario.errorCategory, err)
+			}
+			for _, credential := range []string{"test-proxy-user", "test-proxy-password"} {
+				if strings.Contains(err.Error(), credential) {
+					t.Errorf("error exposes proxy credential %q: %v", credential, err)
+				}
+			}
+		})
+	}
+}
+
 func TestParse_空字符串直连(t *testing.T) {
 	trimmed, parsed, err := Parse("")
 	if err != nil {
@@ -120,7 +157,7 @@ func TestParse_含密码URL脱敏(t *testing.T) {
 		t.Error("升级后应保留 UserInfo")
 	}
 
-	// 场景 2: 带密码但缺少 host（触发 Redacted 脱敏路径）
+	// 场景 2: 带密码但缺少 host（返回不含原始 URL 的错误）
 	_, _, err = Parse("http://user:secret_password@:0/")
 	if err == nil {
 		t.Fatal("缺少 host 应返回错误")

@@ -34,9 +34,14 @@ const (
 // 代理地址不可达时会一直卡到内核 TCP 重传耗尽（Linux 约 130 秒）。SOCKS5 分支会
 // 覆盖 Transport.DialContext，因此调用方在 Transport 上设置的建连超时对这条路径
 // 无效，必须在这里补上。
-var socks5ForwardDialer = &net.Dialer{
-	Timeout:   socks5DialTimeout,
-	KeepAlive: socks5DialKeepAlive,
+var socks5ForwardDialer = NewSOCKS5ForwardDialer()
+
+// NewSOCKS5ForwardDialer retains the ordinary SOCKS connection policy.
+func NewSOCKS5ForwardDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout:   socks5DialTimeout,
+		KeepAlive: socks5DialKeepAlive,
+	}
 }
 
 // ConfigureTransportProxy 根据代理 URL 配置 Transport
