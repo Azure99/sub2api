@@ -3577,7 +3577,6 @@ import {
   applyHeaderOverride,
   applyInterceptWarmup,
   applyOpenCodeGoProtocolRules,
-  applyPlanType,
   buildPlanTypeOptions,
   cloneOpenCodeGoProtocolRules,
   defaultOpenCodeProtocolRules,
@@ -4334,6 +4333,9 @@ const ignoreDefaultTierDowngrade = computed<boolean>(() =>
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
 const editPlanType = ref<string>('')
+let openedAccountPlanType = ''
+let openedAccountStatus = ''
+let openedAccountProxyID: number | null = null
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
@@ -4803,6 +4805,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.name = newAccount.name
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
+  openedAccountProxyID = form.proxy_id
   form.concurrency = newAccount.concurrency
   form.load_factor = newAccount.load_factor ?? null
   form.priority = newAccount.priority
@@ -4810,6 +4813,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.status = (newAccount.status === 'active' || newAccount.status === 'inactive' || newAccount.status === 'error')
     ? newAccount.status
     : 'active'
+  openedAccountStatus = form.status
+  openedAccountPlanType = readPlanType(newAccount.credentials as Record<string, unknown> | undefined)
   form.group_ids = newAccount.group_ids || []
   form.expires_at = newAccount.expires_at ?? null
 
@@ -5277,7 +5282,7 @@ watch(
     if (!show || !newAccount) {
       return
     }
-    if (!wasShow || newAccount !== previousAccount) {
+    if (!wasShow || newAccount.id !== previousAccount?.id) {
       syncFormFromAccount(newAccount)
       loadTLSProfiles()
     }
@@ -5909,6 +5914,15 @@ const handleSubmit = async () => {
   }
 
   const updatePayload: Record<string, unknown> = { ...form }
+  if (form.status === openedAccountStatus) {
+    delete updatePayload.status
+  }
+  if (props.account.platform === 'openai' && props.account.type === 'oauth') {
+    updatePayload.credentials_update_mode = 'configuration'
+    if (!isSparkShadow.value && form.proxy_id === openedAccountProxyID) {
+      delete updatePayload.proxy_id
+    }
+  }
   try {
     // 后端期望 proxy_id: 0 表示清除代理，而不是 null
     if (updatePayload.proxy_id === null) {
@@ -6309,7 +6323,12 @@ const handleSubmit = async () => {
     if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value) {
       const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
         ((props.account.credentials as Record<string, unknown>) || {})
-      updatePayload.credentials = applyPlanType({ ...currentCredentials }, editPlanType.value)
+      const newCredentials = { ...currentCredentials }
+      delete newCredentials.plan_type
+      if (editPlanType.value !== openedAccountPlanType) {
+        newCredentials.plan_type = editPlanType.value || null
+      }
+      updatePayload.credentials = newCredentials
     }
 
     // Antigravity: persist model mapping to credentials (applies to all antigravity types)

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -321,7 +322,7 @@ func (s *adminServiceImpl) scopedAdminTransaction(ctx context.Context, id int64,
 	if s.entClient == nil {
 		return nil, fmt.Errorf("受限写入需要数据库事务")
 	}
-	tx, err := s.entClient.Tx(ctx)
+	tx, err := s.entClient.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}

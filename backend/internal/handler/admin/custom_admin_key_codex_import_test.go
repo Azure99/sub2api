@@ -41,10 +41,7 @@ func (s *scopedCodexMemoryService) ScopedAdminUpdateCodex(ctx context.Context, i
 			return nil, err
 		}
 	}
-	if err := prepare(current, input); err != nil {
-		return nil, err
-	}
-	return s.UpdateAccount(ctx, id, input)
+	return s.updateCodexFromCurrent(ctx, current, input, prepare)
 }
 
 func TestScopedCodexImportCapturedRequestAndSafeResponse(t *testing.T) {
@@ -89,7 +86,16 @@ func TestScopedCodexImportCapturedRequestAndSafeResponse(t *testing.T) {
 
 func TestScopedCodexImportRevalidatesIdentityAndMergesFreshCredentials(t *testing.T) {
 	token := buildCodexAccessToken(t, "account", "user", time.Now().Add(time.Hour))
-	stale := service.Account{ID: 1, Credentials: map[string]any{"access_token": token, "refresh_token": "stale"}, Extra: map[string]any{"quota_used": 1}}
+	stale := service.Account{
+		ID:       1,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":  token,
+			"refresh_token": "stale",
+		},
+		Extra: map[string]any{"quota_used": 1},
+	}
 	fresh := stale
 	fresh.Credentials = map[string]any{"access_token": token, "refresh_token": "latest", "base_url": "https://example.com"}
 	fresh.Extra = map[string]any{"quota_used": 9}

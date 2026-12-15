@@ -1645,6 +1645,7 @@ export interface UpdateAccountRequest {
   notes?: string | null
   type?: AccountType
   credentials?: Record<string, unknown>
+  credentials_update_mode?: 'configuration'
   extra?: Record<string, unknown>
   proxy_id?: number | null
   concurrency?: number

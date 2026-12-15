@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -257,32 +258,11 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 		}
 		markCodexIdentitySeen(seenIdentity, item.IdentityKeys, entry.Index, item.UserID)
 
-		existing, matchedKey := index.Find(item.IdentityKeys, item.UserID)
+		existing, _ := index.Find(item.IdentityKeys, item.UserID)
 		if existing != nil && updateExisting {
-			if strings.HasPrefix(matchedKey, "account:") && item.UserID != "" &&
-				codexCredentialString(existing.Credentials, "chatgpt_user_id") == "" {
-				result.Warnings = append(result.Warnings, CodexSessionImportMessage{
-					Index:   entry.Index,
-					Name:    accountName,
-					Message: "已有账号未记录 chatgpt_user_id，已按共享的 chatgpt_account_id 匹配并回填，请确认两者属于同一用户",
-				})
-			}
-			preserveExistingRefresh := item.RefreshToken == "" &&
-				codexCredentialString(existing.Credentials, "refresh_token") != ""
-			if preserveExistingRefresh {
-				result.Warnings = append(result.Warnings, CodexSessionImportMessage{
-					Index:   entry.Index,
-					Name:    accountName,
-					Message: "已有账号包含 refresh_token，本次 accessToken-only 导入已保留自动续期凭据",
-				})
-				effectiveExpiresAt = nil
-				autoPauseOnExpired = nil
-			}
-			mergedCredentials := mergeCodexImportCredentials(existing.Credentials, credentials, item)
-			mergedExtra := mergeCodexImportMap(existing.Extra, extra)
 			updateInput := &service.UpdateAccountInput{
-				Credentials:        mergedCredentials,
-				Extra:              mergedExtra,
+				Credentials:        credentials,
+				Extra:              extra,
 				Concurrency:        req.Concurrency,
 				Priority:           req.Priority,
 				RateMultiplier:     req.RateMultiplier,
@@ -298,7 +278,28 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 				updateInput.GroupIDs = &groupIDs
 				updateInput.SkipMixedChannelCheck = skipMixedChannelCheck
 			}
-			updated, updateErr := h.adminService.UpdateAccount(ctx, existing.ID, updateInput)
+			var updateWarnings []CodexSessionImportMessage
+			updated, updateErr := h.adminService.UpdateCodexAccount(ctx, existing.ID, updateInput, func(current *service.Account, safe *service.UpdateAccountInput) error {
+				matchedKey, err := prepareCodexImportUpdate(current, safe, item)
+				if err != nil {
+					return err
+				}
+				if strings.HasPrefix(matchedKey, "account:") && item.UserID != "" && codexCredentialString(current.Credentials, "chatgpt_user_id") == "" {
+					updateWarnings = append(updateWarnings, CodexSessionImportMessage{
+						Index:   entry.Index,
+						Name:    accountName,
+						Message: "已有账号未记录 chatgpt_user_id，已按共享的 chatgpt_account_id 匹配并回填，请确认两者属于同一用户",
+					})
+				}
+				if item.RefreshToken == "" && codexCredentialString(current.Credentials, "refresh_token") != "" {
+					updateWarnings = append(updateWarnings, CodexSessionImportMessage{
+						Index:   entry.Index,
+						Name:    accountName,
+						Message: "已有账号包含 refresh_token，本次 accessToken-only 导入已保留自动续期凭据",
+					})
+				}
+				return nil
+			})
 			if updateErr != nil {
 				result.Failed++
 				result.Items = append(result.Items, CodexSessionImportItem{
@@ -314,6 +315,7 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 				})
 				continue
 			}
+			result.Warnings = append(result.Warnings, updateWarnings...)
 			if h.tokenCacheInvalidator != nil && updated != nil {
 				_ = h.tokenCacheInvalidator.InvalidateToken(ctx, updated)
 			}
@@ -1100,26 +1102,21 @@ func mergeCodexImportMap(existing, incoming map[string]any) map[string]any {
 	return out
 }
 
-func mergeCodexImportCredentials(existing, incoming map[string]any, item *codexImportAccount) map[string]any {
-	out := mergeCodexImportMap(existing, incoming)
-	if item == nil {
-		return out
+// prepareCodexImportUpdate checks the match and expiry against the locked row.
+// Credential inheritance is applied separately by the account service.
+func prepareCodexImportUpdate(current *service.Account, input *service.UpdateAccountInput, item *codexImportAccount) (string, error) {
+	if !current.IsOpenAIOAuth() {
+		return "", infraerrors.Conflict("CODEX_ACCOUNT_CHANGED", "账户身份已变更")
 	}
-	if strings.TrimSpace(item.RefreshToken) == "" {
-		if codexCredentialString(existing, "refresh_token") == "" {
-			delete(out, "refresh_token")
-			delete(out, "client_id")
-		} else {
-			out["refresh_token"] = existing["refresh_token"]
-			if clientID, ok := existing["client_id"]; ok {
-				out["client_id"] = clientID
-			}
-		}
+	matched, key := buildCodexAccountIndex([]service.Account{*current}).Find(item.IdentityKeys, item.UserID)
+	if matched == nil {
+		return "", infraerrors.Conflict("CODEX_ACCOUNT_CHANGED", "账户身份已变更")
 	}
-	if strings.TrimSpace(item.IDToken) == "" {
-		delete(out, "id_token")
+	if item.RefreshToken == "" && codexCredentialString(current.Credentials, "refresh_token") != "" {
+		input.ExpiresAt = nil
+		input.AutoPauseOnExpired = nil
 	}
-	return out
+	return key, nil
 }
 
 func codexCredentialString(credentials map[string]any, key string) string {

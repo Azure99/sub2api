@@ -535,6 +535,17 @@ func (s *stubAdminService) RecoverDuplicateAccount(ctx context.Context, id int64
 	return nil, nil
 }
 
+func (s *stubAdminService) UpdateCodexAccount(ctx context.Context, id int64, input *service.UpdateAccountInput, prepare func(*service.Account, *service.UpdateAccountInput) error) (*service.Account, error) {
+	current, err := s.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepare(current, input); err != nil {
+		return nil, err
+	}
+	return s.UpdateAccount(ctx, id, input)
+}
+
 func (s *stubAdminService) UpdateAccount(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
 	s.updateAccountCalls++
 	s.lastUpdateAccountInput = input

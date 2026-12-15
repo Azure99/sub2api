@@ -142,7 +142,7 @@ func TestApplyOAuthCredentialsRejectsMalformedOpenAILongContextBillingBeforeMuta
 	require.Zero(t, stub.updateAccountExtraCalls)
 }
 
-func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) {
+func TestApplyOAuthCredentialsPassesNewAuthorizationWithoutOldCredentials(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stub := newStubAdminService()
 	stub.getAccountResult = &service.Account{
@@ -175,9 +175,25 @@ func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) 
 	require.Equal(t, map[string]any{
 		"access_token":  "new-token",
 		"refresh_token": "new-refresh-token",
-		"model_mapping": map[string]any{"gpt-5": "gpt-5"},
-		"account_id":    "existing-account-id",
 	}, stub.lastUpdateAccountInput.Credentials)
+	require.Equal(t, service.AccountCredentialsOAuthReauthorization, stub.lastUpdateAccountInput.CredentialsUpdateMode)
+	require.Zero(t, stub.updateAccountExtraCalls)
+}
+
+func TestUpdateAccountDoesNotExposeInternalReauthorizationMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stub := newStubAdminService()
+	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.PUT("/accounts/:id", handler.Update)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPut, "/accounts/1", bytes.NewBufferString(
+		`{"credentials_update_mode":"oauth_reauthorization","credentials":{"access_token":"new-token"}}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Zero(t, stub.updateAccountCalls)
 }
 
 func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAILongContextBillingValueBeforeTokenValidation(t *testing.T) {

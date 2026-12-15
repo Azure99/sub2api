@@ -60,6 +60,30 @@ func TestBatchUpdateCredentials_AllSuccess(t *testing.T) {
 	require.Equal(t, int64(3), svc.updateCallCount.Load(), "应调用 3 次 UpdateAccount")
 }
 
+func TestBatchUpdateCredentialsOpenAIConfigurationRetainsAuthenticationIntent(t *testing.T) {
+	stub := newStubAdminService()
+	stub.getAccountResult = &service.Account{
+		ID:       1,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":  "old-access",
+			"refresh_token": "old-refresh",
+			"plan_type":     "old-plan",
+		},
+	}
+	router, _ := setupAccountHandlerWithService(stub)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/batch-update-credentials", bytes.NewBufferString(
+		`{"account_ids":[1],"field":"intercept_warmup_requests","value":true}`))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, service.AccountCredentialsConfiguration, stub.lastUpdateAccountInput.CredentialsUpdateMode)
+	require.Equal(t, true, stub.lastUpdateAccountInput.Credentials["intercept_warmup_requests"])
+	require.NotContains(t, stub.lastUpdateAccountInput.Credentials, "plan_type")
+}
+
 func TestBatchUpdateCredentials_PartialFailure(t *testing.T) {
 	// 让第 2 个账号（ID=2）更新时失败
 	svc := &failingAdminService{

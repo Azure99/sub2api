@@ -14,7 +14,7 @@ import (
 )
 
 type crsLongContextAccountRepo struct {
-	AccountRepository
+	AdminAccountRepository
 	accounts map[string]*Account
 	nextID   int64
 }
@@ -40,6 +40,34 @@ func newCRSLongContextAccountRepo(existing ...*Account) *crsLongContextAccountRe
 	return repo
 }
 
+func TestCRSSyncOpenAIReplacementDoesNotInheritUnconfirmedAuthentication(t *testing.T) {
+	const crsID = "crs-openai-1"
+	existing := &Account{
+		ID: 41, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "old-access", "refresh_token": "old-refresh", "id_token": "old-id",
+			"chatgpt_account_id": "old-workspace", "chatgpt_user_id": "old-user", "account_type": "workspace",
+			"model_mapping": map[string]any{"gpt-6.3-astra": "gpt-6.3-astra"},
+		},
+		Extra: map[string]any{"crs_account_id": crsID, "privacy_mode": PrivacyModeTrainingOff, "base_rpm": 40},
+	}
+	repo := newCRSLongContextAccountRepo(existing)
+	result := runCRSOpenAILongContextSync(t, repo, crsOpenAILongContextSource{
+		collection:  "openaiOAuthAccounts",
+		credentials: map[string]any{"access_token": "replacement-access", "plan_type": "plus"},
+	})
+	require.Len(t, result.Items, 1)
+	require.Equal(t, "updated", result.Items[0].Action)
+	stored := repo.accounts[crsID]
+	for _, key := range []string{"refresh_token", "id_token", "chatgpt_account_id", "chatgpt_user_id", "account_type"} {
+		require.NotContains(t, stored.Credentials, key)
+	}
+	require.Contains(t, stored.Credentials, "model_mapping")
+	require.False(t, stored.IsPrivacySet())
+	require.Equal(t, openAIReferralConsumer, referralProgram(stored))
+	require.Equal(t, 40, stored.Extra["base_rpm"])
+}
+
 func (r *crsLongContextAccountRepo) Create(_ context.Context, account *Account) error {
 	r.nextID++
 	account.ID = r.nextID
@@ -52,6 +80,16 @@ func (r *crsLongContextAccountRepo) Update(_ context.Context, account *Account) 
 	crsID, _ := account.Extra["crs_account_id"].(string)
 	r.accounts[crsID] = account
 	return nil
+}
+
+func (r *crsLongContextAccountRepo) UpdateWithAccountBillingSettings(ctx context.Context, account *Account, settings AccountBillingSettingsUpdate) error {
+	crsID, _ := account.Extra["crs_account_id"].(string)
+	if settings.CRSOpenAIUpdate != nil {
+		if err := MergeCRSOpenAIAccountUpdateWithCurrent(r.accounts[crsID], account, settings.CRSOpenAIUpdate); err != nil {
+			return err
+		}
+	}
+	return r.Update(ctx, account)
 }
 
 func (r *crsLongContextAccountRepo) GetByCRSAccountID(_ context.Context, crsID string) (*Account, error) {
@@ -128,7 +166,7 @@ func TestCRSSyncOpenAILongContextBilling(t *testing.T) {
 	}
 }
 
-func runCRSOpenAILongContextSync(t *testing.T, repo AccountRepository, source crsOpenAILongContextSource) *SyncFromCRSResult {
+func runCRSOpenAILongContextSync(t *testing.T, repo AdminAccountRepository, source crsOpenAILongContextSource) *SyncFromCRSResult {
 	t.Helper()
 	account := map[string]any{
 		"kind":        "openai",

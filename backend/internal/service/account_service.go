@@ -139,9 +139,23 @@ type AccountDuplicateRepository interface {
 // AccountBillingSettingsUpdate carries explicit edits to fields shared with the billing probe.
 // Omitted fields retain the values in the locked row.
 type AccountBillingSettingsUpdate struct {
+	AdminInput      *UpdateAccountInput
+	CRSOpenAIUpdate *CRSOpenAIAccountUpdate
+	// PreserveCRSLocalFingerprintSeed retains only the locked row's seed when
+	// a non-OpenAI-OAuth CRS update replaces its other fields.
+	PreserveCRSLocalFingerprintSeed                 bool
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+}
+
+// CRSOpenAIAccountUpdate carries this sync's raw authorization, extra and
+// selected proxy. Nil ProxyID retains the current proxy. Previously merged
+// fields must not be presented as fresh source data.
+type CRSOpenAIAccountUpdate struct {
+	Credentials map[string]any
+	Extra       map[string]any
+	ProxyID     *int64
 }
 
 type AccountBillingSettingsRepository interface {

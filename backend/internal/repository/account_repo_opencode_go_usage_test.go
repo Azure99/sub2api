@@ -214,7 +214,9 @@ func TestLockAndMergeAccountProbeExtraPreservesOpenCodeGoManagedState(t *testing
 
 func TestUpdateCredentialsOpenCodeGoIdentityChangeClearsManagedExtra(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := openCodeGoUsageRepositoryAccount()
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	// opencode 清理分支必须文本上先于 ollama 分支出现，否则 opencode 行的
 	// api_key/base_url 变化会被先求值的 Ollama 分支遮蔽。
 	mock.ExpectExec(`(?s)UPDATE accounts.*- 'opencode_go_usage_auto_refresh'.*- 'opencode_go_usage_snapshot'.*- 'ollama_cloud_usage_session'`).
@@ -237,7 +239,10 @@ func TestUpdateCredentialsOpenCodeGoIdentityChangeClearsManagedExtra(t *testing.
 // opencode → ollama 的 base_url 跨域变化同样必须清除 opencode 受管键（不再 eligible）。
 func TestUpdateCredentialsOpenCodeGoToOllamaCrossOverClearsManagedExtra(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := openCodeGoUsageRepositoryAccount()
+	current.Credentials["api_key"] = "same-key"
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*opencode_go_usage_auto_refresh.*opencode_go_usage_snapshot`).
 		WithArgs(`{"api_key":"same-key","base_url":"https://ollama.com/v1"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -258,7 +263,13 @@ func TestUpdateCredentialsOpenCodeGoToOllamaCrossOverClearsManagedExtra(t *testi
 // OpenCode 清理分支必须带顶层 credentials DISTINCT 守卫：凭证未变化时不能误清受管键。
 func TestUpdateCredentialsOpenCodeGoCleanupRequiresChangedCredentials(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := openCodeGoUsageRepositoryAccount()
+	current.Credentials = map[string]any{
+		"api_key":  "same-key",
+		"base_url": "https://relay.example.com/v1",
+	}
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*CASE.*AND credentials IS DISTINCT FROM \$1::jsonb`).
 		WithArgs(`{"api_key":"same-key","base_url":"https://relay.example.com/v1"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -458,7 +469,9 @@ func TestInvalidateProxyProbeSnapshotsClearsOpenCodeGoSnapshot(t *testing.T) {
 // WHEN 标记（ollama.com 基址正则片段）。
 func TestUpdateCredentialsOpenCodeBranchPrecedesOllamaBranch(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := openCodeGoUsageRepositoryAccount()
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*platform = 'opencode_go'.*\[oO\]\[lL\]\[lL\]\[aA\]\[mM\]\[aA\]`).
 		WithArgs(`{"api_key":"new-key","base_url":"https://opencode.ai/zen/go/v1"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))

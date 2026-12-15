@@ -338,6 +338,109 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it('keeps the opened OAuth form intent when the same account refreshes', async () => {
+    const account = {
+      ...buildAccount(),
+      type: 'oauth',
+      proxy_id: 11,
+      credentials: { plan_type: 'plus', chatgpt_user_id: 'old-user', expires_at: 'old-expiry' }
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('textarea').setValue('new local notes')
+    await wrapper.setProps({
+      account: {
+        ...account,
+        status: 'error',
+        proxy_id: 22,
+        credentials: { plan_type: 'pro', chatgpt_user_id: 'new-user', expires_at: 'new-expiry' }
+      }
+    })
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload.credentials_update_mode).toBe('configuration')
+    expect(payload.notes).toBe('new local notes')
+    expect(payload).not.toHaveProperty('status')
+    expect(payload).not.toHaveProperty('proxy_id')
+    expect(payload.credentials).not.toHaveProperty('plan_type')
+    wrapper.unmount()
+  })
+
+  it('omits the untouched OAuth proxy when the background fallback has not refreshed the open form', async () => {
+    const account = { ...buildOpenAIOAuthParentAccount(), proxy_id: 11 }
+    updateAccountMock.mockReset().mockResolvedValue({ ...account, proxy_id: 22 })
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    await wrapper.get('textarea').setValue('notes after background fallback')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload.notes).toBe('notes after background fallback')
+    expect(payload).not.toHaveProperty('proxy_id')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { description: 'switch', selectedProxyID: 33, submittedProxyID: 33 },
+    { description: 'clear', selectedProxyID: null, submittedProxyID: 0 }
+  ])('submits an explicit OAuth proxy $description', async ({ selectedProxyID, submittedProxyID }) => {
+    const account = { ...buildOpenAIOAuthParentAccount(), proxy_id: 11 }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    wrapper.getComponent({ name: 'ProxySelector' }).vm.$emit('update:modelValue', selectedProxyID)
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.proxy_id).toBe(submittedProxyID)
+    wrapper.unmount()
+  })
+
+  it('keeps the existing API key proxy payload when the selection is untouched', async () => {
+    const account = { ...buildAccount(), proxy_id: 11 }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.proxy_id).toBe(11)
+    wrapper.unmount()
+  })
+
+  it.each(['plus', ''])('submits an explicitly selected OAuth plan %s and status', async (plan) => {
+    const account = { ...buildAccount(), type: 'oauth', credentials: { plan_type: 'pro' } }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const planSelect = wrapper.findAll('select').find((select) => select.find('option[value="plus"]').exists())
+    const statusSelect = wrapper.findAll('select').find((select) => select.find('option[value="inactive"]').exists())
+    expect(planSelect).toBeDefined()
+    expect(statusSelect).toBeDefined()
+    await planSelect!.setValue(plan)
+    await statusSelect!.setValue('inactive')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload.credentials.plan_type).toBe(plan || null)
+    expect(payload.status).toBe('inactive')
+    wrapper.unmount()
+  })
+
   it('uses the saved connection until the administrator changes the upstream', async () => {
     const account = buildAccount()
     account.notes = 'local notes'

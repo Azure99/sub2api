@@ -143,24 +143,25 @@ type CreateAccountRequest struct {
 // UpdateAccountRequest represents update account request
 // 使用指针类型来区分"未提供"和"设置为0"
 type UpdateAccountRequest struct {
-	Name                    string         `json:"name"`
-	Notes                   *string        `json:"notes"`
-	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
-	Credentials             map[string]any `json:"credentials"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             *int           `json:"concurrency"`
-	Priority                *int           `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	Status                  string         `json:"status" binding:"omitempty,oneof=active inactive error"`
-	GroupIDs                *[]int64       `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
-	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Name                    string                               `json:"name"`
+	Notes                   *string                              `json:"notes"`
+	Type                    string                               `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
+	Credentials             map[string]any                       `json:"credentials"`
+	CredentialsUpdateMode   service.AccountCredentialsUpdateMode `json:"credentials_update_mode" binding:"omitempty,oneof=configuration"`
+	Extra                   map[string]any                       `json:"extra"`
+	ProxyID                 *int64                               `json:"proxy_id"`
+	Concurrency             *int                                 `json:"concurrency"`
+	Priority                *int                                 `json:"priority"`
+	RateMultiplier          *float64                             `json:"rate_multiplier"`
+	LoadFactor              *int                                 `json:"load_factor"`
+	Status                  string                               `json:"status" binding:"omitempty,oneof=active inactive error"`
+	GroupIDs                *[]int64                             `json:"group_ids"`
+	ExpiresAt               *int64                               `json:"expires_at"`
+	AutoPauseOnExpired      *bool                                `json:"auto_pause_on_expired"`
+	ProbeEnabled            *bool                                `json:"upstream_billing_probe_enabled"`
+	GroupSyncEnabled        *bool                                `json:"upstream_billing_group_sync_enabled"`
+	RateSyncEnabled         *bool                                `json:"upstream_billing_rate_sync_enabled"`
+	ConfirmMixedChannelRisk *bool                                `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
@@ -1190,6 +1191,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		Notes:                 req.Notes,
 		Type:                  req.Type,
 		Credentials:           req.Credentials,
+		CredentialsUpdateMode: req.CredentialsUpdateMode,
 		Extra:                 req.Extra,
 		ProxyID:               req.ProxyID,
 		Concurrency:           req.Concurrency, // 指针类型，nil 表示未提供
@@ -1608,11 +1610,9 @@ type ApplyOAuthCredentialsRequest struct {
 //
 // 与通用 PUT /:id (Update) 接口的关键区别：
 //   - 仅接收 type / credentials / extra 三个字段（不接受 concurrency / rpm / quota_* 等可能误传的字段）
-//   - Extra 走 UpdateAccountExtra(JSONB key 级合并)，**绝不**全量覆盖；
-//     避免 base_rpm / window_cost_limit / max_sessions / quota_* / privacy_mode
-//     等持久化配置在重新授权后丢失
-//   - 内置 ClearError + InvalidateToken，避免前端额外两次调用，
-//     并修复旧路径未失效 token 缓存导致重新授权后立即 401 的隐性 bug
+//   - 新授权材料、Extra 增量及清旧错误在同一账号行锁事务保存；保留本地配置，
+//     仅撤销不再属于当前 owner 的上游事实。
+//   - 提交后失效 token cache，不再按账号 ID 清除新授权可能刚登记的错误。
 //
 // 与 /refresh 的区别：/refresh 用现有 refresh_token 换 access_token（无用户交互），
 // 本接口承接前端完成完整 OAuth 流程后的落库步骤。
@@ -1654,61 +1654,15 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
-	// Re-auth only returns authentication fields. Preserve account configuration
-	// stored alongside them (for example model_mapping), while allowing the new
-	// OAuth values to replace their existing counterparts.
-	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
-	// Drop SSO/password residue; re-auth must leave only OAuth tokens on disk.
-	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
-
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
-		Type:        req.Type,
-		Credentials: req.Credentials,
+		Type:                  req.Type,
+		Credentials:           req.Credentials,
+		CredentialsUpdateMode: service.AccountCredentialsOAuthReauthorization,
+		OAuthExtra:            req.Extra,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
-	}
-
-	// 增量合并 Extra（JSONB key 级 merge，绝不覆盖 base_rpm / window_cost_limit /
-	// max_sessions / quota_* / privacy_mode 等持久化键）。
-	// best-effort：失败仅记日志；下方 ClearAccountError 会从 DB 重新读取最新 account，
-	// 因此响应里的 extra 始终以 DB 为准——这里不需要手动维护内存快照。
-	if len(req.Extra) > 0 {
-		if extraErr := h.adminService.UpdateAccountExtra(ctx, accountID, req.Extra); extraErr != nil {
-			extraKeys := make([]string, 0, len(req.Extra))
-			for k := range req.Extra {
-				extraKeys = append(extraKeys, k)
-			}
-			slog.Error("apply_oauth_credentials.update_extra_failed",
-				"account_id", accountID,
-				"extra_keys", extraKeys,
-				"err", extraErr,
-			)
-		}
-	}
-
-	// Successful re-auth clears the soft spending-limit reauth flag for Grok.
-	if existing.Platform == service.PlatformGrok {
-		if clearErr := h.adminService.UpdateAccountExtra(ctx, accountID, map[string]any{
-			"grok_needs_reauth":        false,
-			"grok_needs_reauth_reason": "",
-			"grok_needs_reauth_at":     "",
-		}); clearErr != nil {
-			slog.Warn("apply_oauth_credentials.clear_grok_reauth_failed",
-				"account_id", accountID,
-				"err", clearErr,
-			)
-		}
-	}
-
-	if cleared, clearErr := h.adminService.ClearAccountError(ctx, accountID); clearErr != nil {
-		slog.Warn("apply_oauth_credentials.clear_error_failed",
-			"account_id", accountID,
-			"err", clearErr,
-		)
-	} else if cleared != nil {
-		updatedAccount = cleared
 	}
 
 	if h.tokenCacheInvalidator != nil && updatedAccount.IsOAuth() {
@@ -2275,8 +2229,9 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 
 	// 阶段一：预验证所有账号存在，收集 credentials
 	type accountUpdate struct {
-		ID          int64
-		Credentials map[string]any
+		ID                    int64
+		Credentials           map[string]any
+		CredentialsUpdateMode service.AccountCredentialsUpdateMode
 	}
 	updates := make([]accountUpdate, 0, len(req.AccountIDs))
 	for _, accountID := range req.AccountIDs {
@@ -2289,7 +2244,12 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 			account.Credentials = make(map[string]any)
 		}
 		account.Credentials[req.Field] = req.Value
-		updates = append(updates, accountUpdate{ID: accountID, Credentials: account.Credentials})
+		var credentialsUpdateMode service.AccountCredentialsUpdateMode
+		if account.IsOpenAIOAuth() {
+			credentialsUpdateMode = service.AccountCredentialsConfiguration
+			delete(account.Credentials, "plan_type")
+		}
+		updates = append(updates, accountUpdate{ID: accountID, Credentials: account.Credentials, CredentialsUpdateMode: credentialsUpdateMode})
 	}
 
 	// 阶段二：依次更新，返回每个账号的成功/失败明细，便于调用方重试
@@ -2299,7 +2259,7 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 	failedIDs := make([]int64, 0, len(updates))
 	results := make([]gin.H, 0, len(updates))
 	for _, u := range updates {
-		updateInput := &service.UpdateAccountInput{Credentials: u.Credentials}
+		updateInput := &service.UpdateAccountInput{Credentials: u.Credentials, CredentialsUpdateMode: u.CredentialsUpdateMode}
 		if _, err := h.adminService.UpdateAccount(ctx, u.ID, updateInput); err != nil {
 			failed++
 			failedIDs = append(failedIDs, u.ID)

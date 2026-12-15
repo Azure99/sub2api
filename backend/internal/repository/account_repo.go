@@ -114,8 +114,8 @@ func NewAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache se
 	return newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
 }
 
-// NewAdminAccountRepository exposes the account repository's atomic duplication capability
-// as an explicit dependency of the admin service.
+// NewAdminAccountRepository exposes atomic account edits and duplication as
+// explicit dependencies of administrative writers.
 func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache) service.AdminAccountRepository {
 	return newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
 }
@@ -448,7 +448,16 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 
 func (r *accountRepository) Update(ctx context.Context, account *service.Account) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.Update(ctx, account)
+		if err := scoped.Update(ctx, account); err != nil {
+			return err
+		}
+		// Scoped services own their final snapshot publication.
+		if adminaccess.RestrictedFromContext(ctx) == nil {
+			service.AfterAccountCommit(ctx, func(commitCtx context.Context) {
+				r.syncSchedulerAccountSnapshot(commitCtx, account.ID)
+			})
+		}
+		return nil
 	}
 	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true})
 }
@@ -481,7 +490,7 @@ func (r *accountRepository) updateAccount(
 		client = contextTx.Client()
 	} else {
 		var err error
-		tx, err = r.client.Tx(ctx)
+		tx, err = beginReadCommittedAccountTransaction(ctx, r.client)
 		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
 			return err
 		}
@@ -513,8 +522,13 @@ func (r *accountRepository) updateAccount(
 	account.UpdatedAt = updated.UpdatedAt
 	// 普通账号编辑（如 model_mapping / credentials）也需要立即刷新单账号快照，
 	// 否则网关在 outbox worker 延迟或异常时仍可能读到旧配置。
-	if contextTx == nil {
+	if tx != nil {
 		r.syncSchedulerAccountSnapshot(baseCtx, account.ID)
+	} else if contextTx != nil && adminaccess.RestrictedFromContext(ctx) == nil {
+		// Scoped services own their final snapshot publication.
+		service.AfterAccountCommit(ctx, func(commitCtx context.Context) {
+			r.syncSchedulerAccountSnapshot(commitCtx, account.ID)
+		})
 	}
 	return nil
 }
@@ -525,11 +539,46 @@ func (r *accountRepository) updateLockedAccount(
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
 ) (*dbent.Account, error) {
+	lockIDs := []int64{account.ID}
+	currentRows, err := client.Account.Query().Where(dbaccount.IDIn(lockIDs...)).
+		ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var current *service.Account
+	for _, row := range currentRows {
+		if row.ID == account.ID {
+			current = accountEntityToService(row)
+		}
+	}
+	if current == nil {
+		return nil, service.ErrAccountNotFound
+	}
+	incomingCredentials := account.Credentials
+	if settings.CRSOpenAIUpdate != nil {
+		incomingCredentials = settings.CRSOpenAIUpdate.Credentials
+		if err := service.MergeCRSOpenAIAccountUpdateWithCurrent(current, account, settings.CRSOpenAIUpdate); err != nil {
+			return nil, err
+		}
+	} else if settings.AdminInput != nil {
+		incomingCredentials = settings.AdminInput.Credentials
+		if err := service.MergeAdminAccountEditWithCurrent(current, account, settings.AdminInput); err != nil {
+			return nil, err
+		}
+	}
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
 	if err != nil {
 		return nil, err
 	}
+	if settings.PreserveCRSLocalFingerprintSeed {
+		extra = service.PreserveLocalCodexFingerprintSeed(current, extra)
+	}
 	account.Extra = extra
+	if settings.CRSOpenAIUpdate == nil && service.OpenAIOwnerFactsInvalidated(current, account, incomingCredentials) {
+		service.DiscardOpenAIOwnerFacts(extra)
+	}
+	service.ApplyOpenAIReauthorizationExtra(account, settings.AdminInput)
+	extra = account.Extra
 
 	schedulable := account.Schedulable
 	if account.Status == service.StatusError {
@@ -547,6 +596,9 @@ func (r *accountRepository) updateLockedAccount(
 		SetErrorMessage(account.ErrorMessage).
 		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
+	if settings.AdminInput != nil && settings.AdminInput.CredentialsUpdateMode == service.AccountCredentialsOAuthReauthorization {
+		builder.ClearTempUnschedulableUntil().ClearTempUnschedulableReason()
+	}
 
 	if settings.SetName {
 		builder.SetName(account.Name)
@@ -886,6 +938,15 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
+	currentRow, err := client.Account.Query().Where(dbaccount.IDEQ(id)).
+		ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	current := accountEntityToService(currentRow)
+	replacement := *current
+	replacement.Credentials = credentials
+	invalidateOwnerFacts := service.OpenAIOwnerFactsInvalidated(current, &replacement, credentials)
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
@@ -965,6 +1026,11 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 	}
 	if affected == 0 {
 		return service.ErrAccountNotFound
+	}
+	if invalidateOwnerFacts {
+		if err := discardOpenAIOwnerFactsForAccounts(ctx, client, []int64{id}); err != nil {
+			return err
+		}
 	}
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		return err
@@ -3393,6 +3459,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	setClauses = append(setClauses, "updated_at = NOW()")
 
 	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
+	accountIDsArgument := len(args)
 	args = append(args, pq.Array(ids))
 	idx++
 	if updates.ProbeEnabled != nil {
@@ -3420,6 +3487,31 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
+	var ownerFactInvalidationIDs []int64
+	if service.HasOpenAIOwnerCredentialInput(updates.Credentials) {
+		client := clientFromContext(ctx, r.client)
+		currentRows, err := client.Account.Query().Where(dbaccount.IDIn(ids...)).
+			Order(dbaccount.ByID()).ForUpdate(entsql.WithLockClause("FOR NO KEY UPDATE")).All(ctx)
+		if err != nil {
+			return 0, err
+		}
+		lockedAccountIDs := make([]int64, 0, len(currentRows))
+		for _, row := range currentRows {
+			current := accountEntityToService(row)
+			replacement := *current
+			replacement.Credentials = copyJSONMap(normalizeJSONMap(current.Credentials))
+			for key, value := range updates.Credentials {
+				replacement.Credentials[key] = value
+			}
+			if service.OpenAIOwnerFactsInvalidated(current, &replacement, updates.Credentials) {
+				ownerFactInvalidationIDs = append(ownerFactInvalidationIDs, row.ID)
+			}
+			lockedAccountIDs = append(lockedAccountIDs, row.ID)
+		}
+		// READ COMMITTED gives UPDATE a newer snapshot than the preflight
+		// SELECT. A newly committed row must not bypass its credential check.
+		args[accountIDsArgument] = pq.Array(lockedAccountIDs)
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -3440,6 +3532,11 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if rows != expectedRows {
 			return 0, service.ErrUpstreamBillingProbeAccountInvalid
+		}
+	}
+	if len(ownerFactInvalidationIDs) > 0 {
+		if err := discardOpenAIOwnerFactsForAccounts(ctx, exec, ownerFactInvalidationIDs); err != nil {
+			return 0, err
 		}
 	}
 	if rows > 0 {
@@ -3466,6 +3563,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	return rows, nil
+}
+
+func discardOpenAIOwnerFactsForAccounts(ctx context.Context, exec sqlExecutor, ids []int64) error {
+	_, err := exec.ExecContext(ctx, `
+		UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - $1::text[]
+		WHERE id = ANY($2) AND deleted_at IS NULL
+	`, pq.Array(service.OpenAIOwnerFactExtraKeys), pq.Array(ids))
+	return err
 }
 
 type accountGroupQueryOptions struct {

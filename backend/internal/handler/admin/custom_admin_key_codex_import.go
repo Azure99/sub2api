@@ -146,18 +146,8 @@ func (h *AccountHandler) importScopedCodexSessions(ctx context.Context, api serv
 				input.GroupIDs = &req.GroupIDs
 			}
 			account, err = api.ScopedAdminUpdateCodex(ctx, existing.ID, input, func(current *service.Account, safe *service.UpdateAccountInput) error {
-				// 锁内重新匹配，不能将候选快照匹配结果应用到已被其他操作换绑的身份。
-				fresh := buildCodexAccountIndex([]service.Account{*current})
-				if matched, _ := fresh.Find(item.IdentityKeys, item.UserID); matched == nil {
-					return infraerrors.Conflict("SCOPED_CODEX_CHANGED", "账户身份已变更")
-				}
-				safe.Credentials = mergeCodexImportCredentials(current.Credentials, credentials, item)
-				safe.Extra = mergeCodexImportMap(current.Extra, extra)
-				if item.RefreshToken == "" && codexCredentialString(current.Credentials, "refresh_token") != "" {
-					safe.ExpiresAt = nil
-					safe.AutoPauseOnExpired = nil
-				}
-				return nil
+				_, err := prepareCodexImportUpdate(current, safe, item)
+				return err
 			})
 		} else {
 			concurrency, priority := 3, 50

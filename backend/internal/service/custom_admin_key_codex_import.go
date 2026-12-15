@@ -154,6 +154,7 @@ func (s *adminServiceImpl) ScopedAdminUpdateCodex(ctx context.Context, id int64,
 		if err := prepare(current, &safe); err != nil {
 			return nil, err
 		}
+		safe.codexImport = true
 		safe.ProxyID, err = s.scopedAccountProxySelection(txctx, safe.ProxyMode, safe.ProxyID)
 		if err != nil {
 			return nil, err

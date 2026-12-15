@@ -145,81 +145,6 @@ func TestNormalizeCodexSessionJSONExtractsCredentialsAndIgnoresSessionToken(t *t
 	}
 }
 
-func TestMergeCodexImportCredentialsPreservesExistingRefreshFieldsWhenIncomingHasNoRefreshToken(t *testing.T) {
-	existing := map[string]any{
-		"access_token":       "old-access-token",
-		"refresh_token":      "old-refresh-token",
-		"client_id":          "old-client-id",
-		"id_token":           "old-id-token",
-		"model_mapping":      map[string]any{"from": "existing"},
-		"chatgpt_account_id": "acct-old",
-		"unrelated_existing": "keep",
-	}
-	incoming := map[string]any{
-		"access_token":       "new-access-token",
-		"expires_at":         "2026-08-05T13:40:42Z",
-		"chatgpt_account_id": "acct-new",
-	}
-	item := &codexImportAccount{
-		AccessToken: "new-access-token",
-	}
-
-	merged := mergeCodexImportCredentials(existing, incoming, item)
-
-	if merged["access_token"] != "new-access-token" {
-		t.Fatalf("access_token = %v, want new-access-token", merged["access_token"])
-	}
-	if merged["chatgpt_account_id"] != "acct-new" {
-		t.Fatalf("chatgpt_account_id = %v, want acct-new", merged["chatgpt_account_id"])
-	}
-	if merged["refresh_token"] != "old-refresh-token" {
-		t.Fatalf("refresh_token = %v, want old-refresh-token", merged["refresh_token"])
-	}
-	if merged["client_id"] != "old-client-id" {
-		t.Fatalf("client_id = %v, want old-client-id", merged["client_id"])
-	}
-	if _, ok := merged["id_token"]; ok {
-		t.Fatalf("id_token should be cleared")
-	}
-	if merged["unrelated_existing"] != "keep" {
-		t.Fatalf("unrelated_existing = %v, want keep", merged["unrelated_existing"])
-	}
-	if _, ok := merged["model_mapping"]; !ok {
-		t.Fatalf("model_mapping should be preserved")
-	}
-}
-
-func TestMergeCodexImportCredentialsKeepsRefreshFieldsWhenIncomingHasRefreshToken(t *testing.T) {
-	existing := map[string]any{
-		"refresh_token": "old-refresh-token",
-		"client_id":     "old-client-id",
-		"id_token":      "old-id-token",
-	}
-	incoming := map[string]any{
-		"access_token":  "new-access-token",
-		"refresh_token": "new-refresh-token",
-		"client_id":     "new-client-id",
-		"id_token":      "new-id-token",
-	}
-	item := &codexImportAccount{
-		AccessToken:  "new-access-token",
-		RefreshToken: "new-refresh-token",
-		IDToken:      "new-id-token",
-	}
-
-	merged := mergeCodexImportCredentials(existing, incoming, item)
-
-	if merged["refresh_token"] != "new-refresh-token" {
-		t.Fatalf("refresh_token = %v, want new-refresh-token", merged["refresh_token"])
-	}
-	if merged["client_id"] != "new-client-id" {
-		t.Fatalf("client_id = %v, want new-client-id", merged["client_id"])
-	}
-	if merged["id_token"] != "new-id-token" {
-		t.Fatalf("id_token = %v, want new-id-token", merged["id_token"])
-	}
-}
-
 func TestNormalizeCodexImportRejectsExpiredAccessToken(t *testing.T) {
 	expiredToken := buildCodexImportTestJWT(t, time.Now().Add(-time.Hour), map[string]any{})
 
@@ -990,6 +915,32 @@ func (s *codexImportMemoryAdminService) CreateAccount(ctx context.Context, input
 	s.nextID++
 	s.accounts = append(s.accounts, account)
 	return &account, nil
+}
+
+func (s *codexImportMemoryAdminService) UpdateCodexAccount(ctx context.Context, id int64, input *service.UpdateAccountInput, prepare func(*service.Account, *service.UpdateAccountInput) error) (*service.Account, error) {
+	current, err := s.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.updateCodexFromCurrent(ctx, current, input, prepare)
+}
+
+func (s *codexImportMemoryAdminService) updateCodexFromCurrent(ctx context.Context, current *service.Account, input *service.UpdateAccountInput, prepare func(*service.Account, *service.UpdateAccountInput) error) (*service.Account, error) {
+	safe := *input
+	if err := prepare(current, &safe); err != nil {
+		return nil, err
+	}
+	safe.Credentials = mergeCodexImportMap(current.Credentials, safe.Credentials)
+	safe.Extra = mergeCodexImportMap(current.Extra, safe.Extra)
+	if codexCredentialString(input.Credentials, "refresh_token") == "" {
+		if codexCredentialString(current.Credentials, "refresh_token") == "" {
+			delete(safe.Credentials, "refresh_token")
+			delete(safe.Credentials, "client_id")
+		} else if clientID, exists := current.Credentials["client_id"]; exists {
+			safe.Credentials["client_id"] = clientID
+		}
+	}
+	return s.UpdateAccount(ctx, current.ID, &safe)
 }
 
 func (s *codexImportMemoryAdminService) UpdateAccount(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {

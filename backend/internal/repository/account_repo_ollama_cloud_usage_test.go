@@ -28,6 +28,16 @@ func newOllamaCloudUsageRepositoryTestClient(t *testing.T) (*dbent.Client, sqlmo
 	return client, mock
 }
 
+func expectCredentialUpdateAccountLock(t *testing.T, mock sqlmock.Sqlmock, current *service.Account) {
+	t.Helper()
+	credentials, err := json.Marshal(current.Credentials)
+	require.NoError(t, err)
+	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts".*FOR NO KEY UPDATE`).
+		WithArgs(current.ID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "credentials"}).
+			AddRow(current.ID, current.Platform, current.Type, credentials))
+}
+
 func ollamaCloudUsageRepositoryAccount() *service.Account {
 	return &service.Account{
 		ID: 17, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
@@ -267,7 +277,9 @@ func TestBulkUpdateOllamaIdentityCleanupIsValueConditional(t *testing.T) {
 
 func TestUpdateCredentialsIdentityChangeClearsAllOllamaManagedExtra(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := ollamaCloudUsageRepositoryAccount()
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials -> 'api_key' IS DISTINCT FROM.*ollama_cloud_usage_session.*ollama_cloud_usage_auto_refresh.*ollama_cloud_usage_snapshot`).
 		WithArgs(`{"api_key":"new-key","base_url":"https://ollama.com"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -309,7 +321,13 @@ func TestDisableOllamaCloudUsageAutoRefreshUsesGroupIdentityCAS(t *testing.T) {
 // openai/anthropic apikey 账号在凭证未变化的持久化上也会误清探测快照。
 func TestUpdateCredentialsCleanupBranchRequiresChangedCredentials(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
+	current := ollamaCloudUsageRepositoryAccount()
+	current.Credentials = map[string]any{
+		"api_key":  "same-key",
+		"base_url": "https://relay.example.com/v1",
+	}
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*CASE.*AND credentials IS DISTINCT FROM \$1::jsonb\s+AND \(\s+credentials -> 'api_key' IS DISTINCT FROM`).
 		WithArgs(`{"api_key":"same-key","base_url":"https://relay.example.com/v1"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -412,7 +430,17 @@ func TestUpdateCredentialsPlainCNAPIKeyAccountCleanupStaysSemanticallyEquivalent
 	t.Cleanup(func() { _ = db.Close() })
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
+	current := &service.Account{
+		ID:       17,
+		Platform: service.PlatformKimi,
+		Type:     service.AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "old-key",
+			"base_url": "https://api.moonshot.cn/v1",
+		},
+	}
 	mock.ExpectBegin()
+	expectCredentialUpdateAccountLock(t, mock, current)
 	mock.ExpectExec(`(?s)UPDATE accounts.*- 'upstream_billing_probe'.*- 'ollama_cloud_usage_session'.*- 'ollama_cloud_usage_auto_refresh'.*- 'ollama_cloud_usage_snapshot'`).
 		WithArgs(`{"api_key":"rotated-key","base_url":"https://api.moonshot.cn/v1"}`, int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))

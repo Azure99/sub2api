@@ -20,7 +20,7 @@ import (
 )
 
 type CRSSyncService struct {
-	accountRepo        AccountRepository
+	accountRepo        AdminAccountRepository
 	proxyRepo          ProxyRepository
 	oauthService       *OAuthService
 	openaiOAuthService *OpenAIOAuthService
@@ -29,7 +29,7 @@ type CRSSyncService struct {
 }
 
 func NewCRSSyncService(
-	accountRepo AccountRepository,
+	accountRepo AdminAccountRepository,
 	proxyRepo ProxyRepository,
 	oauthService *OAuthService,
 	openaiOAuthService *OpenAIOAuthService,
@@ -341,7 +341,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		// 🔧 Preserve all CRS extra fields and add sync metadata
 		extra := make(map[string]any)
 		if src.Extra != nil {
-			for k, v := range src.Extra {
+			for k, v := range stripCodexFingerprintSeed(src.Extra) {
 				extra[k] = v
 			}
 		}
@@ -432,7 +432,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			PreserveCRSLocalFingerprintSeed: true,
+			RateMultiplier:                  existing.RateMultiplier,
+			SetName:                         true,
+			SetNotes:                        true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -561,7 +566,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			PreserveCRSLocalFingerprintSeed: true,
+			RateMultiplier:                  existing.RateMultiplier,
+			SetName:                         true,
+			SetNotes:                        true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -624,7 +634,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		// 🔧 Preserve all CRS extra fields and add sync metadata
 		extra := make(map[string]any)
 		if src.Extra != nil {
-			for k, v := range src.Extra {
+			for k, v := range stripCodexFingerprintSeed(src.Extra) {
 				extra[k] = v
 			}
 		}
@@ -644,20 +654,24 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			result.Items = append(result.Items, item)
 			continue
 		}
-		var existingExtra map[string]any
+		rawUpdate := &CRSOpenAIAccountUpdate{Credentials: credentials, Extra: extra, ProxyID: proxyID}
 		if existing != nil {
-			existingExtra = existing.Extra
+			replacement := *existing
+			replacement.Platform = PlatformOpenAI
+			replacement.Type = AccountTypeOAuth
+			err = MergeCRSOpenAIAccountUpdateWithCurrent(existing, &replacement, rawUpdate)
+			credentials = replacement.Credentials
+			extra = replacement.Extra
+		} else {
+			extra, err = mergeCRSOpenAIExtra(AccountTypeOAuth, nil, extra)
+			extra = prepareCodexFingerprintExtraForCreate(PlatformOpenAI, AccountTypeOAuth, extra)
 		}
-		extra, err = mergeCRSOpenAIExtra(AccountTypeOAuth, existingExtra, extra)
 		if err != nil {
 			item.Action = "failed"
 			item.Error = err.Error()
 			result.Failed++
 			result.Items = append(result.Items, item)
 			continue
-		}
-		if existing != nil {
-			credentials = mergeMap(existing.Credentials, credentials)
 		}
 		reconcileCRSUpstreamBillingProbeExtra(existing, PlatformOpenAI, AccountTypeOAuth, credentials, extra)
 
@@ -705,13 +719,16 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Credentials = credentials
 		if proxyID != nil {
 			existing.ProxyID = proxyID
+			existing.Proxy = nil
 		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			CRSOpenAIUpdate: rawUpdate, SetName: true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -780,7 +797,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		status := mapCRSStatus(src.IsActive, src.Status)
 
 		extra := make(map[string]any, len(src.Extra)+3)
-		for key, value := range src.Extra {
+		for key, value := range stripCodexFingerprintSeed(src.Extra) {
 			extra[key] = value
 		}
 		extra["crs_account_id"] = src.ID
@@ -873,7 +890,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			PreserveCRSLocalFingerprintSeed: true,
+			RateMultiplier:                  existing.RateMultiplier,
+			SetName:                         true,
+			SetNotes:                        true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -925,7 +947,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 
 		extra := make(map[string]any)
 		if src.Extra != nil {
-			for k, v := range src.Extra {
+			for k, v := range stripCodexFingerprintSeed(src.Extra) {
 				extra[k] = v
 			}
 		}
@@ -1005,7 +1027,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = mapCRSStatus(src.IsActive, src.Status)
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			PreserveCRSLocalFingerprintSeed: true,
+			RateMultiplier:                  existing.RateMultiplier,
+			SetName:                         true,
+			SetNotes:                        true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -1055,7 +1082,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 
 		extra := make(map[string]any)
 		if src.Extra != nil {
-			for k, v := range src.Extra {
+			for k, v := range stripCodexFingerprintSeed(src.Extra) {
 				extra[k] = v
 			}
 		}
@@ -1132,7 +1159,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = mapCRSStatus(src.IsActive, src.Status)
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.accountRepo.UpdateWithAccountBillingSettings(ctx, existing, AccountBillingSettingsUpdate{
+			PreserveCRSLocalFingerprintSeed: true,
+			RateMultiplier:                  existing.RateMultiplier,
+			SetName:                         true,
+			SetNotes:                        true,
+		}); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -1217,6 +1249,37 @@ func mergeCRSOpenAIExtra(accountType string, existing, updates map[string]any) (
 		return nil, err
 	}
 	return normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformOpenAI, accountType, merged)
+}
+
+// MergeCRSOpenAIAccountUpdateWithCurrent is reused for validation preview and
+// locked persistence. The raw sync input stays separate from the preview;
+// it neither clears runtime errors nor treats inherited fields as fresh facts.
+func MergeCRSOpenAIAccountUpdateWithCurrent(current, updated *Account, input *CRSOpenAIAccountUpdate) error {
+	preserveAccountRuntimeAndParent(current, updated)
+	updated.Notes = current.Notes
+	updated.RateMultiplier = current.RateMultiplier
+	updated.LoadFactor = current.LoadFactor
+	updated.ExpiresAt = current.ExpiresAt
+	updated.AutoPauseOnExpired = current.AutoPauseOnExpired
+	updated.ProxyID = current.ProxyID
+	if input.ProxyID != nil {
+		updated.ProxyID = input.ProxyID
+	}
+	updated.Proxy = nil
+	updated.Credentials = MergeOpenAIAuthorizationCredentials(current, updated.Type, input.Credentials)
+	existingExtra := shallowCopyMap(current.Extra)
+	if OpenAIOwnerFactsInvalidated(current, updated, input.Credentials) {
+		DiscardOpenAIOwnerFacts(existingExtra)
+	}
+	extra, err := mergeCRSOpenAIExtra(updated.Type, existingExtra, input.Extra)
+	if err != nil {
+		return err
+	}
+	seedOwner := *current
+	seedOwner.Platform = updated.Platform
+	seedOwner.Type = updated.Type
+	updated.Extra = prepareCodexFingerprintExtraForUpdate(&seedOwner, extra)
+	return nil
 }
 
 func (s *CRSSyncService) mapOrCreateProxy(ctx context.Context, enabled bool, cached *[]Proxy, src *crsProxy, defaultName string) (*int64, error) {

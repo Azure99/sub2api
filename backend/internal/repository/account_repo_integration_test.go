@@ -188,21 +188,35 @@ func (s *AccountRepoSuite) TestUpdate() {
 }
 
 func (s *AccountRepoSuite) TestUpdate_SyncSchedulerSnapshotOnDisabled() {
-	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "sync-update", Status: service.StatusActive, Schedulable: true})
+	test := s.T()
+	client := testEntClient(test)
+	account := mustCreateAccount(test, client, &service.Account{Name: "sync-update", Status: service.StatusActive, Schedulable: true})
+	test.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, err := integrationDB.ExecContext(cleanupCtx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+		require.NoError(test, err)
+		require.NoError(test, client.Account.DeleteOneID(account.ID).Exec(cleanupCtx))
+	})
 	cacheRecorder := &schedulerCacheRecorder{}
-	s.repo.schedulerCache = cacheRecorder
+	repo := newAccountRepositoryWithSQL(client, integrationDB, cacheRecorder)
 
 	account.Status = service.StatusDisabled
-	err := s.repo.Update(s.ctx, account)
+	err := repo.Update(s.ctx, account)
 	s.Require().NoError(err, "Update")
 
 	s.Require().Len(cacheRecorder.setAccounts, 1)
 	s.Require().Equal(account.ID, cacheRecorder.setAccounts[0].ID)
 	s.Require().Equal(service.StatusDisabled, cacheRecorder.setAccounts[0].Status)
+	var committedStatus string
+	err = integrationDB.QueryRowContext(s.ctx, "SELECT status FROM accounts WHERE id = $1", account.ID).Scan(&committedStatus)
+	s.Require().NoError(err)
+	s.Require().Equal(service.StatusDisabled, committedStatus)
 }
 
 func (s *AccountRepoSuite) TestUpdate_SyncSchedulerSnapshotOnCredentialsChange() {
-	account := mustCreateAccount(s.T(), s.client, &service.Account{
+	test := s.T()
+	client := testEntClient(test)
+	account := mustCreateAccount(test, client, &service.Account{
 		Name:        "sync-credentials-update",
 		Status:      service.StatusActive,
 		Schedulable: true,
@@ -212,15 +226,21 @@ func (s *AccountRepoSuite) TestUpdate_SyncSchedulerSnapshotOnCredentialsChange()
 			},
 		},
 	})
+	test.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, err := integrationDB.ExecContext(cleanupCtx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+		require.NoError(test, err)
+		require.NoError(test, client.Account.DeleteOneID(account.ID).Exec(cleanupCtx))
+	})
 	cacheRecorder := &schedulerCacheRecorder{}
-	s.repo.schedulerCache = cacheRecorder
+	repo := newAccountRepositoryWithSQL(client, integrationDB, cacheRecorder)
 
 	account.Credentials = map[string]any{
 		"model_mapping": map[string]any{
 			"gpt-5": "gpt-5.2",
 		},
 	}
-	err := s.repo.Update(s.ctx, account)
+	err := repo.Update(s.ctx, account)
 	s.Require().NoError(err, "Update")
 
 	s.Require().Len(cacheRecorder.setAccounts, 1)
@@ -228,6 +248,10 @@ func (s *AccountRepoSuite) TestUpdate_SyncSchedulerSnapshotOnCredentialsChange()
 	mapping, ok := cacheRecorder.setAccounts[0].Credentials["model_mapping"].(map[string]any)
 	s.Require().True(ok)
 	s.Require().Equal("gpt-5.2", mapping["gpt-5"])
+	var committedModel string
+	err = integrationDB.QueryRowContext(s.ctx, "SELECT credentials->'model_mapping'->>'gpt-5' FROM accounts WHERE id = $1", account.ID).Scan(&committedModel)
+	s.Require().NoError(err)
+	s.Require().Equal("gpt-5.2", committedModel)
 }
 
 func (s *AccountRepoSuite) TestUpdateCredentials_SyncsSnapshotAndDurableOutbox() {

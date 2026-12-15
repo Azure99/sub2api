@@ -145,15 +145,11 @@ func prepareCodexFingerprintExtraForCreate(platform, accountType string, extra m
 }
 
 func prepareCodexFingerprintExtraForUpdate(account *Account, extra map[string]any) map[string]any {
-	prepared := stripCodexFingerprintSeed(extra)
 	if account == nil || !account.IsOpenAIOAuthLike() {
-		return prepared
+		return stripCodexFingerprintSeed(extra)
 	}
-	if seed, ok := codexFingerprintSeed(account.Extra); ok {
-		if prepared == nil {
-			prepared = make(map[string]any, 1)
-		}
-		prepared[codexFingerprintSeedExtraKey] = seed
+	prepared := PreserveLocalCodexFingerprintSeed(account, extra)
+	if _, ok := codexFingerprintSeed(prepared); ok {
 		return prepared
 	}
 	if codexFingerprintModeRequiresSeed(codexFingerprintModeFromExtra(prepared)) {
@@ -161,6 +157,19 @@ func prepareCodexFingerprintExtraForUpdate(account *Account, extra map[string]an
 			prepared = make(map[string]any, 1)
 		}
 		prepared[codexFingerprintSeedExtraKey] = newCodexFingerprintSeed()
+	}
+	return prepared
+}
+
+// PreserveLocalCodexFingerprintSeed ignores an incoming seed while retaining
+// the current row's valid local value. It never creates a seed.
+func PreserveLocalCodexFingerprintSeed(current *Account, extra map[string]any) map[string]any {
+	prepared := stripCodexFingerprintSeed(extra)
+	if seed, ok := codexFingerprintSeed(current.Extra); ok {
+		if prepared == nil {
+			prepared = make(map[string]any, 1)
+		}
+		prepared[codexFingerprintSeedExtraKey] = seed
 	}
 	return prepared
 }

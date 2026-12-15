@@ -22,6 +22,7 @@ type accountBillingSettingsAdminRepo struct {
 	*upstreamBillingProbeAccountRepo
 	concurrentRate   *float64
 	lastExplicitRate *float64
+	lastAdminInput   *UpdateAccountInput
 	updateCalls      int
 }
 
@@ -32,6 +33,7 @@ func (r *accountBillingSettingsAdminRepo) UpdateWithAccountBillingSettings(
 ) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.lastAdminInput = settings.AdminInput
 
 	current := r.accounts[account.ID]
 	if current == nil {
@@ -109,6 +111,28 @@ func TestUpdateAccountRoutesRateIntentThroughAtomicBillingUpdater(t *testing.T) 
 	require.NotNil(t, repo.lastExplicitRate)
 	require.Zero(t, *repo.lastExplicitRate)
 	require.Zero(t, *updated.RateMultiplier)
+}
+
+func TestUpdateAccountPassesOriginalCredentialEditIntentToLockedWriter(t *testing.T) {
+	accountID := int64(109)
+	repo := &accountBillingSettingsAdminRepo{
+		upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{
+			accountID: {
+				ID: accountID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+				Credentials: map[string]any{"access_token": "current-access", "refresh_token": "current-refresh"},
+			},
+		}},
+	}
+	input := &UpdateAccountInput{
+		CredentialsUpdateMode: AccountCredentialsConfiguration,
+		Credentials:           map[string]any{"model_mapping": map[string]any{"model": "replacement"}},
+	}
+	_, err := (&adminServiceImpl{accountRepo: repo}).UpdateAccount(context.Background(), accountID, input)
+	require.NoError(t, err)
+	require.Equal(t, AccountCredentialsConfiguration, repo.lastAdminInput.CredentialsUpdateMode)
+	require.Equal(t, map[string]any{"model_mapping": map[string]any{"model": "replacement"}}, repo.lastAdminInput.Credentials)
+	require.NotContains(t, repo.lastAdminInput.Credentials, "access_token")
+	require.NotContains(t, repo.lastAdminInput.Credentials, "refresh_token")
 }
 
 func TestCreateAccountDropsManagedUpstreamBillingProbeState(t *testing.T) {
