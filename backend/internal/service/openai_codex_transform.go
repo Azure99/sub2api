@@ -102,6 +102,8 @@ type codexOAuthTransformOptions struct {
 	IsCompact                           bool
 	SkipDefaultInstructions             bool
 	PreserveToolCallIDs                 bool
+	PreserveNativeClientFields          bool
+	PreserveCustomOutputIDs             bool
 	OmitPromotedSystemMessagesFromInput bool
 	// ResponsesLite selects where an injected hosted tool is declared.
 	ResponsesLite bool
@@ -188,7 +190,7 @@ func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact
 
 func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuthTransformOptions) codexTransformResult {
 	result := codexTransformResult{}
-	if normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody) {
+	if normalizeOpenAIOAuthResponsesCompatibilityFieldsForPolicy(reqBody, opts) {
 		result.Modified = true
 	}
 	// 工具续链需求会影响存储策略与 input 过滤逻辑。
@@ -231,6 +233,9 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 
 	// Strip parameters unsupported by ChatGPT internal Codex endpoint.
 	for _, key := range openAICodexOAuthUnsupportedFields {
+		if key == "stream_options" && opts.PreserveNativeClientFields {
+			continue
+		}
 		if _, ok := reqBody[key]; ok {
 			delete(reqBody, key)
 			result.Modified = true
@@ -282,14 +287,16 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	// Collect aliases only after prompt/functions/function_call compatibility
 	// has produced the final Responses protocol nodes. Otherwise references
 	// introduced by those migrations can retain the reserved name.
-	toolNameReverse, toolNamesChanged, err := aliasOpenAIOAuthReservedToolNames(reqBody)
-	if err != nil {
-		result.Error = err
-		return result
-	}
-	result.ToolNameReverse = toolNameReverse
-	if toolNamesChanged {
-		result.Modified = true
+	if !opts.PreserveNativeClientFields {
+		toolNameReverse, toolNamesChanged, err := aliasOpenAIOAuthReservedToolNames(reqBody)
+		if err != nil {
+			result.Error = err
+			return result
+		}
+		result.ToolNameReverse = toolNameReverse
+		if toolNamesChanged {
+			result.Modified = true
+		}
 	}
 	if normalizeCodexToolChoice(reqBody) {
 		result.Modified = true
@@ -316,7 +323,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
 		result.Modified = true
 	}
-	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
+	if !opts.PreserveNativeClientFields && isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
 		result.Modified = true
 	}
 	// gpt-5.3-codex-spark rejects the image_generation tool upstream (HTTP 400,
@@ -336,8 +343,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 			result.Modified = true
 		}
 		input = filterCodexInputWithOptions(input, codexInputFilterOptions{
-			PreserveReferences: needsToolContinuation,
-			PreserveCallIDs:    opts.PreserveToolCallIDs,
+			PreserveReferences:      needsToolContinuation,
+			PreserveCallIDs:         opts.PreserveToolCallIDs,
+			PreserveNativeInput:     opts.PreserveNativeClientFields,
+			PreserveCustomOutputIDs: opts.PreserveCustomOutputIDs,
+			ResponsesLite:           opts.ResponsesLite,
 		})
 		reqBody["input"] = input
 		result.Modified = true
@@ -361,7 +371,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 
 	// Runs after input filtering so it sees the final replayed history. The
 	// compact endpoint has its own wire shape and is left untouched.
-	if !opts.IsCompact && ensureOpenAIOAuthWebSearchToolForHistory(reqBody, opts.ResponsesLite) {
+	if !opts.PreserveNativeClientFields && !opts.IsCompact && ensureOpenAIOAuthWebSearchToolForHistory(reqBody, opts.ResponsesLite) {
 		result.Modified = true
 	}
 
@@ -1561,8 +1571,11 @@ func isInstructionsEmpty(reqBody map[string]any) bool {
 }
 
 type codexInputFilterOptions struct {
-	PreserveReferences bool
-	PreserveCallIDs    bool
+	PreserveReferences      bool
+	PreserveCallIDs         bool
+	PreserveNativeInput     bool
+	PreserveCustomOutputIDs bool
+	ResponsesLite           bool
 }
 
 // filterCodexInput 按需过滤 item_reference 与 id。
@@ -1609,7 +1622,7 @@ func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]
 	return mappings
 }
 
-func codexInputItemIDs(input []any) map[string]struct{} {
+func codexInputItemIDs(input []any, policy openAIResponsesInputIDPolicy) map[string]struct{} {
 	itemIDs := make(map[string]struct{})
 	for _, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
@@ -1618,7 +1631,7 @@ func codexInputItemIDs(input []any) map[string]struct{} {
 		}
 		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
 		id := strings.TrimSpace(firstNonEmptyString(item["id"]))
-		if id != "" && !shouldStripOpenAIResponsesInputItemID(itemType, id) {
+		if id != "" && !shouldStripOpenAIResponsesInputItemID(itemType, id, policy) {
 			itemIDs[id] = struct{}{}
 		}
 	}
@@ -1716,8 +1729,15 @@ func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
 	referenceIDMappings := codexItemReferenceIDMappings(input, opts.PreserveCallIDs)
-	additionalToolsIDMappings := codexAdditionalToolsIDMappings(input)
-	inputItemIDs := codexInputItemIDs(input)
+	var additionalToolsIDMappings map[string]string
+	if !opts.PreserveNativeInput {
+		additionalToolsIDMappings = codexAdditionalToolsIDMappings(input)
+	}
+	itemIDPolicy := openAIResponsesCompatibilityItemIDs
+	if opts.ResponsesLite || opts.PreserveCustomOutputIDs {
+		itemIDPolicy = openAIResponsesNativeCustomOutputIDs
+	}
+	inputItemIDs := codexInputItemIDs(input, itemIDPolicy)
 	inputCallIDs := codexInputCallIDs(input)
 	for _, item := range input {
 		m, ok := item.(map[string]any)
@@ -1727,32 +1747,19 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 		typ, _ := m["type"].(string)
 
-		// chatgpt.com codex (OAuth path) runs with store=false (forced by
-		// applyCodexOAuthTransform). Replaying a reasoning item with its rs_*
-		// id but no encrypted_content 404s upstream ("Item with id 'rs_...'
-		// not found") — the 404 is triggered by the id lookup, not by the
-		// reasoning item itself. So strip the id (always, independent of
-		// PreserveReferences) yet keep the item: under store=false
-		// encrypted_content is the official channel for carrying reasoning
-		// context across turns, and dropping the whole item silently degrades
-		// multi-turn agent reasoning. Preserve encrypted_content/content/
-		// summary and every other field verbatim. Upstream additionally
-		// requires a summary field — a missing one is rejected with 400
-		// "Missing required parameter 'input[N].summary'" — so backfill an
-		// empty array when it is absent. Contracts verified end-to-end against
-		// chatgpt.com codex (gpt-5.5); see issue #1957.
-		// compaction_summary items (cmp_*) are the other encrypted_content
-		// carrier. Verified against the live backend: they require
-		// encrypted_content (a missing one is rejected with 400), and with it
-		// present the cmp_* id does not 404 whether kept or stripped. Being
-		// neither reasoning nor tool calls, they flow through the generic path
-		// below (id stripped when !PreserveReferences, encrypted_content
-		// preserved either way), which is safe and needs no special-casing.
+		// Ordinary OAuth Responses requests use store=false; compact omits store.
+		// Keep a reasoning item's id only for native input with nonempty
+		// encrypted_content. Without ciphertext, the upstream id lookup can fail
+		// because the item was not stored. Remove call_id and preserve the remaining
+		// reasoning fields, supplying the required empty summary when absent.
+		// Compaction summaries also require encrypted_content; generic handling
+		// below preserves it and applies PreserveReferences to their IDs.
 		if typ == "reasoning" {
+			encrypted, _ := m["encrypted_content"].(string)
+			preserveID := opts.PreserveNativeInput && strings.TrimSpace(encrypted) != ""
 			newItem := make(map[string]any, len(m))
 			for key, value := range m {
-				if key == "id" || key == "call_id" {
-					// rs_* id replayed under store=false 404s; strip it.
+				if key == "call_id" || (key == "id" && !preserveID) {
 					continue
 				}
 				newItem[key] = value
@@ -1815,7 +1822,9 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			copied = true
 		}
 
-		if isCodexToolCallItemType(typ) {
+		execution, _ := m["execution"].(string)
+		preserveServerToolSearch := opts.PreserveNativeInput && isOpenAIServerToolSearch(typ, execution)
+		if isCodexToolCallItemType(typ) && !preserveServerToolSearch {
 			if !isCodexExternalMessageOutputMap(m, typ) {
 				callID, ok := m["call_id"].(string)
 				if !ok || strings.TrimSpace(callID) == "" {
@@ -1870,7 +1879,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		} else if !opts.PreserveReferences {
 			ensureCopy()
 			delete(newItem, "id")
-		} else if id, ok := m["id"].(string); ok && shouldStripOpenAIResponsesInputItemID(typ, id) {
+		} else if id, ok := m["id"].(string); ok && shouldStripOpenAIResponsesInputItemID(typ, id, itemIDPolicy) {
 			ensureCopy()
 			delete(newItem, "id")
 		}

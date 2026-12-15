@@ -44,7 +44,7 @@ func TestOpenAIResponsesInputItemIDPrefixUsesObservedOutputContracts(t *testing.
 	}
 	for _, tt := range tests {
 		t.Run(tt.itemType+"/"+tt.id, func(t *testing.T) {
-			require.Equal(t, tt.strip, shouldStripOpenAIResponsesInputItemID(tt.itemType, tt.id))
+			require.Equal(t, tt.strip, shouldStripOpenAIResponsesInputItemID(tt.itemType, tt.id, openAIResponsesCompatibilityItemIDs))
 		})
 	}
 }

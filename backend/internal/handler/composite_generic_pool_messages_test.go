@@ -18,6 +18,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -45,7 +46,21 @@ type compositePoolFakeUpstream struct {
 }
 
 func (u *compositePoolFakeUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
-	body, _ := io.ReadAll(req.Body)
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	if req.Header.Get("Content-Encoding") == "zstd" {
+		decoder, decodeErr := zstd.NewReader(nil)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		defer decoder.Close()
+		body, err = decoder.DecodeAll(body, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
 	u.mu.Lock()
 	call := compositePoolUpstreamCall{
 		Path:          req.URL.Path,

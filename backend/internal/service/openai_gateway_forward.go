@@ -10,17 +10,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 	preserveNativeInput := PreserveOpenAINativeDeviceInput(c, account)
+	originalVerbosity := ""
+	if preserveNativeInput {
+		originalVerbosity = strings.Clone(gjson.GetBytes(body, "text.verbosity").Raw)
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -110,10 +116,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 在分流到 passthrough / Codex transform / 原生 ChatCompletions 之前统一修正
 	// 显式为 null 的工具 Schema type，否则 upstream 的 400 会被归一成可重试的 502，
 	// 同一份坏定义在账号池里反复重放。
-	if sanitizedToolBody, toolSchemaSanitized, toolSchemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); toolSchemaErr != nil {
-		return nil, toolSchemaErr
-	} else if toolSchemaSanitized {
-		body = sanitizedToolBody
+	if !preserveNativeInput {
+		if sanitizedToolBody, toolSchemaSanitized, toolSchemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); toolSchemaErr != nil {
+			return nil, toolSchemaErr
+		} else if toolSchemaSanitized {
+			body = sanitizedToolBody
+		}
 	}
 	if account.IsOpenAIOAuthLike() {
 		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
@@ -254,18 +262,24 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
-		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
-		if reasoningErr != nil {
-			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+		if !preserveNativeInput {
+			normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
+			if reasoningErr != nil {
+				return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+			}
+			if reasoningChanged {
+				body = normalizedReasoningBody
+				originalBody = normalizedReasoningBody
+				requestView = newOpenAIRequestView(normalizedReasoningBody)
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
+			}
 		}
-		if reasoningChanged {
-			body = normalizedReasoningBody
-			originalBody = normalizedReasoningBody
-			requestView = newOpenAIRequestView(normalizedReasoningBody)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+		itemIDPolicy := openAIResponsesCompatibilityItemIDs
+		if responsesLite || (preserveNativeInput && !s.isAgentIdentityAccount(ctx, account)) {
+			itemIDPolicy = openAIResponsesNativeCustomOutputIDs
 		}
-		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input)
+		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input, itemIDPolicy)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
 		}
@@ -464,7 +478,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	instructionsEmpty := requestView.InstructionsEmpty
-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
+	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses && !preserveNativeInput {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
 	}
 	if billingModel != requestedModel {
@@ -485,7 +499,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		markPatchSet("reasoning.effort", "none")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
 	}
-	if requestView.TextFormatType == "json_schema" || requestView.ResponseFormatType == "json_schema" {
+	if !preserveNativeInput && (requestView.TextFormatType == "json_schema" || requestView.ResponseFormatType == "json_schema") {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -607,6 +621,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
+				SkipDefaultInstructions:             preserveNativeInput,
+				PreserveToolCallIDs:                 preserveNativeInput,
+				PreserveNativeClientFields:          preserveNativeInput,
+				PreserveCustomOutputIDs:             preserveNativeInput && !s.isAgentIdentityAccount(ctx, account),
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -670,7 +688,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if !SupportsVerbosity(upstreamModel) && requestView.HasTextVerbosity {
+	// The handler captures the client model before channel mapping; composite
+	// routing retains the public name before rewriting the handler body.
+	clientModel, _ := ctx.Value(ctxkey.Model).(string)
+	if publicModel, ok := RequestedPublicModelFromContext(ctx); ok {
+		clientModel = publicModel
+	}
+	shouldKeepVerbosity := func(model string) bool {
+		return SupportsVerbosity(model) || (preserveNativeInput && strings.TrimSpace(clientModel) == strings.TrimSpace(model))
+	}
+	if !shouldKeepVerbosity(upstreamModel) && requestView.HasTextVerbosity {
 		markPatchDelete("text.verbosity")
 	}
 
@@ -790,24 +817,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		if input, ok := decoded["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
+		if input, ok := decoded["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputsWithOptions(
 			decoded,
 			input,
-			strings.TrimSpace(firstNonEmptyString(decoded["previous_response_id"])) != "",
+			openAIResponsesInputCompatibilityOptions{
+				HasPreviousResponseID: strings.TrimSpace(firstNonEmptyString(decoded["previous_response_id"])) != "",
+				PreserveNativeInput:   preserveNativeInput,
+			},
 		) {
 			markDecodedModified()
 		}
 	}
-	if reqBody != nil || openAIResponsesInputMayNeedTruncation(body) {
-		decoded, decodeErr := ensureReqBody()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		if truncateOpenAIResponsesInputText(decoded) {
-			markDecodedModified()
-		}
-	}
-
 	if bodyModified {
 		if err := flushPatches(); err != nil {
 			return nil, err
@@ -1155,6 +1175,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	fieldRetryPolicy := openAIResponsesRepairCompatibilityFields
+	if preserveNativeInput {
+		fieldRetryPolicy = openAIResponsesPreserveNativeFields
+	}
 	for {
 		if compactModelFallbackRetried {
 			cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body, ReasoningEffortInputResponses)
@@ -1168,6 +1192,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				body = cappedBody
 				requestView = newOpenAIRequestView(body)
 				reqBody = nil
+			}
+		}
+		if preserveNativeInput && compactModelFallbackRetried && originalVerbosity != "" {
+			currentVerbosity := gjson.GetBytes(body, "text.verbosity")
+			var updatedBody []byte
+			var updateErr error
+			if shouldKeepVerbosity(requestView.Model) {
+				if currentVerbosity.Raw != originalVerbosity {
+					updatedBody, updateErr = sjson.SetRawBytes(body, "text.verbosity", []byte(originalVerbosity))
+				}
+			} else if currentVerbosity.Exists() {
+				updatedBody, updateErr = sjson.DeleteBytes(body, "text.verbosity")
+			}
+			if updateErr != nil {
+				return nil, fmt.Errorf("apply native verbosity for compact fallback: %w", updateErr)
+			}
+			if updatedBody != nil {
+				body = updatedBody
+				requestView = newOpenAIRequestView(body)
+				reqBody = nil
+				rejectedFieldRetryState.remember(body)
 			}
 		}
 		reasoningEffort = extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
@@ -1303,7 +1348,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", account.Name)
 			}
-			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); retryErr != nil {
+			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyForPolicy(resp.StatusCode, body, respBody, fieldRetryPolicy); retryErr != nil {
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
 			} else if changed && rejectedFieldRetryState.Allow(retryBody) {
 				body = retryBody
@@ -1733,9 +1778,26 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	if account.UsesOpenAICodexProtocol() {
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 	}
-	if account.IsOpenAIOAuthLike() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account) {
+	deviceBearerRequest := account.IsOpenAIOAuthLike() && account.GetCodexFingerprintMode() == codexFingerprintDevice && !s.isAgentIdentityAccount(ctx, account)
+	if deviceBearerRequest {
 		req.Header.Del("Accept-Language")
 		restoreCodexResponsesClientSessionHeaders(c, account, req.Header)
+	}
+	if PreserveOpenAINativeDeviceInput(c, account) {
+		for _, headerName := range []string{
+			"x-codex-exclude",
+			"x-codex-exclude-stream-fields",
+			"x-codex-inference-call-id",
+			"x-openai-internal-codex-residency",
+		} {
+			if values := c.Request.Header.Values(headerName); values != nil {
+				req.Header[http.CanonicalHeaderKey(headerName)] = append([]string(nil), values...)
+			}
+		}
+	}
+	nativeDeviceBearerRequest := deviceBearerRequest && PreserveOpenAINativeDeviceInput(c, account)
+	if nativeDeviceBearerRequest {
+		req.Header.Set("Version", CodexCanonicalClientVersion())
 	}
 
 	// Ensure required headers exist

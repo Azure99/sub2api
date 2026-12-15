@@ -246,6 +246,10 @@ func TestNormalizeCodexAutomationBootstrapHeartbeatLiteralClosingTagAndHistoryVa
 		`{"type":"tool_search_call","id":"ts_1","arguments":{"query":"repo"}},` +
 		`{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, bootstrapText) + `}` +
 		`]}`)
+	nativeBody, nativeChanged := normalizeCodexAutomationBootstrapWithContextPolicy(withHistory, codexBootstrapIsolatedContext)
+	require.False(t, nativeChanged)
+	require.Equal(t, withHistory, nativeBody, "native Automation keeps historical context unchanged")
+
 	got, changed = normalizeCodexAutomationBootstrap(withHistory)
 	require.True(t, changed)
 	require.Equal(t, "message", gjson.GetBytes(got, "input.5.type").String())
@@ -257,6 +261,10 @@ func TestNormalizeCodexAutomationBootstrapHeartbeatLiteralClosingTagAndHistoryVa
 		`{"type":"function_call_output","namespace":"codex_app","name":"create_thread","output":` + mustJSON(t, delegationEnvelope) + `},` +
 		`{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"<heartbeat><automation_id>wiki</automation_id></heartbeat>"}` +
 		`]}`)
+	nativeBody, nativeChanged = normalizeCodexAutomationBootstrapWithContextPolicy(mixedDelegation, codexBootstrapIsolatedContext)
+	require.False(t, nativeChanged)
+	require.Equal(t, mixedDelegation, nativeBody, "native Automation keeps historical context unchanged")
+
 	got, changed = normalizeCodexAutomationBootstrap(mixedDelegation)
 	require.True(t, changed)
 	require.Equal(t, "message", gjson.GetBytes(got, "input.1.type").String())
@@ -270,6 +278,10 @@ func TestNormalizeCodexAutomationBootstrapHeartbeatLiteralClosingTagAndHistoryVa
 		`{"type":"function_call_output","id":"fco_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},` +
 		`{"type":"function_call_output","id":"fco_2","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, promptWithClosingTag) + `}` +
 		`]}`)
+	nativeBody, nativeChanged = normalizeCodexAutomationBootstrapWithContextPolicy(mixedAgent, codexBootstrapIsolatedContext)
+	require.False(t, nativeChanged)
+	require.Equal(t, mixedAgent, nativeBody, "native Automation keeps historical context unchanged")
+
 	got, changed = normalizeCodexAutomationBootstrap(mixedAgent)
 	require.True(t, changed)
 	require.Equal(t, "function_call_output", gjson.GetBytes(got, "input.0.type").String())
@@ -314,6 +326,10 @@ func TestNormalizeCodexAutomationBootstrapHeartbeatWithUnescapedInstructionsAndH
 		`{"type":"function_call_output","id":"fco_2","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, heartbeat2) + `},` +
 		`{"type":"message","role":"user","content":"？？"}` +
 		`]}`)
+
+	nativeBody, nativeChanged := normalizeCodexAutomationBootstrapWithContextPolicy(body, codexBootstrapIsolatedContext)
+	require.False(t, nativeChanged)
+	require.Equal(t, body, nativeBody, "native Automation keeps historical heartbeat outputs and call references unchanged")
 
 	got, changed := normalizeCodexAutomationBootstrap(body)
 	require.True(t, changed)

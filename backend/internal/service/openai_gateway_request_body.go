@@ -1707,6 +1707,10 @@ func extractOpenAIRequestMetaFromBody(body []byte) (model string, stream bool, p
 }
 
 func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bool {
+	return normalizeOpenAIOAuthResponsesCompatibilityFieldsForPolicy(reqBody, codexOAuthTransformOptions{})
+}
+
+func normalizeOpenAIOAuthResponsesCompatibilityFieldsForPolicy(reqBody map[string]any, options codexOAuthTransformOptions) bool {
 	if reqBody == nil {
 		return false
 	}
@@ -1723,6 +1727,9 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 	if _, exists := reqBody["commands"]; exists {
 		delete(reqBody, "commands")
 		changed = true
+	}
+	if options.PreserveNativeClientFields {
+		return changed
 	}
 	// Codex can attach internal message metadata when a custom provider is
 	// named OpenAI. ChatGPT rejects this field on input items (#7066).
@@ -1997,7 +2004,11 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = true
 		}
 	}
-	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDs(normalized); err != nil {
+	itemIDPolicy := openAIResponsesCompatibilityItemIDs
+	if opts.ResponsesLite {
+		itemIDPolicy = openAIResponsesNativeCustomOutputIDs
+	}
+	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDsWithInput(normalized, gjson.GetBytes(normalized, "input"), itemIDPolicy); err != nil {
 		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", err)
 	} else if idsChanged {
 		normalized = sanitized
@@ -2040,25 +2051,16 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 	}
 	needsOrphanCleanup := account != nil && account.IsOpenAIOAuthLike() &&
 		openAIResponsesInputMayNeedOrphanCleanup(normalized)
-	if needsOrphanCleanup || openAIResponsesInputMayNeedTruncation(normalized) {
+	if needsOrphanCleanup {
 		var reqBody map[string]any
 		if err := decodeOpenAIJSONUseNumber(normalized, &reqBody); err != nil {
 			return body, false, fmt.Errorf("normalize websocket Responses body: %w", err)
 		}
-		mapChanged := false
-		if needsOrphanCleanup {
-			if input, ok := reqBody["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
-				reqBody,
-				input,
-				strings.TrimSpace(firstNonEmptyString(reqBody["previous_response_id"])) != "",
-			) {
-				mapChanged = true
-			}
-		}
-		if truncateOpenAIResponsesInputText(reqBody) {
-			mapChanged = true
-		}
-		if mapChanged {
+		if input, ok := reqBody["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
+			reqBody,
+			input,
+			strings.TrimSpace(firstNonEmptyString(reqBody["previous_response_id"])) != "",
+		) {
 			next, err := marshalOpenAIUpstreamJSON(reqBody)
 			if err != nil {
 				return body, false, fmt.Errorf("serialize normalized websocket Responses body: %w", err)

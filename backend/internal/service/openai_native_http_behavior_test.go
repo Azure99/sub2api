@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -76,6 +77,234 @@ func nativeHTTPContext(body []byte) (*gin.Context, *httptest.ResponseRecorder) {
 	requestContext.Request.Header.Set("session-id", "native-session")
 	SetOpenAIClientTransport(requestContext, OpenAIClientTransportHTTP)
 	return requestContext, recorder
+}
+
+func TestNativeHTTPPreservesProtocolFieldsForOAuthAndPAT(t *testing.T) {
+	for _, authentication := range []struct {
+		name string
+		mode string
+	}{
+		{
+			name: "OAuth",
+		},
+		{
+			name: "PAT",
+			mode: OpenAIAuthModePersonalAccessToken,
+		},
+	} {
+		t.Run(authentication.name, func(t *testing.T) {
+			account := openAITokenSourceAccount()
+			if authentication.mode != "" {
+				account.Credentials["auth_mode"] = authentication.mode
+				account.Credentials["access_token"] = "at-native-protocol-test"
+				delete(account.Credentials, "refresh_token")
+			}
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(int) *http.Response {
+					return nativeHTTPJSONResponse(http.StatusOK, `{"id":"resp_native","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				httpUpstream: upstream,
+			}
+			body := []byte(`{
+			  "model": "gpt-5.4",
+			  "stream": false,
+			  "instructions": "native instructions",
+			  "reasoning": {
+			    "effort": "minimal"
+			  },
+			  "text": {
+			    "format": {
+			      "type": "json_schema",
+			      "name": "result",
+			      "strict": true,
+			      "schema": {
+			        "$id": "native-schema",
+			        "type": "object",
+			        "properties": {
+			          "value": {
+			            "type": "string",
+			            "default": "native"
+			          }
+			        },
+			        "required": [
+			          "value"
+			        ],
+			        "additionalProperties": false
+			      }
+			    }
+			  },
+			  "internal_chat_message_metadata_passthrough": {
+			    "native": "metadata"
+			  },
+			  "tools": [
+			    {
+			      "type": "function",
+			      "name": "python",
+			      "parameters": {
+			        "type": "object",
+			        "properties": {
+			          "value": {
+			            "default": "keep"
+			          }
+			        }
+			      }
+			    }
+			  ],
+			  "input": [
+			    {
+			      "type": "reasoning",
+			      "id": "rs_native",
+			      "summary": [],
+			      "encrypted_content": "cipher",
+			      "content": [
+			        {
+			          "type": "reasoning_text",
+			          "text": "visible reasoning"
+			        }
+			      ]
+			    },
+			    {
+			      "type": "custom_tool_call",
+			      "id": "ctc_native",
+			      "call_id": "call_reference",
+			      "name": "apply_patch",
+			      "input": "patch"
+			    },
+			    {
+			      "type": "custom_tool_call_output",
+			      "id": "ctco_native",
+			      "call_id": "call_reference",
+			      "output": "done"
+			    },
+			    {
+			      "type": "function_call_output",
+			      "name": "send_message_to_thread",
+			      "namespace": "codex_app",
+			      "output": "delegation"
+			    },
+			    {
+			      "type": "message",
+			      "role": "user",
+			      "content": "continue"
+			    }
+			  ]
+			}`)
+			requestContext, _ := nativeHTTPContext(body)
+			requestContext.Request.Header.Set("x-codex-exclude", "model_instructions")
+			requestContext.Request.Header.Set("x-codex-exclude-stream-fields", "response.usage")
+
+			result, err := gateway.Forward(context.Background(), requestContext, account, body)
+
+			require.NoError(t, err)
+			require.NotNil(t, result.ResultSource)
+			require.Len(t, upstream.requests, 1)
+			sent := upstream.requests[0]
+			require.Equal(t, tlsfingerprint.Codex0177, sent.profile)
+			require.Equal(t, "zstd,gzip", sent.headers.Get("Accept-Encoding"))
+			require.Equal(t, "native-session", sent.headers.Get("session-id"))
+			require.Equal(t, "model_instructions", sent.headers.Get("x-codex-exclude"))
+			require.Equal(t, "response.usage", sent.headers.Get("x-codex-exclude-stream-fields"))
+			require.Equal(t, "python", gjson.GetBytes(sent.body, "tools.0.name").String())
+			require.Equal(t, "minimal", gjson.GetBytes(sent.body, "reasoning.effort").String())
+			for _, path := range []string{
+				"text.format.schema",
+				"tools.0.parameters",
+				"input.0",
+				"input.3",
+				"internal_chat_message_metadata_passthrough",
+			} {
+				require.JSONEq(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(sent.body, path).Raw, path)
+			}
+			require.Equal(t, "ctco_native", gjson.GetBytes(sent.body, "input.2.id").String())
+			require.Equal(t, "done", gjson.GetBytes(sent.body, "input.2.output").String())
+			require.Equal(t, "ctc_native", gjson.GetBytes(sent.body, "input.1.id").String())
+			require.Equal(t, "call_reference", gjson.GetBytes(sent.body, "input.1.call_id").String())
+			require.Equal(t, gjson.GetBytes(sent.body, "input.1.call_id").String(), gjson.GetBytes(sent.body, "input.2.call_id").String())
+		})
+	}
+}
+
+func TestNativeHTTPCompactFallbackRecalculatesVerbosityAndRetainsSchema(t *testing.T) {
+	for _, scenario := range []struct {
+		name              string
+		initialModel      string
+		fallbackModel     string
+		initialVerbosity  bool
+		fallbackVerbosity bool
+	}{
+		{
+			name:             "fallback stops matching client model",
+			initialModel:     "gpt-6-sol",
+			fallbackModel:    "gpt-5.2",
+			initialVerbosity: true,
+		},
+		{
+			name:              "fallback restores the client model",
+			initialModel:      "gpt-5.2",
+			fallbackModel:     "gpt-6-sol",
+			fallbackVerbosity: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(attempt int) *http.Response {
+					if attempt == 1 {
+						return nativeHTTPJSONResponse(http.StatusBadRequest, `{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)
+					}
+					return nativeHTTPSSEReply("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_compact\",\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"id\":\"cmp_native\",\"encrypted_content\":\"checkpoint\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\ndata: [DONE]\n\n")
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg: &config.Config{
+					Gateway: config.GatewayConfig{OpenAICompactModel: scenario.fallbackModel},
+				},
+				httpUpstream: upstream,
+			}
+			body, err := json.Marshal(map[string]any{
+				"model":        scenario.initialModel,
+				"stream":       true,
+				"instructions": "compact instructions",
+				"text": map[string]any{
+					"verbosity": "low",
+					"format": map[string]any{
+						"type":   "json_schema",
+						"name":   "native_compact_schema",
+						"schema": map[string]any{"type": "object"},
+					},
+				},
+				"input": []any{
+					map[string]any{
+						"role":    "user",
+						"content": "compact history",
+					},
+					map[string]any{"type": "compaction_trigger"},
+				},
+			})
+			require.NoError(t, err)
+			requestContext, _ := nativeHTTPContext(body)
+			ctx := context.WithValue(requestContext.Request.Context(), ctxkey.Model, "gpt-6-sol")
+			requestContext.Request = requestContext.Request.WithContext(ctx)
+			MarkOpenAINativeCompactionV2(requestContext)
+
+			result, err := gateway.Forward(ctx, requestContext, openAITokenSourceAccount(), body)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Len(t, upstream.requests, 2)
+			require.Equal(t, scenario.initialVerbosity, gjson.GetBytes(upstream.requests[0].body, "text.verbosity").Exists())
+			require.Equal(t, scenario.fallbackVerbosity, gjson.GetBytes(upstream.requests[1].body, "text.verbosity").Exists())
+			for _, sent := range upstream.requests {
+				require.True(t, HasCompactionTriggerInInput(sent.body))
+				require.Equal(t, []string{codexCLIVersion}, sent.headers.Values("Version"))
+				require.JSONEq(t, gjson.GetBytes(body, "text.format").Raw, gjson.GetBytes(sent.body, "text.format").Raw)
+			}
+		})
+	}
 }
 
 func TestNativeHTTPBridgePreservesSessionsAndUsesTheSelectedRowInstallation(t *testing.T) {
@@ -182,5 +411,94 @@ func TestNativeHTTPClientFamilyDenialCommitsOnlyOneResponse(t *testing.T) {
 			require.True(t, json.Valid(recorder.Body.Bytes()))
 			require.NotContains(t, recorder.Body.String(), "response.failed")
 		}
+	}
+}
+
+func TestNativeHTTPPreservesDeveloperInstructionsAndProvidedEmptyStreamFields(t *testing.T) {
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			return nativeHTTPJSONResponse(http.StatusOK, `{"id":"resp_developer","usage":{"input_tokens":1,"output_tokens":1}}`)
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:          &config.Config{},
+		httpUpstream: upstream,
+	}
+	body := []byte(`{
+	  "model": "gpt-5.4",
+	  "stream": false,
+	  "input": [
+	    {
+	      "role": "developer",
+	      "content": [
+	        {
+	          "type": "input_text",
+	          "text": "native developer instructions"
+	        }
+	      ]
+	    },
+	    {
+	      "role": "user",
+	      "content": "hello"
+	    }
+	  ]
+	}`)
+	requestContext, _ := nativeHTTPContext(body)
+	requestContext.Request.Header.Set("x-codex-exclude-stream-fields", "")
+	_, err := gateway.Forward(context.Background(), requestContext, openAITokenSourceAccount(), body)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 1)
+	sent := upstream.requests[0]
+	require.False(t, gjson.GetBytes(sent.body, "instructions").Exists())
+	require.JSONEq(t, gjson.GetBytes(body, "input.0").Raw, gjson.GetBytes(sent.body, "input.0").Raw)
+	require.Equal(t, []string{""}, sent.headers.Values("x-codex-exclude-stream-fields"))
+	require.Nil(t, sent.headers.Values("x-codex-exclude"))
+}
+
+func TestNativeHTTPStandaloneNamespaceRejectionPreservesTheNativeInput(t *testing.T) {
+	for _, mode := range []string{"native", "compatibility"} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(attempt int) *http.Response {
+					if attempt == 1 {
+						return nativeHTTPJSONResponse(http.StatusBadRequest, `{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].namespace'.","param":"input[0].namespace"}}`)
+					}
+					return nativeHTTPJSONResponse(http.StatusOK, `{"id":"resp_namespace","usage":{"input_tokens":1,"output_tokens":1}}`)
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				httpUpstream: upstream,
+			}
+			body := []byte(`{
+			  "model": "gpt-5.4",
+			  "stream": false,
+			  "input": [
+			    {
+			      "type": "function_call_output",
+			      "name": "automation_update",
+			      "namespace": "codex_app",
+			      "output": "standalone native input"
+			    }
+			  ]
+			}`)
+			requestContext, _ := nativeHTTPContext(body)
+			if mode == "compatibility" {
+				requestContext.Request.Header.Set("User-Agent", "compatibility-client/1.0")
+			}
+			_, err := gateway.Forward(context.Background(), requestContext, openAITokenSourceAccount(), body)
+			if mode == "native" {
+				require.Error(t, err)
+				require.Len(t, upstream.requests, 1)
+				require.JSONEq(t, gjson.GetBytes(body, "input.0").Raw, gjson.GetBytes(upstream.requests[0].body, "input.0").Raw)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, upstream.requests, 2)
+				require.Equal(t, "codex_app", gjson.GetBytes(upstream.requests[0].body, "input.0.namespace").String())
+				require.False(t, gjson.GetBytes(upstream.requests[1].body, "input.0.namespace").Exists())
+			}
+		})
 	}
 }

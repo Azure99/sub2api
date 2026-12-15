@@ -45,9 +45,19 @@ func openAIResponsesToolCallIDPrefix(itemType string) string {
 	}
 }
 
+type openAIResponsesInputIDPolicy uint8
+
+const (
+	openAIResponsesCompatibilityItemIDs openAIResponsesInputIDPolicy = iota
+	openAIResponsesNativeCustomOutputIDs
+)
+
 // Invalid replayed IDs are removed rather than rewritten because a fabricated
 // ID may point at a different upstream object.
-func shouldStripOpenAIResponsesInputItemID(itemType, id string) bool {
+func shouldStripOpenAIResponsesInputItemID(itemType, id string, policy openAIResponsesInputIDPolicy) bool {
+	if policy == openAIResponsesNativeCustomOutputIDs && strings.TrimSpace(itemType) == "custom_tool_call_output" && strings.HasPrefix(id, "ctco_") {
+		return len(id) > 64
+	}
 	prefix, constrained := openAIResponsesInputItemIDPrefix(itemType)
 	if !constrained {
 		return false
@@ -77,10 +87,10 @@ func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
-	return sanitizeOpenAIResponsesInputItemIDsWithInput(body, input)
+	return sanitizeOpenAIResponsesInputItemIDsWithInput(body, input, openAIResponsesCompatibilityItemIDs)
 }
 
-func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
+func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Result, policy openAIResponsesInputIDPolicy) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
@@ -123,7 +133,7 @@ func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Resul
 			trimmedItemType := strings.TrimSpace(itemType.String())
 			parsed.stripCallID = seenCallID && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType)
 			if seenID && id.Type == gjson.String {
-				parsed.stripID = shouldStripOpenAIResponsesInputItemID(trimmedItemType, id.String())
+				parsed.stripID = shouldStripOpenAIResponsesInputItemID(trimmedItemType, id.String(), policy)
 			}
 		}
 		items = append(items, parsed)

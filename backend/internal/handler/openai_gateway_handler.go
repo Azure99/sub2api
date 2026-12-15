@@ -24,6 +24,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -521,6 +522,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		body = cappedBody
 		ingressBodyChanged = true
 	}
+	nativeBody := body
+	if normalizedBody, changed := normalizeCodexAutomationBootstrapWithContextPolicy(nativeBody, codexBootstrapIsolatedContext); changed {
+		nativeBody = normalizedBody
+	}
 	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
 		body = normalizedBody
 		ingressBodyChanged = true
@@ -640,7 +645,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	deferToolOutputValidation := openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
+	if !deferToolOutputValidation && !h.validateFunctionCallOutputRequest(c, body, reqLog) {
 		return
 	}
 
@@ -897,8 +903,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// composite 账号池请求的组 effort 策略在账号选定后按账号平台补齐；
 		// 放在槽位获取前，deny/over-limit 可直接终止而不占槽。canonical
 		// forwardBody 保持不可变，策略结果只用于本次尝试的派生。
-		poolPolicyBody := forwardBody
-		if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, forwardBody); err != nil {
+		attemptCanonicalBody := forwardBody
+		preserveNativeInput := service.PreserveOpenAINativeDeviceInput(c, account)
+		if preserveNativeInput {
+			attemptCanonicalBody = openAIModelMappedBody(nativeBody, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+		}
+		if deferToolOutputValidation && !h.validateFunctionCallOutputRequestForAccount(c, attemptCanonicalBody, reqLog, account) {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			return
+		}
+		poolPolicyBody := attemptCanonicalBody
+		if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, attemptCanonicalBody); err != nil {
 			releaseCompositePoolSelection(selection)
 			respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
 				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
@@ -2029,6 +2046,10 @@ func parseOpenAIResponsesIngressFields(body []byte) openAIResponsesIngressFields
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
+	return h.validateFunctionCallOutputRequestForAccount(c, body, reqLog, nil)
+}
+
+func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequestForAccount(c *gin.Context, body []byte, reqLog *zap.Logger, account *service.Account) bool {
 	if !bytes.Contains(body, []byte("function_call_output")) && !service.JSONMayEscapePlainASCII(body) {
 		return true
 	}
@@ -2036,7 +2057,12 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		return true
 	}
 
-	validation := service.ValidateFunctionCallOutputContextBytes(body)
+	var validation service.FunctionCallOutputValidation
+	if service.PreserveOpenAINativeDeviceInput(c, account) {
+		validation = service.ValidateNativeFunctionCallOutputContextBytes(body)
+	} else {
+		validation = service.ValidateFunctionCallOutputContextBytes(body)
+	}
 	if !validation.HasFunctionCallOutput {
 		return true
 	}
@@ -2071,17 +2097,18 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	// 已有任务通过 send_message_to_thread 唤醒时会携带 previous_response_id；
 	// 完整历史回放还会带有已配对的调用项。delegation 仍是客户端注入的用户输入，
 	// 不属于这些历史调用的结果，因此允许它与可明确配对的历史上下文共存。
-	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
+	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, codexBootstrapAllowHistoricalContext)
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
+	return normalizeCodexAutomationBootstrapWithContextPolicy(body, codexBootstrapAllowHistoricalContext)
+}
+
+func normalizeCodexAutomationBootstrapWithContextPolicy(body []byte, policy codexBootstrapContextPolicy) ([]byte, bool) {
 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
 		return body, false
 	}
-	// 定时任务复用已有长对话时，会在历史调用上下文之后追加 automation_update heartbeat，
-	// 也可能携带 previous_response_id；它仍是客户端注入的触发消息而非历史工具调用的结果，
-	// 因此允许它与可明确配对的历史上下文共存。
-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
+	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, policy)
 }
 
 // mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap
@@ -2115,7 +2142,15 @@ func containsCodexCallOutputLiterals(body []byte, toolNames []string) bool {
 	return false
 }
 
-func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
+type codexBootstrapContextPolicy uint8
+
+const (
+	codexBootstrapIsolatedContext codexBootstrapContextPolicy = iota
+	codexBootstrapAllowHistoricalContext
+)
+
+func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, policy codexBootstrapContextPolicy) ([]byte, bool) {
+	allowHistoricalContext := policy == codexBootstrapAllowHistoricalContext
 	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}

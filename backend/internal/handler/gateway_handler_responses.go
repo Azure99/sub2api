@@ -520,6 +520,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			// 链完成，错误信封已是 OpenAI Responses 风格，不再二次包装。
 			// promptCacheKey 由链内从 body 派生（与 OpenAI handler Responses 路径一致）。
 			setOpenAIClientTransportHTTP(c)
+			if service.PreserveOpenAINativeDeviceInput(c, account) {
+				if normalizedBody, changed := normalizeCodexAutomationBootstrapWithContextPolicy(forwardBody, codexBootstrapIsolatedContext); changed {
+					forwardBody = normalizedBody
+				}
+			}
 			openAIResult, delegateErr := h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
 			delegated = true
 			delegatedResult = openAIResult

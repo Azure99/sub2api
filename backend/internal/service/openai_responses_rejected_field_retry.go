@@ -123,7 +123,18 @@ func (s *openAIResponsesRejectedFieldRetryState) rememberLocked(body []byte) {
 	s.seenBodyHashes[sha256.Sum256(body)] = struct{}{}
 }
 
+type openAIResponsesFieldRetryPolicy uint8
+
+const (
+	openAIResponsesRepairCompatibilityFields openAIResponsesFieldRetryPolicy = iota
+	openAIResponsesPreserveNativeFields
+)
+
 func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, responseBody []byte) ([]byte, string, bool, error) {
+	return normalizeOpenAIResponsesRejectedFieldRetryBodyForPolicy(statusCode, body, responseBody, openAIResponsesRepairCompatibilityFields)
+}
+
+func normalizeOpenAIResponsesRejectedFieldRetryBodyForPolicy(statusCode int, body, responseBody []byte, policy openAIResponsesFieldRetryPolicy) ([]byte, string, bool, error) {
 	if statusCode != http.StatusBadRequest || len(body) == 0 || len(responseBody) == 0 {
 		return nil, "", false, nil
 	}
@@ -134,6 +145,9 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	if code == "invalid_function_parameters" &&
 		openAIResponsesToolParametersParamPattern.MatchString(param) &&
 		openAIResponsesMissingSchemaTypePattern.MatchString(message) {
+		if policy == openAIResponsesPreserveNativeFields {
+			return nil, "", false, nil
+		}
 		retryBody, changed, err := sanitizeOpenAIResponsesToolParameterTypes(body)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("repair rejected tool parameter root type: %w", err)
@@ -170,7 +184,7 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 			param = messageParam
 		}
 		if index, ok := openAIResponsesRejectedNamespaceIndex(param); ok {
-			return removeOpenAIResponsesRejectedNamespaceAtIndex(body, index)
+			return removeOpenAIResponsesRejectedNamespaceAtIndex(body, index, policy)
 		}
 		if index, ok := openAIResponsesRejectedStatusIndex(param); ok {
 			return removeOpenAIResponsesRejectedStatusAtIndex(body, index)
@@ -198,11 +212,17 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	}
 	if index, ok := openAIResponsesRejectedContentIndex(contentParam); ok &&
 		contentParam == messageContentParam && isExplicitOpenAIResponsesNullContentRejection(code, message) {
+		if policy == openAIResponsesPreserveNativeFields && gjson.GetBytes(body, fmt.Sprintf("input.%d.type", index)).String() == "reasoning" {
+			return nil, "", false, nil
+		}
 		return normalizeOpenAIResponsesRejectedNullContentAtIndex(body, index)
 	}
 	maxZeroContentParam := openAIResponsesMaxZeroContentParamFromMessage(message)
 	if index, ok := openAIResponsesRejectedContentIndex(param); ok &&
 		param == maxZeroContentParam && code == "array_above_max_length" {
+		if policy == openAIResponsesPreserveNativeFields {
+			return nil, "", false, nil
+		}
 		return removeOpenAIResponsesRejectedReasoningContentAtIndex(body, index)
 	}
 	return nil, "", false, nil
@@ -396,13 +416,16 @@ func removeOpenAIResponsesRejectedReasoningContentAtIndex(body []byte, index int
 	return retryBody, "indexed reasoning content maximum-length rejection", true, nil
 }
 
-func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]byte, string, bool, error) {
+func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int, policy openAIResponsesFieldRetryPolicy) ([]byte, string, bool, error) {
 	itemPath := fmt.Sprintf("input.%d", index)
 	item := gjson.GetBytes(body, itemPath)
 	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
 	switch itemType {
 	case "function_call", "tool_call", "custom_tool_call", "mcp_tool_call":
 	case "function_call_output":
+		if policy == openAIResponsesPreserveNativeFields {
+			return nil, "", false, nil
+		}
 		if !isCodexExternalMessageOutputItem(item) {
 			return nil, "", false, nil
 		}
