@@ -40,17 +40,15 @@ func isOpenAIDeterministicClientError(statusCode int) bool {
 // prompt that does not fit the model's context window, so clients can tell it
 // apart from other rejected requests (for example to compact and resend).
 func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, message string) {
-	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"type":    "invalid_request_error",
-			"code":    "context_length_exceeded",
-			"message": message,
-		},
+	writeOpenAIClientErrorResponse(c, statusCode, map[string]string{
+		"type":    "invalid_request_error",
+		"code":    "context_length_exceeded",
+		"message": message,
 	})
 }
 
 func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
-	errorPayload := gin.H{"type": openAIUpstreamClientErrorFallbackType}
+	errorPayload := map[string]string{"type": openAIUpstreamClientErrorFallbackType}
 	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {
 		errorPayload["type"] = errType
 	}
@@ -66,7 +64,25 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	}
 	errorPayload["message"] = message
 
-	c.JSON(statusCode, gin.H{"error": errorPayload})
+	writeOpenAIClientErrorResponse(c, statusCode, errorPayload)
+}
+
+func writeOpenAIClientErrorResponse(c *gin.Context, statusCode int, errorPayload map[string]string) {
+	// Header access stops an active compact heartbeat before commitment is read.
+	headers := c.Writer.Header()
+	response := gin.H{"error": errorPayload}
+	if gatewaySSEStarted(c) {
+		message := errorPayload["message"]
+		MarkOpsStreamError(c, errorPayload["type"], message, statusCode)
+		payload, _ := marshalOpenAIUpstreamJSON(response)
+		_, _ = c.Writer.WriteString(buildOpenAIResponseFailedSSE("", "", 0, payload, message))
+		c.Writer.Flush()
+		MarkResponseCommitted(c)
+		return
+	}
+	headers.Set("Content-Type", "application/json; charset=utf-8")
+	c.JSON(statusCode, response)
+	MarkResponseCommitted(c)
 }
 
 // WriteOpenAIUpstreamClientError preserves a structured deterministic upstream

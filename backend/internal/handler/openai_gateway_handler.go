@@ -4563,13 +4563,13 @@ func openAIFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverErr
 
 // errorResponse returns OpenAI API format error response
 func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
-	// body-signal compact 心跳可能已把响应头提交为 200：JSON 错误体会与已
-	// 提交的 SSE 流交错，必须降级为 response.failed 终止事件（#3887）。
-	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+	compactCommitted := service.StopOpenAICompactSSEKeepaliveCommitted(c)
+	streamCommitted := c.Writer.Written() && strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
+	if compactCommitted || streamCommitted {
 		service.MarkOpsStreamError(c, errType, message, status)
-		if writeResponsesFailedSSE(c, errType, "", message) {
-			return
-		}
+		writeResponsesFailedSSE(c, errType, "", message)
+		service.MarkResponseCommitted(c)
+		return
 	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
@@ -4577,6 +4577,7 @@ func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType
 			"message": message,
 		},
 	})
+	service.MarkResponseCommitted(c)
 }
 
 // openAICompactKeepaliveInterval 复用流式 keepalive 配置作为 compact 下游

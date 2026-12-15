@@ -159,3 +159,28 @@ func TestNativeHTTPBridgePreservesSessionsAndUsesTheSelectedRowInstallation(t *t
 		})
 	}
 }
+
+func TestNativeHTTPClientFamilyDenialCommitsOnlyOneResponse(t *testing.T) {
+	for _, alreadyStreaming := range []bool{false, true} {
+		account := openAITokenSourceAccount()
+		account.Extra["codex_cli_only"] = true
+		requestContext, recorder := nativeHTTPContext(nil)
+		requestContext.Request.Header.Set("User-Agent", "unlisted-app-server/0.177.4")
+		if alreadyStreaming {
+			requestContext.Writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = requestContext.Writer.WriteString(": waiting\n\n")
+			requestContext.Writer.Flush()
+		}
+		_, err := (&OpenAIGatewayService{}).Forward(context.Background(), requestContext, account, []byte(`{"model":"gpt-5.4","input":"hello"}`))
+		require.Error(t, err)
+		require.True(t, IsResponseCommitted(requestContext))
+		if alreadyStreaming {
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Equal(t, 1, strings.Count(recorder.Body.String(), "event: response.failed"))
+		} else {
+			require.Equal(t, http.StatusForbidden, recorder.Code)
+			require.True(t, json.Valid(recorder.Body.Bytes()))
+			require.NotContains(t, recorder.Body.String(), "response.failed")
+		}
+	}
+}

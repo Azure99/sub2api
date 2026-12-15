@@ -670,13 +670,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
-							MarkResponseCommitted(c)
-							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-							c.JSON(status, gin.H{
-								"error": gin.H{
-									"type":    errType,
-									"message": errMsg,
-								},
+							writeOpenAIClientErrorResponse(c, status, map[string]string{
+								"type":    errType,
+								"message": errMsg,
 							})
 							streamEarlyErr = fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 							return
@@ -2156,6 +2152,13 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	errorBody := gin.H{"code": code, "message": message}
 	if errorType != "" {
 		errorBody["type"] = errorType
+	}
+	param := gjson.GetBytes(source, "error.param")
+	if !param.Exists() {
+		param = gjson.GetBytes(source, "response.error.param")
+	}
+	if param.Type == gjson.String {
+		errorBody["param"] = param.String()
 	}
 	if createdAt <= 0 {
 		createdAt = time.Now().Unix()
