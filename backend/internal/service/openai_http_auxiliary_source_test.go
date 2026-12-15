@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // The gateway still builds and compresses its real request. Only the final
@@ -206,6 +207,64 @@ func TestDeviceHTTPNativeTurnStateRejectsBlankOwnerAtSocket(t *testing.T) {
 	_, err = gateway.Forward(context.Background(), requestContext, account, body)
 	require.NoError(t, err)
 	require.Empty(t, (<-received).Get(openAICodexTurnStateHeader), "a delivered blob still needs a confirmed owner")
+}
+
+func TestDeviceHTTPCipherRecoveryDoesNotRememberLineageForBlankOwner(t *testing.T) {
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(attempt int) *http.Response {
+			if attempt == 1 {
+				return nativeHTTPJSONResponse(http.StatusBadRequest, `{
+				  "error": {
+				    "type": "invalid_request_error",
+				    "code": "invalid_encrypted_content",
+				    "message": "The encrypted content could not be verified."
+				  }
+				}`)
+			}
+			return nativeHTTPSSEReply(bufferedItemsSSE(bufferedHostedItemsCompleted))
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:          &config.Config{},
+		httpUpstream: upstream,
+	}
+	account := openAITokenSourceAccount()
+	account.Credentials["chatgpt_user_id"] = " \t "
+	body := []byte(`{
+	  "model": "gpt-6.2-sol",
+	  "stream": false,
+	  "input": [
+	    {
+	      "type": "reasoning",
+	      "id": "rs_unknown_owner",
+	      "summary": [],
+	      "encrypted_content": "unknown-owner-cipher",
+	      "content": [
+	        {
+	          "type": "reasoning_text",
+	          "text": "preserved reasoning"
+	        }
+	      ]
+	    },
+	    {
+	      "type": "message",
+	      "role": "user",
+	      "content": "continue"
+	    }
+	  ]
+	}`)
+	requestContext, _ := nativeHTTPContext(body)
+	_, err := gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 2)
+	require.False(t, gjson.GetBytes(upstream.requests[1].body, "input.0.encrypted_content").Exists())
+
+	requestContext, _ = nativeHTTPContext(body)
+	_, err = gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 3)
+	require.Equal(t, "unknown-owner-cipher", gjson.GetBytes(upstream.requests[2].body, "input.0.encrypted_content").String())
 }
 
 func TestDeviceMessagesContinuationRetainsOwnerWhenOtherBindingFieldsChange(t *testing.T) {

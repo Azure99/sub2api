@@ -33,12 +33,13 @@ var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
-	usage            *OpenAIUsage
-	firstTokenMs     *int
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
-	searchCount      int
+	usage                   *OpenAIUsage
+	firstTokenMs            *int
+	responseID              string
+	imageCount              int
+	imageOutputSizes        []string
+	searchCount             int
+	invalidEncryptedContent *openAIInvalidEncryptedContentSignal
 }
 
 type openaiNonStreamingResult struct {
@@ -372,14 +373,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 	// Dedup search tool calls across SSE events (item.done + response.completed
 	// both list the same call_id — counting both would ~2× the surcharge).
 	streamSearchSeen := make(map[string]struct{})
+	var invalidEncryptedContent *openAIInvalidEncryptedContentSignal
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			searchCount:      searchCounter,
+			usage:                   usage,
+			firstTokenMs:            firstTokenMs,
+			responseID:              responseID,
+			imageCount:              imageCounter.Count(),
+			imageOutputSizes:        imageCounter.Sizes(),
+			searchCount:             searchCounter,
+			invalidEncryptedContent: invalidEncryptedContent,
 		}
 	}
 	flushPending := func(disconnectMessage string) {
@@ -395,6 +398,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 		lastDownstreamWriteAt = time.Now()
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		if invalidEncryptedContent != nil && sawFailedEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			return resultWithUsage(), invalidEncryptedContent
+		}
 		if stageFirstOutput && eventInProgress {
 			// Flush residual staged bytes at EOF; this does not add an SSE boundary.
 			completeGuardedEvent(true)
@@ -594,6 +600,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				bareErrorPayload = nil
 				bareErrorAccountSideEffectsPending = false
 				failedMessage = ""
+				invalidEncryptedContent = nil
 			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed" {
 				suppressCurrentEvent = true
@@ -623,6 +630,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				if codexFailureTerminal && eventType == "error" {
 					sawBareError = true
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
+					invalidEncryptedContent = nil
+					bareErrorAccountSideEffectsPending = false
 					suppressCurrentEvent = true
 				} else if codexFailureTerminal && eventType == "response.failed" {
 					sawResponseFailed = true
@@ -649,7 +658,19 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
-				if !outputStarted && !cyberHit {
+				if eventType == "response.failed" {
+					// The authoritative failure replaces any pending bare verdict.
+					invalidEncryptedContent = nil
+				}
+				if signal := newOpenAIInvalidEncryptedContentSignal(account, dataBytes, failedMessage); signal != nil {
+					invalidEncryptedContent = signal
+					if !outputStarted && (!codexFailureTerminal || eventType != "error") {
+						sawFailedEvent = true
+						streamEarlyErr = signal
+						return
+					}
+				}
+				if !outputStarted && !cyberHit && invalidEncryptedContent == nil {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						sawFailedEvent = true
 						streamEarlyErr = compactErr
@@ -673,7 +694,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 						}
 					}
 				}
-				if !outputStarted {
+				if !outputStarted && invalidEncryptedContent == nil {
 					shouldFailover := false
 					if !cyberHit {
 						if eventType == "error" {
@@ -2055,6 +2076,9 @@ func (s *OpenAIGatewayService) handleSSEToJSONForSource(ctx context.Context, sou
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {
 			msg = "Upstream compact response failed"
+		}
+		if signal := newOpenAIInvalidEncryptedContentSignal(account, terminalPayload, msg); signal != nil {
+			return nil, signal
 		}
 		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 			return nil, compactErr

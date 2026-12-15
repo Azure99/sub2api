@@ -228,6 +228,233 @@ func TestNativeHTTPPreservesProtocolFieldsForOAuthAndPAT(t *testing.T) {
 	}
 }
 
+func TestNativeHTTPCipherRecoveryRetriesOnlyBeforeOutputAndRetainsOwnerLineage(t *testing.T) {
+	const errorBody = `{
+	  "error": {
+	    "type": "invalid_request_error",
+	    "code": "invalid_encrypted_content",
+	    "message": "The encrypted content could not be verified."
+	  }
+	}`
+	const failurePayload = `{
+	  "type": "response.failed",
+	  "response": {
+	    "status": "failed",
+	    "error": {
+	      "type": "invalid_request_error",
+	      "code": "invalid_encrypted_content",
+	      "message": "The encrypted content could not be verified."
+	    }
+	  }
+	}`
+	var compactFailure bytes.Buffer
+	require.NoError(t, json.Compact(&compactFailure, []byte(failurePayload)))
+	failureEvent := "event: response.failed\ndata: " + compactFailure.String() + "\n\n"
+	for _, scenario := range []struct {
+		name               string
+		initialStatus      int
+		initialContentType string
+		initialBody        string
+		wantError          bool
+		wantAttempts       int
+		wantVisibleOutput  bool
+		checkOwnerLineage  bool
+	}{
+		{
+			name:               "HTTP ciphertext rejection",
+			initialStatus:      http.StatusBadRequest,
+			initialContentType: "application/json",
+			initialBody:        errorBody,
+			wantError:          false,
+			wantAttempts:       2,
+			wantVisibleOutput:  false,
+			checkOwnerLineage:  true,
+		},
+		{
+			name:               "SSE ciphertext rejection",
+			initialStatus:      http.StatusOK,
+			initialContentType: "text/event-stream",
+			initialBody:        failureEvent,
+			wantError:          false,
+			wantAttempts:       2,
+			wantVisibleOutput:  false,
+			checkOwnerLineage:  true,
+		},
+		{
+			name:               "SSE rejection after output",
+			initialStatus:      http.StatusOK,
+			initialContentType: "text/event-stream",
+			initialBody:        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible output\"}\n\n" + failureEvent,
+			wantError:          true,
+			wantAttempts:       1,
+			wantVisibleOutput:  true,
+			checkOwnerLineage:  true,
+		},
+		{
+			name:               "generic bad request",
+			initialStatus:      http.StatusBadRequest,
+			initialContentType: "application/json",
+			initialBody:        `{"detail":"Bad Request"}`,
+			wantError:          true,
+			wantAttempts:       1,
+			wantVisibleOutput:  false,
+			checkOwnerLineage:  false,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(attempt int) *http.Response {
+					if attempt > 1 {
+						return nativeHTTPSSEReply(alphaSearchResponsesSSE("done"))
+					}
+					response := nativeHTTPJSONResponse(scenario.initialStatus, scenario.initialBody)
+					response.Header.Set("Content-Type", scenario.initialContentType)
+					return response
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				httpUpstream: upstream,
+			}
+			account := openAITokenSourceAccount()
+			body := []byte(`{
+			  "model": "gpt-5.4",
+			  "stream": true,
+			  "input": [
+			    {
+			      "type": "reasoning",
+			      "id": "rs_replay",
+			      "summary": [],
+			      "encrypted_content": "cipher",
+			      "content": [
+			        {
+			          "type": "reasoning_text",
+			          "text": "retained plaintext"
+			        }
+			      ]
+			    },
+			    {
+			      "type": "message",
+			      "role": "user",
+			      "content": "continue"
+			    }
+			  ]
+			}`)
+			requestContext, recorder := nativeHTTPContext(body)
+			requestContext.Request.Header.Set("x-openai-subagent", "collab_spawn")
+			requestContext.Request.Header.Set("x-codex-parent-thread-id", "recovery-parent")
+			_, err := gateway.Forward(context.Background(), requestContext, account, body)
+			if scenario.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, upstream.requests, scenario.wantAttempts)
+			for _, sent := range upstream.requests {
+				require.Equal(t, "collab_spawn", sent.headers.Get("x-openai-subagent"))
+				require.Equal(t, "recovery-parent", sent.headers.Get("x-codex-parent-thread-id"))
+			}
+			if !scenario.checkOwnerLineage {
+				return
+			}
+			if scenario.wantVisibleOutput {
+				require.Contains(t, recorder.Body.String(), "visible output")
+				require.Contains(t, recorder.Body.String(), "invalid_encrypted_content")
+			} else {
+				require.False(t, gjson.GetBytes(upstream.requests[1].body, "input.0.id").Exists())
+				require.False(t, gjson.GetBytes(upstream.requests[1].body, "input.0.encrypted_content").Exists())
+				require.JSONEq(t, gjson.GetBytes(body, "input.0.content").Raw, gjson.GetBytes(upstream.requests[1].body, "input.0.content").Raw)
+			}
+			account.Credentials["access_token"] = "rotated-same-owner-token"
+			requestContext, _ = nativeHTTPContext(body)
+			_, err = gateway.Forward(context.Background(), requestContext, account, body)
+			require.NoError(t, err)
+			lastRequest := upstream.requests[len(upstream.requests)-1]
+			require.Empty(t, lastRequest.headers.Get("x-openai-subagent"))
+			require.Empty(t, lastRequest.headers.Get("x-codex-parent-thread-id"))
+			require.False(t, gjson.GetBytes(lastRequest.body, "input.0.encrypted_content").Exists())
+			account.Credentials["chatgpt_user_id"] = "replacement-owner"
+			requestContext, _ = nativeHTTPContext(body)
+			_, err = gateway.Forward(context.Background(), requestContext, account, body)
+			require.NoError(t, err)
+			lastRequest = upstream.requests[len(upstream.requests)-1]
+			require.Equal(t, "cipher", gjson.GetBytes(lastRequest.body, "input.0.encrypted_content").String())
+		})
+	}
+}
+
+func TestNativeHTTPFlatCipherRejectionRetainsStructuredError(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		errorPayload  string
+		wantErrorType string
+	}{
+		{
+			name: "explicit business error type",
+			errorPayload: `{
+			  "type": "invalid_type",
+			  "code": "invalid_encrypted_content",
+			  "param": "input",
+			  "message": "The encrypted content could not be verified."
+			}`,
+			wantErrorType: "invalid_type",
+		},
+		{
+			name: "omitted error type",
+			errorPayload: `{
+			  "code": "invalid_encrypted_content",
+			  "param": "input",
+			  "message": "The encrypted content could not be verified."
+			}`,
+			wantErrorType: "invalid_request_error",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var compactError bytes.Buffer
+			require.NoError(t, json.Compact(&compactError, []byte(scenario.errorPayload)))
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(int) *http.Response {
+					return nativeHTTPSSEReply("event: error\ndata: " + compactError.String() + "\n\n")
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				httpUpstream: upstream,
+			}
+			body := []byte(`{
+			  "model": "gpt-5.4",
+			  "stream": true,
+			  "input": [
+			    {
+			      "role": "user",
+			      "content": "continue"
+			    }
+			  ]
+			}`)
+			requestContext, recorder := nativeHTTPContext(body)
+
+			result, err := gateway.Forward(context.Background(), requestContext, openAITokenSourceAccount(), body)
+
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var clientError struct {
+				Error map[string]string `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &clientError))
+			require.Equal(t, map[string]string{
+				"type":    scenario.wantErrorType,
+				"code":    "invalid_encrypted_content",
+				"param":   "input",
+				"message": "The encrypted content could not be verified.",
+			}, clientError.Error)
+		})
+	}
+}
+
 func TestNativeHTTPCompactFallbackRecalculatesVerbosityAndRetainsSchema(t *testing.T) {
 	for _, scenario := range []struct {
 		name              string
@@ -412,6 +639,54 @@ func TestNativeHTTPClientFamilyDenialCommitsOnlyOneResponse(t *testing.T) {
 			require.NotContains(t, recorder.Body.String(), "response.failed")
 		}
 	}
+}
+
+func TestNativeHTTPUnknownOwnerCipherRecoveryDoesNotRememberReplayHistory(t *testing.T) {
+	account := openAITokenSourceAccount()
+	delete(account.Credentials, "chatgpt_user_id")
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(attempt int) *http.Response {
+			if attempt == 1 {
+				return nativeHTTPJSONResponse(http.StatusBadRequest, `{"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}`)
+			}
+			return nativeHTTPJSONResponse(http.StatusOK, `{"id":"resp_unknown","usage":{"input_tokens":1,"output_tokens":1}}`)
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:          &config.Config{},
+		httpUpstream: upstream,
+	}
+	body := []byte(`{
+	  "model": "gpt-5.4",
+	  "stream": false,
+	  "input": [
+	    {
+	      "type": "message",
+	      "role": "assistant",
+	      "encrypted_content": "unknown-owner-replay",
+	      "content": [
+	        {
+	          "type": "output_text",
+	          "text": "preserved plaintext"
+	        }
+	      ]
+	    },
+	    {
+	      "role": "user",
+	      "content": "continue"
+	    }
+	  ]
+	}`)
+	requestContext, _ := nativeHTTPContext(body)
+	_, err := gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 2)
+	require.False(t, gjson.GetBytes(upstream.requests[1].body, "input.0.encrypted_content").Exists())
+	requestContext, _ = nativeHTTPContext(body)
+	_, err = gateway.Forward(context.Background(), requestContext, account, body)
+	require.NoError(t, err)
+	require.Equal(t, "unknown-owner-replay", gjson.GetBytes(upstream.requests[2].body, "input.0.encrypted_content").String())
 }
 
 func TestNativeHTTPTurnStateUsesDeliveredBlobAndConfirmedOwner(t *testing.T) {
