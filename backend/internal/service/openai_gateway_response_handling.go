@@ -2281,7 +2281,7 @@ func stripOpenAISafetyReviewDetailsForClientEvent(payload []byte, eventType stri
 	if eventType != "response.failed" && eventType != "error" {
 		return payload, true
 	}
-	if !bytes.Contains(payload, []byte("misalignment")) {
+	if !bytes.Contains(payload, []byte("misalignment")) && !JSONMayEscapePlainASCII(payload) {
 		return payload, true
 	}
 	updated := payload
@@ -2290,6 +2290,14 @@ func stripOpenAISafetyReviewDetailsForClientEvent(payload []byte, eventType stri
 			continue
 		}
 		next, err := sjson.DeleteBytes(updated, path)
+		if err != nil {
+			return payload, false
+		}
+		updated = next
+	}
+	if eventType == "error" && gjson.GetBytes(payload, "code").Exists() &&
+		!gjson.GetBytes(payload, "error").IsObject() && !gjson.GetBytes(payload, "response.error").IsObject() {
+		next, err := sjson.DeleteBytes(updated, "misalignment")
 		if err != nil {
 			return payload, false
 		}

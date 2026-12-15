@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -10,8 +11,11 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +23,7 @@ import (
 // actual conditional write and metadata merge transactions.
 type credentialWriterRepository struct {
 	AccountRepository
+	OpenAIResultRepository
 	OpenAIOAuthRefreshSuccessRepository
 	mu       sync.Mutex
 	current  *Account
@@ -62,6 +67,21 @@ func (repository *credentialWriterRepository) UpdateOpenAIOAuthCredentialsIfUnch
 	}
 	repository.current.Credentials = shallowCopyMap(credentials)
 	return true, nil
+}
+
+func (repository *credentialWriterRepository) MergeOpenAIResultPATMetadata(_ context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+	if repository.writeErr != nil {
+		return OpenAIResultWrite{}, repository.writeErr
+	}
+	if !MatchOpenAIResultSource(source, repository.current, repository.current, OpenAIResultMatchAccessToken) {
+		return OpenAIResultWrite{}, nil
+	}
+	for key, value := range updates {
+		repository.current.Credentials[key] = value
+	}
+	return OpenAIResultWrite{Matched: true}, nil
 }
 
 func TestAgentTaskRegistrationKeepsConcurrentAuthorization(t *testing.T) {
@@ -127,6 +147,94 @@ func TestAgentTaskRegistrationKeepsConcurrentAuthorization(t *testing.T) {
 				require.Equal(t, replacement.Credentials, repository.current.Credentials)
 			} else {
 				require.Equal(t, originalCredentials, repository.current.Credentials)
+			}
+		})
+	}
+}
+
+func TestLegacyPATMetadataUsesActualBearerAndPreservesCurrentCredentials(t *testing.T) {
+	for _, scenario := range []string{"stable", "stored PAT has trailing whitespace", "reauthorized during whoami", "configuration edited during whoami", "cache bearer differs"} {
+		t.Run(scenario, func(t *testing.T) {
+			account := openAITokenSourceAccount()
+			account.Extra[codexFingerprintModeExtraKey] = "off"
+			account.Credentials = map[string]any{"auth_mode": OpenAIAuthModePersonalAccessToken, "access_token": "at-original-pat"}
+			if scenario == "stored PAT has trailing whitespace" {
+				account.Credentials["access_token"] = "at-original-pat \t"
+			}
+			originalCredentials := shallowCopyMap(account.Credentials)
+			repository := &credentialWriterRepository{current: snapshotOAuthRefreshAccount(account)}
+			replacement := snapshotOAuthRefreshAccount(account)
+			if scenario == "reauthorized during whoami" {
+				replacement.Extra[codexFingerprintModeExtraKey] = "device"
+				replacement.Credentials = map[string]any{"access_token": "reauthorized-access", "refresh_token": "reauthorized-refresh"}
+			}
+			if scenario == "configuration edited during whoami" {
+				replacement.Credentials["model_mapping"] = map[string]any{"gpt-5.4": "gpt-5.4-mini"}
+			}
+			var whoamiCalls atomic.Int32
+			var whoamiAuthorization atomic.Value
+			whoami := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				whoamiCalls.Add(1)
+				whoamiAuthorization.Store(request.Header.Get("Authorization"))
+				if scenario == "reauthorized during whoami" || scenario == "configuration edited during whoami" {
+					repository.replace(replacement)
+				}
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(writer, `{"email":"fixture@example.test","chatgpt_account_id":"validated-workspace","chatgpt_user_id":"validated-user","chatgpt_plan_type":"plus","chatgpt_account_is_fedramp":false}`)
+			}))
+			t.Cleanup(whoami.Close)
+			previousURL := openAICodexPATWhoamiURL
+			openAICodexPATWhoamiURL = whoami.URL
+			t.Cleanup(func() { openAICodexPATWhoamiURL = previousURL })
+			oauth := NewOpenAIOAuthService(nil, nil)
+			t.Cleanup(oauth.Stop)
+			cache := newOpenAITokenCacheStub()
+			if scenario == "cache bearer differs" {
+				cache.tokens[OpenAITokenCacheKey(account)] = "at-different-cached-pat"
+			}
+			if scenario == "stored PAT has trailing whitespace" {
+				cache.tokens[OpenAITokenCacheKey(account)] = "at-original-pat"
+			}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(bytes.NewBufferString(alphaSearchResponsesSSE("metadata search"))),
+			}}
+			gateway := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repository, httpUpstream: upstream,
+				openAITokenProvider: NewOpenAITokenProvider(repository, cache, oauth)}
+			body := []byte(`{"model":"gpt-5.4","commands":{"search_query":[{"q":"metadata source"}]}}`)
+			requestContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+			requestContext.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", bytes.NewReader(body))
+
+			result, source, err := gateway.ForwardAlphaSearch(context.Background(), requestContext, account, body)
+
+			require.Nil(t, source, "metadata preparation must preserve legacy result behavior")
+			if scenario == "reauthorized during whoami" || scenario == "cache bearer differs" {
+				require.Error(t, err)
+				require.Nil(t, result)
+				require.Empty(t, upstream.requests)
+				require.Equal(t, originalCredentials, account.Credentials)
+				if scenario == "cache bearer differs" {
+					require.Zero(t, whoamiCalls.Load())
+					require.Nil(t, whoamiAuthorization.Load())
+					require.Equal(t, originalCredentials, repository.current.Credentials)
+				} else {
+					require.EqualValues(t, 1, whoamiCalls.Load())
+					require.Equal(t, "Bearer at-original-pat", whoamiAuthorization.Load())
+					require.Equal(t, replacement.Credentials, repository.current.Credentials)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.EqualValues(t, 1, whoamiCalls.Load())
+			require.Equal(t, "Bearer at-original-pat", whoamiAuthorization.Load())
+			require.Equal(t, "validated-workspace", upstream.lastReq.Header.Get("ChatGPT-Account-ID"))
+			require.Equal(t, "Bearer at-original-pat", upstream.lastReq.Header.Get("Authorization"))
+			require.Equal(t, "validated-workspace", repository.current.GetChatGPTAccountID())
+			require.Equal(t, "at-original-pat", repository.current.GetOpenAIAccessToken())
+			if scenario == "configuration edited during whoami" {
+				require.Equal(t, replacement.Credentials["model_mapping"], repository.current.Credentials["model_mapping"])
 			}
 		})
 	}

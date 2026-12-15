@@ -1,12 +1,87 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+func (s *OpenAIGatewayService) recordOpenAIRequestRejection(
+	ctx context.Context,
+	source *OpenAIResultSource,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	payload []byte,
+	rejection openAIRequestRejection,
+	usage *OpenAIUsage,
+	kind string,
+) (openAIRequestRejection, string) {
+	diagnosticBody := s.redactAgentIdentitySensitiveBody(ctx, account, payload)
+	publicError := rejection
+	publicError.Error = gjson.ParseBytes(s.redactAgentIdentitySensitiveBody(ctx, account, []byte(rejection.Error.Raw)))
+	if publicError.ErrorType != "" {
+		publicError.ErrorType = strings.TrimSpace(publicError.Error.Get("type").String())
+	}
+	upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(publicError.Error.Get("message").String()))
+	message := upstreamMessage
+	if message == "" {
+		message = openAIUpstreamClientErrorFallbackMessage
+	}
+	cyber := strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy")
+	detail := ""
+	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		detail = truncateString(string(diagnosticBody), maxBytes)
+		logger.LegacyPrintf("service.openai_gateway",
+			"OpenAI upstream error %d (account=%d platform=%s type=%s): %s",
+			resp.StatusCode, account.ID, account.Platform, account.Type,
+			truncateForLog(diagnosticBody, maxBytes),
+		)
+	}
+	if cyber {
+		detail = truncateString(string(diagnosticBody), 2048)
+	}
+	setOpsUpstreamError(c, resp.StatusCode, message, detail)
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Kind:               kind,
+		Message:            message,
+		Detail:             detail,
+	})
+	if cyber {
+		if usage == nil {
+			usage = &OpenAIUsage{}
+			if parsed, ok := extractOpenAIUsageFromJSONBytes(payload); ok {
+				*usage = parsed
+			}
+		}
+		MarkOpsCyberPolicy(c, CyberPolicyMark{
+			ResultSource:   source,
+			Code:           "cyber_policy",
+			Message:        upstreamMessage,
+			Body:           truncateString(string(diagnosticBody), 4096),
+			UpstreamStatus: resp.StatusCode,
+			UpstreamInTok:  usage.InputTokens,
+			UpstreamOutTok: usage.OutputTokens,
+		})
+	}
+	return publicError, message
+}
+
 
 // openAIUpstreamClientErrorFallbackType 是上游没给 error.type 时的兜底值。
 // 与 handleCompatErrorResponse 对 400 的取值保持一致。

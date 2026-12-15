@@ -108,6 +108,16 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	}
 
 	if resp.StatusCode >= 400 {
+		if account.IsOpenAI() {
+			if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+				publicError, message := s.recordOpenAIRequestRejection(
+					ctx, source, resp, c, account, respBody, rejection, nil, "http_error",
+				)
+				fields := openAIRequestRejectionClientFields(publicError, "invalid_request_error", message)
+				writeOpenAIResponsesInputTokensError(c, rejection.StatusCode, fields["type"], fields["message"])
+				return fmt.Errorf("responses input_tokens: request rejected: %d message=%s", resp.StatusCode, message)
+			}
+		}
 		if isOpenAIResponsesInputTokensUnsupported(account, resp.StatusCode, respBody) {
 			writeOpenAIResponsesInputTokensFallback(c, account, prepared, resp.StatusCode, "upstream_unsupported")
 			return nil
@@ -360,6 +370,16 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	}
 
 	if resp.StatusCode >= 400 {
+		if account.IsOpenAI() {
+			if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+				publicError, message := s.recordOpenAIRequestRejection(
+					ctx, source, resp, c, account, respBody, rejection, nil, "http_error",
+				)
+				fields := openAIRequestRejectionClientFields(publicError, "invalid_request_error", message)
+				writeAnthropicCountTokensError(c, rejection.StatusCode, fields["type"], fields["message"])
+				return fmt.Errorf("input_tokens: request rejected: %d message=%s", resp.StatusCode, message)
+			}
+		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		if account.Type == AccountTypeOAuth && isOpenAIOAuthInputTokensUnsupported(resp.StatusCode, respBody) {
 			writeOpenAIOAuthInputTokensFallback(c, account, prepared, resp.StatusCode)

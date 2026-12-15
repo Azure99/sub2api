@@ -534,6 +534,177 @@ func TestNativeHTTPCompactFallbackRecalculatesVerbosityAndRetainsSchema(t *testi
 	}
 }
 
+func TestNativeHTTPAgentIdentityParentKeepsNilBearerSource(t *testing.T) {
+	const inferenceCallID = "b00f9d75-08c8-46cb-b557-b15be124585b"
+	const responsesBody = `{
+	  "model": "gpt-5.4",
+	  "stream": false,
+	  "reasoning": {
+	    "effort": "minimal"
+	  },
+	  "input": [
+	    {
+	      "type": "custom_tool_call",
+	      "id": "ctc_agent",
+	      "call_id": "call_agent",
+	      "name": "apply_patch",
+	      "input": "patch"
+	    },
+	    {
+	      "type": "custom_tool_call_output",
+	      "id": "ctco_agent",
+	      "call_id": "call_agent",
+	      "output": "done"
+	    },
+	    {
+	      "type": "function_call_output",
+	      "name": "send_message_to_thread",
+	      "namespace": "codex_app",
+	      "output": "delegation"
+	    }
+	  ]
+	}`
+	for _, entry := range []struct {
+		name             string
+		path             string
+		body             string
+		directCredential bool
+	}{
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: responsesBody,
+		},
+		{
+			name:             "direct responses",
+			path:             "/v1/responses",
+			body:             responsesBody,
+			directCredential: true,
+		},
+		{
+			name: "chat completions",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-5.4","stream":false,"messages":[{"role":"user","content":"hello"}]}`,
+		},
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{
+			  "model": "gpt-5.4",
+			  "stream": false,
+			  "max_tokens": 32,
+			  "messages": [
+			    {
+			      "role": "user",
+			      "content": "hello"
+			    }
+			  ]
+			}`,
+		},
+		{
+			name: "alpha search",
+			path: "/v1/alpha/search",
+			body: `{"model":"gpt-5.4","commands":{"search_query":[{"q":"Agent source"}]}}`,
+		},
+		{
+			name:             "direct alpha search",
+			path:             "/v1/alpha/search",
+			body:             `{"model":"gpt-5.4","commands":{"search_query":[{"q":"Agent source"}]}}`,
+			directCredential: true,
+		},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			key, privateKey := newTestAgentIdentityKey(t)
+			parent := openAITokenSourceAccount()
+			parent.Extra = map[string]any{codexFingerprintModeExtraKey: "off"}
+			parent.Credentials = map[string]any{
+				"auth_mode":          OpenAIAuthModeAgentIdentity,
+				"agent_runtime_id":   key.runtimeID,
+				"agent_private_key":  privateKey,
+				"task_id":            key.taskID,
+				"chatgpt_account_id": "agent-workspace",
+			}
+			parentID := parent.ID
+			selected := snapshotOAuthRefreshAccount(parent)
+			selected.ID = 1205
+			selected.ParentAccountID = &parentID
+			selected.Credentials = map[string]any{}
+			selected.Extra = map[string]any{codexFingerprintModeExtraKey: "device"}
+			if entry.directCredential {
+				selected = snapshotOAuthRefreshAccount(parent)
+				selected.Extra = map[string]any{codexFingerprintModeExtraKey: "device"}
+			}
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(int) *http.Response {
+					return nativeHTTPSSEReply(alphaSearchResponsesSSE("Agent reply"))
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				accountRepo:  stubOpenAIAccountRepo{accounts: []Account{*parent}},
+				httpUpstream: upstream,
+			}
+			body := []byte(entry.body)
+			requestContext, _ := nativeHTTPContext(body)
+			requestContext.Request = httptest.NewRequest(http.MethodPost, entry.path, bytes.NewReader(body))
+			requestContext.Request.Header.Set("User-Agent", "codex_vscode/0.177.4")
+			requestContext.Request.Header.Set("x-codex-exclude", "model_instructions")
+			requestContext.Request.Header.Set("x-codex-exclude-stream-fields", "response.usage")
+			requestContext.Request.Header.Set("x-codex-guardian", "reviewer")
+			requestContext.Request.Header.Set("Authorization", "Bearer inbound-must-not-forward")
+			if entry.path == "/v1/responses" || entry.path == "/v1/alpha/search" {
+				requestContext.Request.Header.Set("x-openai-internal-codex-residency", "us")
+				// A search caller's extra trace header must not become a Responses reference.
+				requestContext.Request.Header.Set("x-codex-inference-call-id", inferenceCallID)
+				requestContext.Request.Header.Set("x-openai-unlisted-debug-id", "unlisted-value")
+			}
+			var result *OpenAIForwardResult
+			var source *OpenAIResultSource
+			var err error
+			switch entry.path {
+			case "/v1/responses":
+				result, err = gateway.Forward(context.Background(), requestContext, selected, body)
+			case "/v1/chat/completions":
+				result, err = gateway.ForwardAsChatCompletions(context.Background(), requestContext, selected, body, "", "")
+			case "/v1/messages":
+				result, err = gateway.ForwardAsAnthropic(context.Background(), requestContext, selected, body, "", "")
+			case "/v1/alpha/search":
+				result, source, err = gateway.ForwardAlphaSearch(context.Background(), requestContext, selected, body)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Nil(t, result.ResultSource)
+			require.Nil(t, source)
+			require.Len(t, upstream.requests, 1)
+			sent := upstream.requests[0]
+			require.Nil(t, sent.profile)
+			require.True(t, strings.HasPrefix(sent.headers.Get("Authorization"), "AgentAssertion "))
+			require.Equal(t, key.taskID, decodeAgentAssertionTask(t, sent.headers.Get("Authorization")))
+			require.Equal(t, "agent-workspace", sent.headers.Get("ChatGPT-Account-ID"))
+			require.Empty(t, sent.headers.Get("Content-Encoding"))
+			if entry.path == "/v1/responses" || entry.path == "/v1/alpha/search" {
+				require.Equal(t, "us", sent.headers.Get("x-openai-internal-codex-residency"))
+				require.Empty(t, sent.headers.Values("x-openai-unlisted-debug-id"))
+			}
+			if entry.path == "/v1/responses" {
+				require.Equal(t, inferenceCallID, sent.headers.Get("x-codex-inference-call-id"))
+				require.Equal(t, codexCLIVersion, sent.headers.Get("Version"))
+				require.Empty(t, sent.headers.Values("x-codex-guardian"))
+				require.Equal(t, "model=gpt-5.4", sent.headers.Get(openAICodexRoutingHintHeader))
+				require.Equal(t, "model_instructions", sent.headers.Get("x-codex-exclude"))
+				require.Equal(t, "response.usage", sent.headers.Get("x-codex-exclude-stream-fields"))
+				require.Equal(t, "minimal", gjson.GetBytes(sent.body, "reasoning.effort").String())
+				require.Equal(t, "codex_app", gjson.GetBytes(sent.body, `input.#(name=="send_message_to_thread").namespace`).String())
+				require.False(t, gjson.GetBytes(sent.body, `input.#(type=="custom_tool_call_output").id`).Exists())
+			}
+			if entry.path == "/v1/alpha/search" {
+				require.Empty(t, sent.headers.Values("x-codex-inference-call-id"))
+			}
+		})
+	}
+}
+
 func TestNativeHTTPBridgePreservesSessionsAndUsesTheSelectedRowInstallation(t *testing.T) {
 	for _, entry := range []string{"chat completions", "messages"} {
 		t.Run(entry, func(t *testing.T) {

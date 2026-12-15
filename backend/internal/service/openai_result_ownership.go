@@ -34,6 +34,7 @@ const (
 )
 
 type OpenAIResultRepository interface {
+	MergeOpenAIResultPATMetadata(context.Context, *OpenAIResultSource, map[string]any) (OpenAIResultWrite, error)
 	SetOpenAIResult401(
 		ctx context.Context,
 		source *OpenAIResultSource,

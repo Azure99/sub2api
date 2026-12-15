@@ -152,7 +152,7 @@ func TestNativeHTTPFinalHeadersPreserveSubagentRelationships(t *testing.T) {
 				"x-codex-parent-thread-id": scenario.parentThread,
 				"x-openai-subagent":        scenario.subagent,
 				"x-codex-turn-metadata":    string(turnMetadata),
-				"Version":                  "0.177.4",
+				"Version":                  "9.9.9",
 				"x-codex-routing-hint":     "model=caller-supplied",
 			} {
 				if value != "" {
@@ -193,7 +193,7 @@ func TestNativeHTTPFinalHeadersPreserveSubagentRelationships(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, upstream.requests, 1)
 			sent := upstream.requests[0]
-			require.Empty(t, sent.headers.Values("Version"))
+			require.Equal(t, []string{codexCLIVersion}, sent.headers.Values("Version"))
 			require.Equal(t, codexCLIUserAgent, sent.headers.Get("User-Agent"))
 			require.Equal(t, "text/event-stream", sent.headers.Get("Accept"))
 			require.Equal(t, "native-session", sent.headers.Get("session-id"))
@@ -224,6 +224,41 @@ func TestNativeHTTPFinalHeadersPreserveSubagentRelationships(t *testing.T) {
 			require.Equal(t, "native-thread", gjson.GetBytes(sent.body, "client_metadata.thread_id").String())
 		})
 	}
+}
+
+func TestNativeHTTPAlphaSearchFinalHeadersUseStandaloneEndpoint(t *testing.T) {
+	account := openAITokenSourceAccount()
+	body := []byte(`{"model":"gpt-6.3-astra","id":"native-search","commands":{"search_query":[{"q":"OpenAI"}]}}`)
+	requestContext, _ := nativeHTTPContext(body)
+	requestContext.Request.URL.Path = "/v1/alpha/search"
+	requestContext.Request.Header.Set("Version", "9.9.9")
+	requestContext.Request.Header.Set("OpenAI-Beta", "responses=experimental")
+	requestContext.Request.Header.Set("x-codex-turn-state", "responses-state")
+	requestContext.Request.Header.Set("x-openai-subagent", "collab_spawn")
+	requestContext.Request.Header.Set("x-codex-turn-metadata", `{"thread_id":"search-child","parent_thread_id":"search-parent"}`)
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			return nativeHTTPJSONResponse(http.StatusOK, `{"output":"search result"}`)
+		},
+	}
+	gateway := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+	result, _, err := gateway.ForwardAlphaSearch(context.Background(), requestContext, account, body)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.WebSearchCalls)
+	require.Len(t, upstream.requests, 1)
+	sent := upstream.requests[0]
+	require.Equal(t, "*/*", sent.headers.Get("Accept"))
+	require.Equal(t, []string{codexCLIVersion}, sent.headers.Values("Version"))
+	require.Equal(t, codexCLIUserAgent, sent.headers.Get("User-Agent"))
+	require.Empty(t, sent.headers.Get("OpenAI-Beta"))
+	require.Empty(t, sent.headers.Get("x-codex-turn-state"))
+	require.Empty(t, sent.headers.Get("session-id"))
+	require.Empty(t, sent.headers.Get("x-openai-subagent"))
+	require.JSONEq(t, `{"thread_id":"search-child","parent_thread_id":"search-parent"}`, sent.headers.Get("x-codex-turn-metadata"))
+	require.JSONEq(t, string(body), string(sent.body))
 }
 
 func TestNativeHTTPHeaderChangesLeaveOtherResponsesBuildersUnchanged(t *testing.T) {
@@ -277,6 +312,56 @@ func TestNativeHTTPHeaderChangesLeaveOtherResponsesBuildersUnchanged(t *testing.
 			require.Equal(t, codexCLIVersion, request.Header.Get("Version"))
 			require.Empty(t, request.Header.Values("x-codex-guardian"))
 			require.Equal(t, "model=codex-auto-review", request.Header.Get(openAICodexRoutingHintHeader))
+		})
+	}
+}
+
+func TestNativeHTTPVersionUsesCanonicalIdentityWhenEnforcementIsDisabled(t *testing.T) {
+	SetCodexIdentityEnforcementEnabled(false)
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(true) })
+	for _, scenario := range []struct {
+		name     string
+		path     string
+		body     string
+		response string
+	}{
+		{
+			name:     "responses",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-6.3-astra","stream":false,"input":"Continue."}`,
+			response: `{"id":"resp_version","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`,
+		},
+		{
+			name:     "standalone search",
+			path:     "/v1/alpha/search",
+			body:     `{"model":"gpt-6.3-astra","id":"native-search","commands":{"search_query":[{"q":"OpenAI"}]}}`,
+			response: `{"output":"search result"}`,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			body := []byte(scenario.body)
+			requestContext, _ := nativeHTTPContext(body)
+			requestContext.Request.URL.Path = scenario.path
+			requestContext.Request.Header.Set("Version", "9.9.9")
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(int) *http.Response {
+					return nativeHTTPJSONResponse(http.StatusOK, scenario.response)
+				},
+			}
+			gateway := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := openAITokenSourceAccount()
+
+			var err error
+			if scenario.path == "/v1/alpha/search" {
+				_, _, err = gateway.ForwardAlphaSearch(context.Background(), requestContext, account, body)
+			} else {
+				_, err = gateway.Forward(context.Background(), requestContext, account, body)
+			}
+
+			require.NoError(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, []string{codexCLIVersion}, upstream.requests[0].headers.Values("Version"))
 		})
 	}
 }
