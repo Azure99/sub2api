@@ -161,7 +161,7 @@ func bindRequestedReasoningEffort(c *gin.Context, body []byte, model string) {
 	if c == nil || c.Request == nil {
 		return
 	}
-	effort := service.CanonicalRequestedReasoningEffort(body, model)
+	effort := service.CanonicalRequestedReasoningEffort(body, reasoningEffortInputProtocol(c, body), model)
 	if effort == nil {
 		return
 	}
@@ -202,7 +202,19 @@ func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.
 	if !ok {
 		return body, false, nil
 	}
-	return service.ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit)
+	return service.ApplyReasoningEffortPolicyForProtocol(body, reasoningEffortInputProtocol(c, body), maxEffort, mappings, overLimit)
+}
+
+func reasoningEffortInputProtocol(c *gin.Context, body []byte) service.ReasoningEffortInputProtocol {
+	switch GetInboundEndpoint(c) {
+	case EndpointResponses, EndpointResponsesCompact:
+		return service.ReasoningEffortInputResponses
+	case EndpointChatCompletions:
+		if service.OpenAIChatCompletionsInputProtocol(body) == service.APIProtocolResponses {
+			return service.ReasoningEffortInputResponses
+		}
+	}
+	return service.ReasoningEffortInputTopLevel
 }
 
 func applyOpenAIReasoningEffortPolicyForRequestWithFields(
@@ -216,7 +228,7 @@ func applyOpenAIReasoningEffortPolicyForRequestWithFields(
 	if !ok {
 		return body, false, nil
 	}
-	return service.ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit)
+	return service.ApplyReasoningEffortPolicyForProtocol(body, service.ReasoningEffortInputResponses, maxEffort, mappings, overLimit)
 }
 
 func respondOpenAIReasoningEffortPolicyError(c *gin.Context, err error, write func(*gin.Context, int, string, string)) {
@@ -321,7 +333,7 @@ func applyCompositePoolReasoningEffortPolicyForSelectedAccount(c *gin.Context, a
 	if account.Platform == service.PlatformAnthropic {
 		maxEffort, mappings = anthropicCompatibleReasoningEffortPolicy(maxEffort, mappings)
 	}
-	return service.ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, apiKey.Group.MaxReasoningEffortOverLimit)
+	return service.ApplyReasoningEffortPolicyForProtocol(body, reasoningEffortInputProtocol(c, body), maxEffort, mappings, apiKey.Group.MaxReasoningEffortOverLimit)
 }
 
 func openAIWSReasoningEffortPolicyForAccount(c *gin.Context, apiKey *service.APIKey, account *service.Account) (string, []service.ReasoningEffortMapping, string, bool) {

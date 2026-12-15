@@ -67,32 +67,49 @@ func TestPrepareUsageLogInsert_SessionIDNullWhenAbsent(t *testing.T) {
 }
 
 func TestPrepareUsageLogInsert_RequestedReasoningEffortArgWiring(t *testing.T) {
-	requested := "max"
-	forwarded := "xhigh"
-	prepared := prepareUsageLogInsert(&service.UsageLog{
-		UserID:                   1,
-		APIKeyID:                 2,
-		AccountID:                3,
-		RequestID:                "req-requested-effort",
-		Model:                    "gpt-5.4",
-		ReasoningEffort:          &forwarded,
-		RequestedReasoningEffort: &requested,
-		CreatedAt:                time.Now().UTC(),
-	})
+	for _, scenario := range []struct {
+		name      string
+		requested string
+		forwarded string
+	}{
+		{
+			name:      "mapped ordinary effort",
+			requested: "max",
+			forwarded: "xhigh",
+		},
+		{
+			name:      "native Persistent wire effort",
+			requested: "disabled",
+			forwarded: "disabled",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			prepared := prepareUsageLogInsert(&service.UsageLog{
+				UserID:                   1,
+				APIKeyID:                 2,
+				AccountID:                3,
+				RequestID:                "req-requested-effort",
+				Model:                    "gpt-6.3-astra",
+				ReasoningEffort:          &scenario.forwarded,
+				RequestedReasoningEffort: &scenario.requested,
+				CreatedAt:                time.Now().UTC(),
+			})
 
-	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "text", usageLogInsertArgTypes[48], "requested_reasoning_effort must follow reasoning_effort")
-	require.Equal(t, "text", usageLogInsertArgTypes[47], "reasoning_effort arg type must stay text")
+			require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+			require.Equal(t, "text", usageLogInsertArgTypes[48], "requested_reasoning_effort must follow reasoning_effort")
+			require.Equal(t, "text", usageLogInsertArgTypes[47], "reasoning_effort arg type must stay text")
 
-	forwardedArg, ok := prepared.args[47].(sql.NullString)
-	require.True(t, ok)
-	require.True(t, forwardedArg.Valid)
-	require.Equal(t, forwarded, forwardedArg.String)
+			forwardedArg, ok := prepared.args[47].(sql.NullString)
+			require.True(t, ok)
+			require.True(t, forwardedArg.Valid)
+			require.Equal(t, scenario.forwarded, forwardedArg.String)
 
-	requestedArg, ok := prepared.args[48].(sql.NullString)
-	require.True(t, ok)
-	require.True(t, requestedArg.Valid)
-	require.Equal(t, requested, requestedArg.String)
+			requestedArg, ok := prepared.args[48].(sql.NullString)
+			require.True(t, ok)
+			require.True(t, requestedArg.Valid)
+			require.Equal(t, scenario.requested, requestedArg.String)
+		})
+	}
 }
 
 // TestUsageLogInsertQueries_IncludeSessionID guards that every generated INSERT path

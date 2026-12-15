@@ -55,7 +55,7 @@ func TestGPT62IdentityEffortAndSampling(t *testing.T) {
 			require.Nil(t, converted.TopP)
 			require.NoError(t, validateGPT61CompatRequest([]byte(`{"reasoning":{"effort":"`+effort+`"}}`), base))
 		}
-		body, changed, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.7,"top_p":0.9,"logprobs":true,"top_logprobs":3,"include":["reasoning.encrypted_content","message.output_text.logprobs"]}`), base)
+		body, changed, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.7,"top_p":0.9,"logprobs":true,"top_logprobs":3,"include":["reasoning.encrypted_content","message.output_text.logprobs"]}`), base, ReasoningEffortInputResponses)
 		require.NoError(t, err)
 		require.True(t, changed)
 		require.JSONEq(t, `{"include":["reasoning.encrypted_content"]}`, string(body))

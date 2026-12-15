@@ -99,6 +99,15 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 
+// OpenAIChatCompletionsInputProtocol matches the existing Cursor compatibility
+// branch: a body without messages and with input uses Responses semantics.
+func OpenAIChatCompletionsInputProtocol(body []byte) string {
+	if !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists() {
+		return APIProtocolResponses
+	}
+	return APIProtocolChatCompletions
+}
+
 func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	ctx context.Context,
 	c *gin.Context,
@@ -150,11 +159,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// Cursor compatibility: some clients send a Responses-shaped body to the
 	// /v1/chat/completions URL. Detect it before protocol routing so adaptive
 	// accounts never forward the body unchanged to a Chat Completions endpoint.
-	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
-	inbound := APIProtocolChatCompletions
-	if isResponsesShape {
-		inbound = APIProtocolResponses
-	}
+	inbound := OpenAIChatCompletionsInputProtocol(body)
+	isResponsesShape := inbound == APIProtocolResponses
 	// 按模型分流与 adaptive 账号按请求体形状处理 Responses 形状入站；其余账号
 	// 维持原样把请求体交给所选路径。
 	convertResponsesShape := isResponsesShape && (account.routesByModel() || account.IsAdaptiveAPIProtocol())
@@ -204,7 +210,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// derive a stable seed from the final upstream model family.
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+	effortProtocol := ReasoningEffortInputTopLevel
+	if isResponsesShape {
+		effortProtocol = ReasoningEffortInputResponses
+	}
+	if err := validateGPT61CompatRequestForProtocol(body, upstreamModel, effortProtocol); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
@@ -354,7 +364,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	// 4b. Apply post-mapping GPT-6.3 Persistent ceiling, sampling cleanup, and OpenAI fast policy.
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody); policyErr != nil {
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody, ReasoningEffortInputResponses); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
@@ -366,7 +376,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
 		}
 	}
-	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel, ReasoningEffortInputResponses)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +531,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if tier := resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)); tier != nil {
 			result.ServiceTier = tier
 		}
-		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+		if isResponsesShape {
+			result.ReasoningEffort = extractOpenAIReasoningEffortFromView(newOpenAIRequestView(responsesBody), upstreamModel, billingModel, originalModel)
+		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort
 			result.ReasoningEffort = &re
 		}

@@ -1,5 +1,7 @@
 # Codex 0.177.4 普通 HTTP 推荐配置
 
+Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disabled"`，后续会话也可以通过 `configuration_update` 发送这个值。用量记录保留实际的 `disabled` 字符串，页面显示为 `Disabled`；它表示原生 Persistent 的 wire 值，与 `none` 不同。该值沿用现有默认的 1x 推理强度倍率，费用仍按实际 token、缓存、服务档位和其他既有计价规则计算；分组上限和可配置推理强度倍率的档位集合不因此增加。
+
 ## 网关版本与升级
 
 管理员应在系统设置中显式保存出站 Codex 版本 `0.177.4`（`openai_codex_client_version`）、关闭自动同步（`openai_codex_version_auto_sync_enabled = false`）、最低版本 `0.177.4`（`min_codex_version`），最高版本留空（`max_codex_version`）。清空旧的自定义 Codex User-Agent 后缀（`openai_codex_user_agent`），使用规范出站身份；手动版本优先于历史自动同步值。已有数据库中的显式设置需要实际更新，更换镜像不会自动改写旧设置。保存后重新打开设置页核对这些值，并检查模型目录请求和业务请求的出站版本均为 `0.177.4`。

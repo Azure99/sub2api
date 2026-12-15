@@ -133,7 +133,8 @@ type UsageLog struct {
 	ServiceTier *string
 	// ReasoningEffort is the effective effort recorded for this request after
 	// group policy rewriting and model-family remapping (e.g. max -> xhigh).
-	// OpenAI: "low" / "medium" / "high" / "xhigh"; Claude: "low" / "medium" / "high" / "max".
+	// OpenAI also records native Persistent's wire value "disabled" without
+	// treating it as "none" or assigning it a group-policy rank.
 	// Nil means not provided / not applicable.
 	ReasoningEffort *string
 	// RequestedReasoningEffort is the client-requested effort before mapping.

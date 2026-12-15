@@ -133,7 +133,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	canonicalImageIntentBody []byte,
 	reqModel string,
 	attemptImageIntentInvalidated bool,
-	reasoningEffort *string,
 	reqStream bool,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
@@ -259,14 +258,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if policyModel == "" {
 		policyModel = reqModel
 	}
-	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
+	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body, ReasoningEffortInputResponses); ceilingErr != nil {
 		if IsReasoningEffortPolicyDenied(ceilingErr) {
 			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
 		}
 		return nil, ceilingErr
 	} else if changed {
 		body = cappedBody
-		reasoningEffort = extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel)
 	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
@@ -365,6 +363,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var resp *http.Response
 	var usage *OpenAIUsage
 	var firstTokenMs *int
+	var reasoningEffort *string
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
@@ -373,7 +372,21 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if actualModel == "" {
 			actualModel = reqModel
 		}
+		if compactModelFallbackRetried {
+			cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, actualModel, body, ReasoningEffortInputResponses)
+			if policyErr != nil {
+				if IsReasoningEffortPolicyDenied(policyErr) {
+					writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+				}
+				return nil, policyErr
+			}
+			if changed {
+				body = cappedBody
+			}
+		}
 		SetOpsUpstreamModel(c, actualModel)
+		reasoningEffort = extractOpenAIReasoningEffortFromView(newOpenAIRequestView(body), actualModel, reqModel)
+		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)
 		upstreamReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)

@@ -223,12 +223,12 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	})
 	openAIAcct := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	mappedAliasBody := []byte(`{"model":"public","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`)
-	cappedMapped, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(groupDowngradeCtx, openAIAcct, base, mappedAliasBody)
+	cappedMapped, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(groupDowngradeCtx, openAIAcct, base, mappedAliasBody, ReasoningEffortInputResponses)
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.JSONEq(t, `{"model":"public","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}}]}`, string(cappedMapped))
 
-	_, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(groupDenyCtx, openAIAcct, base, mappedAliasBody)
+	_, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(groupDenyCtx, openAIAcct, base, mappedAliasBody, ReasoningEffortInputResponses)
 	require.Error(t, err)
 	require.True(t, IsReasoningEffortPolicyDenied(err))
 
@@ -274,7 +274,7 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	require.Equal(t, "medium", datedConverted.Reasoning.Effort)
 	require.Nil(t, datedConverted.Temperature)
 	require.Nil(t, datedConverted.TopP)
-	datedBody, datedChanged, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.5,"top_p":0.9,"reasoning":{"effort":"disabled"}}`), dated)
+	datedBody, datedChanged, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.5,"top_p":0.9,"reasoning":{"effort":"disabled"}}`), dated, ReasoningEffortInputResponses)
 	require.NoError(t, err)
 	require.True(t, datedChanged)
 	require.JSONEq(t, `{"reasoning":{"effort":"disabled"}}`, string(datedBody))
@@ -287,7 +287,7 @@ func TestGPT63IdentityEffortSamplingAndNoUltrafast(t *testing.T) {
 	})
 	require.Equal(t, []string{"low", "medium", "high"}, unrelatedMeta.SupportedReasoningLevels)
 
-	body, changed, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.7,"top_p":0.9,"logprobs":true,"top_logprobs":3,"include":["reasoning.encrypted_content","message.output_text.logprobs"]}`), base)
+	body, changed, err := normalizeGPT6ResponsesSampling([]byte(`{"temperature":0.7,"top_p":0.9,"logprobs":true,"top_logprobs":3,"include":["reasoning.encrypted_content","message.output_text.logprobs"]}`), base, ReasoningEffortInputResponses)
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.JSONEq(t, `{"include":["reasoning.encrypted_content"]}`, string(body))
@@ -544,7 +544,7 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
 			Extra:       map[string]any{"openai_passthrough": true},
 		}
-		_, err := svc.forwardOpenAIPassthrough(denyCtx, c, passthroughAcct, body, body, "public", false, nil, false, time.Now())
+		_, err := svc.forwardOpenAIPassthrough(denyCtx, c, passthroughAcct, body, body, "public", false, false, time.Now())
 		require.True(t, IsReasoningEffortPolicyDenied(err))
 		require.Equal(t, http.StatusForbidden, recorder.Code)
 		require.True(t, IsResponseCommitted(c))
@@ -568,7 +568,7 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
 			Extra:       map[string]any{"openai_passthrough": true},
 		}
-		_, err := passthroughSvc.forwardOpenAIPassthrough(downgradeCtx, c, passthroughAcct, body, body, "public", false, nil, false, time.Now())
+		_, err := passthroughSvc.forwardOpenAIPassthrough(downgradeCtx, c, passthroughAcct, body, body, "public", false, false, time.Now())
 		require.Error(t, err)
 		require.NotEmpty(t, captured.lastBody)
 		var outbound map[string]any

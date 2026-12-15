@@ -255,6 +255,50 @@ func TestUsageLogFromService_OmitsUpstreamReasoningEffortWhenUnmapped(t *testing
 	require.NotContains(t, string(adminJSON), "upstream_reasoning_effort")
 }
 
+func TestUsageLogFromService_PersistentWireEffort(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		requested    string
+		forwarded    string
+		showUpstream bool
+	}{
+		{
+			name:      "unchanged Persistent",
+			requested: "disabled",
+			forwarded: "disabled",
+		},
+		{
+			name:         "Persistent capped at high",
+			requested:    "disabled",
+			forwarded:    "high",
+			showUpstream: true,
+		},
+		{
+			name:         "none differs from Persistent",
+			requested:    "none",
+			forwarded:    "disabled",
+			showUpstream: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			log := &service.UsageLog{
+				Model:                    "gpt-6.3-astra",
+				RequestedReasoningEffort: &scenario.requested,
+				ReasoningEffort:          &scenario.forwarded,
+			}
+			userDTO := UsageLogFromService(log)
+			adminDTO := UsageLogFromServiceAdmin(log)
+			require.Equal(t, &scenario.requested, userDTO.ReasoningEffort)
+			require.Equal(t, &scenario.requested, adminDTO.ReasoningEffort)
+			if scenario.showUpstream {
+				require.Equal(t, &scenario.forwarded, adminDTO.UpstreamReasoningEffort)
+			} else {
+				require.Nil(t, adminDTO.UpstreamReasoningEffort)
+			}
+		})
+	}
+}
+
 func TestUsageLogFromService_FallsBackToLegacyModelWhenRequestedModelMissing(t *testing.T) {
 	t.Parallel()
 

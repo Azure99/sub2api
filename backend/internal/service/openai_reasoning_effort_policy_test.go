@@ -37,19 +37,19 @@ func TestGLMReasoningEffortPolicyPreservesNoneAndMinimal(t *testing.T) {
 func TestCanonicalRequestedReasoningEffort(t *testing.T) {
 	t.Parallel()
 
-	max := CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4","reasoning":{"effort":"MAX"}}`), "gpt-5.4")
+	max := CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4","reasoning":{"effort":"MAX"}}`), ReasoningEffortInputTopLevel, "gpt-5.4")
 	require.NotNil(t, max)
 	require.Equal(t, "max", *max)
 
-	fromSuffix := CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4-max"}`), "gpt-5.4-max")
+	fromSuffix := CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4-max"}`), ReasoningEffortInputTopLevel, "gpt-5.4-max")
 	require.NotNil(t, fromSuffix)
 	require.Equal(t, "max", *fromSuffix)
 
-	claude := CanonicalRequestedReasoningEffort([]byte(`{"model":"claude-sonnet-4","output_config":{"effort":"high"}}`))
+	claude := CanonicalRequestedReasoningEffort([]byte(`{"model":"claude-sonnet-4","output_config":{"effort":"high"}}`), ReasoningEffortInputTopLevel)
 	require.NotNil(t, claude)
 	require.Equal(t, "high", *claude)
 
-	require.Nil(t, CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4"}`), "gpt-5.4"))
+	require.Nil(t, CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4"}`), ReasoningEffortInputTopLevel, "gpt-5.4"))
 }
 
 func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T) {
@@ -64,13 +64,11 @@ func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T)
 		{"non-string effort", `[{"type":"configuration_update","reasoning":{"effort":123}}]`, "medium"},
 		{"nested in message", `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}]`, "medium"},
 		{"non-array input", `{"item":{"type":"configuration_update","reasoning":{"effort":"low"}}}`, "medium"},
-		{"unknown explicit effort", `[{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, ""},
+		{"unknown update preserves top level effort", `[{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, "medium"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-6.1-sol","reasoning":{"effort":"medium"},"input":` + tc.input + `}`)
-			var parsed map[string]any
-			require.NoError(t, json.Unmarshal(body, &parsed))
-			for _, got := range []*string{CanonicalRequestedReasoningEffort(body), CanonicalRequestedReasoningEffortFromReqBody(parsed)} {
+			for _, got := range []*string{CanonicalRequestedReasoningEffort(body, ReasoningEffortInputResponses), CanonicalRequestedReasoningEffortWithFields(body, "medium", "", "")} {
 				if tc.want == "" {
 					require.Nil(t, got)
 				} else {
@@ -78,6 +76,48 @@ func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T)
 					require.Equal(t, tc.want, *got)
 				}
 			}
+		})
+	}
+}
+
+func TestRequestedReasoningEffortKeepsLastRecognizedUpdate(t *testing.T) {
+	request := map[string]any{
+		"model":     "gpt-6.3-astra",
+		"reasoning": map[string]any{"effort": "low"},
+		"input": []any{
+			map[string]any{
+				"type":      "configuration_update",
+				"reasoning": map[string]any{"effort": "max"},
+			},
+			map[string]any{
+				"type":      "configuration_update",
+				"reasoning": map[string]any{"effort": "unknown"},
+			},
+		},
+	}
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	forwarded, changed, err := ApplyReasoningEffortPolicyForProtocol(body, ReasoningEffortInputResponses, "high", nil, ReasoningEffortOverLimitDowngrade)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "high", gjson.GetBytes(forwarded, "input.0.reasoning.effort").String())
+	require.Equal(t, "unknown", gjson.GetBytes(forwarded, "input.1.reasoning.effort").String())
+	for _, extractor := range []struct {
+		name   string
+		effort *string
+	}{
+		{
+			name:   "bytes",
+			effort: CanonicalRequestedReasoningEffort(body, ReasoningEffortInputResponses),
+		},
+		{
+			name:   "pre-scanned fields",
+			effort: CanonicalRequestedReasoningEffortWithFields(body, "low", "", ""),
+		},
+	} {
+		t.Run(extractor.name, func(t *testing.T) {
+			require.NotNil(t, extractor.effort)
+			require.Equal(t, "max", *extractor.effort)
 		})
 	}
 }

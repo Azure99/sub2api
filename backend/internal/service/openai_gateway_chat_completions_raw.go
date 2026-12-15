@@ -113,7 +113,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
 	}
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody); policyErr != nil {
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody, ReasoningEffortInputTopLevel); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
@@ -125,7 +125,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 
 	// 4. Apply OpenAI fast policy on the CC body
 	if openai.GPT63ModelID(upstreamModel) != "" {
-		normalized, _, err := normalizeGPT6ResponsesSampling(upstreamBody, upstreamModel)
+		normalized, _, err := normalizeGPT6ResponsesSampling(upstreamBody, upstreamModel, ReasoningEffortInputTopLevel)
 		if err != nil {
 			return nil, err
 		}

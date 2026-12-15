@@ -11,6 +11,123 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestReasoningEffortPolicyUsesTheAcceptedRequestProtocol(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		path     string
+		platform string
+		body     string
+		denied   bool
+	}{
+		{
+			name:     "chat ignores extraneous input updates",
+			path:     "/v1/chat/completions",
+			platform: service.PlatformOpenAI,
+			body: `{
+			  "model": "gpt-6.3-astra",
+			  "reasoning_effort": "max",
+			  "messages": [
+			    {
+			      "role": "user",
+			      "content": "continue"
+			    }
+			  ],
+			  "input": [
+			    {
+			      "type": "configuration_update",
+			      "reasoning": {
+			        "effort": "low"
+			      }
+			    }
+			  ]
+			}`,
+			denied: true,
+		},
+		{
+			name:     "messages ignores extraneous input updates",
+			path:     "/v1/messages",
+			platform: service.PlatformAnthropic,
+			body: `{
+			  "model": "claude-sonnet-5-5",
+			  "output_config": {
+			    "effort": "max"
+			  },
+			  "messages": [
+			    {
+			      "role": "user",
+			      "content": "continue"
+			    }
+			  ],
+			  "input": [
+			    {
+			      "type": "configuration_update",
+			      "reasoning": {
+			        "effort": "low"
+			      }
+			    }
+			  ]
+			}`,
+			denied: true,
+		},
+		{
+			name:     "responses keeps current updates even with an extra messages field",
+			path:     "/v1/responses",
+			platform: service.PlatformOpenAI,
+			body: `{
+			  "model": "gpt-6.3-astra",
+			  "reasoning": {
+			    "effort": "max"
+			  },
+			  "messages": [],
+			  "input": [
+			    {
+			      "type": "configuration_update",
+			      "reasoning": {
+			        "effort": "low"
+			      }
+			    }
+			  ]
+			}`,
+		},
+		{
+			name:     "Cursor responses shape on chat route keeps current updates",
+			path:     "/v1/chat/completions",
+			platform: service.PlatformOpenAI,
+			body: `{
+			  "model": "gpt-6.3-astra",
+			  "reasoning": {
+			    "effort": "max"
+			  },
+			  "input": [
+			    {
+			      "type": "configuration_update",
+			      "reasoning": {
+			        "effort": "low"
+			      }
+			    }
+			  ]
+			}`,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			request, _ := gin.CreateTestContext(httptest.NewRecorder())
+			request.Request = httptest.NewRequest("POST", scenario.path, nil)
+			key := &service.APIKey{Group: &service.Group{
+				Platform:                    scenario.platform,
+				MaxReasoningEffort:          "high",
+				MaxReasoningEffortOverLimit: service.ReasoningEffortOverLimitDeny,
+			}}
+			var err error
+			if scenario.platform == service.PlatformAnthropic {
+				_, _, err = applyAnthropicReasoningEffortPolicyForRequest(request, key, []byte(scenario.body))
+			} else {
+				_, _, err = applyOpenAIReasoningEffortPolicyForRequest(request, key, []byte(scenario.body))
+			}
+			require.Equal(t, scenario.denied, service.IsReasoningEffortPolicyDenied(err))
+		})
+	}
+}
+
 func TestCompositeTargetPlatformAllowedResolvesKnownAllowedModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())

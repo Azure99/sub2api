@@ -54,6 +54,12 @@ func TestExtractOpenAIReasoningEffortFromBodyModelCandidates(t *testing.T) {
 			candidates: []string{"gpt-5.4", "gpt-5.4", "gpt-5.4"},
 			want:       "",
 		},
+		{
+			name:       "disabled 模型后缀不代表实际发送了 Persistent",
+			body:       bodyWithoutEffort,
+			candidates: []string{"custom-disabled"},
+			want:       "",
+		},
 	}
 
 	for _, tt := range tests {

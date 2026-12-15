@@ -296,8 +296,8 @@ func TestCanonicalRequestedReasoningEffortWithFields(t *testing.T) {
 	require.Equal(t, "max", *got5)
 
 	// Duplicate parent keys in explicitRequestedReasoningEffortFromBody match gjson.GetBytes.
-	require.Equal(t, "high", explicitRequestedReasoningEffortFromBody([]byte(`{"reasoning":{},"reasoning":{"effort":"high"}}`)))
-	require.Equal(t, "xhigh", explicitRequestedReasoningEffortFromBody([]byte(`{"output_config":{},"output_config":{"effort":"xhigh"}}`)))
+	require.Equal(t, "high", explicitRequestedReasoningEffortFromBody([]byte(`{"reasoning":{},"reasoning":{"effort":"high"}}`), ReasoningEffortInputTopLevel))
+	require.Equal(t, "xhigh", explicitRequestedReasoningEffortFromBody([]byte(`{"output_config":{},"output_config":{"effort":"xhigh"}}`), ReasoningEffortInputTopLevel))
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressValidatedNonObjectRoot(t *testing.T) {
