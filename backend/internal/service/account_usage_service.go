@@ -1015,6 +1015,10 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	if err != nil {
 		return nil, fmt.Errorf("build openai probe client: %w", err)
 	}
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil && !account.IsOpenAIAgentIdentity() {
+		source.SentBearer = accessToken
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
@@ -1026,7 +1030,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		return nil, err
 	}
 	if hasOpenAIQuotaObservation(updates) {
-		s.persistOpenAICodexProbeSnapshotForSource(ctx, nil, account.ID, updates)
+		s.persistOpenAICodexProbeSnapshotForSource(ctx, source, account.ID, updates)
 		return updates, nil
 	}
 	return nil, nil

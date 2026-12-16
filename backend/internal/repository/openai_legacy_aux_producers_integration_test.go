@@ -12,11 +12,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,6 +118,77 @@ func TestOpenAILegacyPrivacyResultUsesSentSource(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type legacyAuxProbeRepository struct {
+	*accountRepository
+	completed chan error
+}
+
+func (repository *legacyAuxProbeRepository) UpdateExtra(ctx context.Context, accountID int64, updates map[string]any) error {
+	err := repository.accountRepository.UpdateExtra(ctx, accountID, updates)
+	repository.completed <- err
+	return err
+}
+
+func (repository *legacyAuxProbeRepository) UpdateOpenAIResultUsage(ctx context.Context, source *service.OpenAIResultSource, updates map[string]any) (service.OpenAIResultWrite, error) {
+	write, err := repository.accountRepository.UpdateOpenAIResultUsage(ctx, source, updates)
+	repository.completed <- err
+	return write, err
+}
+
+func TestOpenAILegacyUsageProbeResultUsesSentSource(t *testing.T) {
+	for _, targetMode := range []string{"off", "device"} {
+		t.Run(targetMode, func(t *testing.T) {
+			ctx := context.Background()
+			baseRepository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+			account := createPartialCredentialAccount(t, baseRepository, "off")
+			repository := &legacyAuxProbeRepository{accountRepository: baseRepository, completed: make(chan error, 1)}
+			client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+			require.NoError(t, err)
+			previousTransport := client.Transport
+			t.Cleanup(func() { client.Transport = previousTransport })
+			calls := 0
+			client.Transport = req.HttpRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.Method != http.MethodPost || request.Header.Get("Authorization") != "Bearer "+account.GetOpenAIAccessToken() {
+					return nil, fmt.Errorf("unexpected usage probe: %s %s", request.Method, request.URL.Path)
+				}
+				if err := putLegacyAuxTargetMode(baseRepository, account, targetMode); err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"X-Codex-Primary-Used-Percent":   []string{"12.5"},
+						"X-Codex-Primary-Window-Minutes": []string{"300"},
+					},
+					Body:    io.NopCloser(strings.NewReader("")),
+					Request: request,
+				}, nil
+			})
+			usageService := service.NewAccountUsageService(repository, nil, nil, nil, nil, nil, nil, nil, service.NewUsageCache(), nil, nil)
+			usage, err := usageService.GetUsage(ctx, account.ID, true)
+			require.NoError(t, err)
+			require.Equal(t, "active", usage.Source)
+			require.Equal(t, 1, calls)
+			const snapshotWriteTimeout = 5 * time.Second
+			select {
+			case writeError := <-repository.completed:
+				require.NoError(t, writeError)
+			case <-time.After(snapshotWriteTimeout):
+				t.Fatal("the usage observation write did not complete")
+			}
+			stored, err := baseRepository.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Equal(t, targetMode, stored.Extra["codex_fingerprint_mode"])
+			if targetMode == "device" {
+				require.NotContains(t, stored.Extra, "codex_5h_used_percent")
+			} else {
+				require.EqualValues(t, 12.5, stored.Extra["codex_5h_used_percent"])
+			}
+		})
 	}
 }
 

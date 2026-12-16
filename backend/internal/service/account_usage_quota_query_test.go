@@ -305,7 +305,16 @@ func TestAccountUsageService_QuotaQueryKeepsNonDeviceAndAgentIdentityProbe(t *te
 			require.Len(t, probeRequests, 1)
 			require.Equal(t, "POST /backend-api/codex/responses", <-probeRequests)
 			require.Empty(t, fixture.Requests)
-			require.Empty(t, fixture.Repository.SnapshotWrites)
+			write := receiveAccountUsageQuotaSnapshot(t, fixture)
+			require.NotNil(t, write.Source)
+			require.Nil(t, OpenAIStrictResultSource(write.Source))
+			require.Equal(t, account.ID, write.Source.Selected.ID)
+			if account.IsOpenAIAgentIdentity() {
+				require.Empty(t, write.Source.SentBearer)
+				require.Equal(t, account.GetCredential("task_id"), write.Source.Credential.GetCredential("task_id"))
+			} else {
+				require.Equal(t, account.GetOpenAIAccessToken(), write.Source.SentBearer)
+			}
 		})
 	}
 }
