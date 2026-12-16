@@ -411,6 +411,10 @@ func TestOpenAIReferralSendRequiresStableEligibilitySource(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, result.Sent)
 			require.Equal(t, []string{"friend@example.com"}, client.emails)
+			require.NotNil(t, result.resultSource)
+			if test.InitialMode == "off" {
+				require.Nil(t, OpenAIStrictResultSource(result.resultSource))
+			}
 		})
 	}
 }

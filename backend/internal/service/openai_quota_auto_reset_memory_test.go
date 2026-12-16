@@ -8,23 +8,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type autoResetMemoryAccountRepo struct {
-	*autoResetTestAccountRepo
-	OpenAIResultRepository
-}
-
-func (r *autoResetMemoryAccountRepo) UpdateOpenAIResultUsage(ctx context.Context, _ *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
-	err := r.UpdateExtra(ctx, r.account.ID, updates)
-	return OpenAIResultWrite{Matched: err == nil}, err
-}
-
 type autoResetMemoryQuota struct {
 	*autoResetTestQuota
 	code           string
 	guardedQueries int
+	expectedSource *OpenAIResultSource
 }
 
 func (q *autoResetMemoryQuota) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemID string, expectedSource *OpenAIResultSource) (*OpenAIQuotaResetResult, error) {
+	q.expectedSource = expectedSource
 	result, err := q.autoResetTestQuota.ResetCreditTargeted(ctx, accountID, creditID, redeemID, expectedSource)
 	if err == nil {
 		result.Code = q.code
@@ -118,7 +110,6 @@ func TestOpenAIAutoResetReplaysOnlyRememberedDeviceResults(t *testing.T) {
 				},
 			}
 			baseQuota.usage.resultSource = openAIAuxResultSource(baseRepo.account, baseRepo.account)
-			repo := &autoResetMemoryAccountRepo{autoResetTestAccountRepo: baseRepo}
 			quota := &autoResetMemoryQuota{
 				autoResetTestQuota: baseQuota,
 				code:               test.ResultCode,
@@ -128,7 +119,7 @@ func TestOpenAIAutoResetReplaysOnlyRememberedDeviceResults(t *testing.T) {
 			store := newInMemoryIdempotencyRepo()
 			coordinator := NewIdempotencyCoordinator(store, DefaultIdempotencyConfig())
 			newService := func() *OpenAIQuotaAutoResetService {
-				return NewOpenAIQuotaAutoResetService(repo, quota, recoverer, coordinator, nil, nil, nil)
+				return NewOpenAIQuotaAutoResetService(baseRepo, quota, recoverer, coordinator, nil, nil, nil)
 			}
 			svc := newService()
 			require.NoError(t, svc.evaluateAccount(context.Background(), baseRepo.account.ID))
@@ -174,7 +165,14 @@ func TestOpenAIAutoResetReplaysOnlyRememberedDeviceResults(t *testing.T) {
 
 type autoResetLegacyRecoverer struct {
 	autoResetTestRecoverer
-	calls int
+	calls  int
+	source *OpenAIResultSource
+}
+
+func (recoverer *autoResetLegacyRecoverer) RecoverAccountAfterSuccessfulTestForSource(ctx context.Context, accountID int64, source *OpenAIResultSource, options AccountRecoveryOptions) (*OpenAIResultRecovery, error) {
+	recoverer.calls++
+	recoverer.source = source
+	return recoverer.autoResetTestRecoverer.RecoverAccountAfterSuccessfulTestForSource(ctx, accountID, source, options)
 }
 
 func (recoverer *autoResetLegacyRecoverer) RecoverAccountState(context.Context, int64, AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
@@ -183,19 +181,26 @@ func (recoverer *autoResetLegacyRecoverer) RecoverAccountState(context.Context, 
 }
 
 func TestOpenAIAutoResetNonDeviceReplayStopsPostProcess(t *testing.T) {
-	_, repo, quota := newResetThresholdTestFixture(t, nil, 1)
-	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{
+	_, repo, baseQuota := newResetThresholdTestFixture(t, nil, 1)
+	baseQuota.usage.resultSource = openAIResultSourceForAttempt(repo.account, repo.account)
+	baseQuota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{
 		{
 			ID:        "synthetic-legacy-credit",
 			ExpiresAt: time.Now().Add(24 * time.Hour).Format(time.RFC3339),
 		},
 	}
+	quota := &autoResetMemoryQuota{autoResetTestQuota: baseQuota, code: "ok"}
 	recoverer := &autoResetLegacyRecoverer{}
 	store := newInMemoryIdempotencyRepo()
 	coordinator := NewIdempotencyCoordinator(store, DefaultIdempotencyConfig())
 	svc := NewOpenAIQuotaAutoResetService(repo, quota, recoverer, coordinator, nil, nil, nil)
 	require.NoError(t, svc.evaluateAccount(context.Background(), repo.account.ID))
 	require.Equal(t, 1, recoverer.calls)
+	require.NotNil(t, recoverer.source)
+	require.Nil(t, OpenAIStrictResultSource(recoverer.source))
+	require.NotNil(t, quota.expectedSource)
+	require.Nil(t, OpenAIStrictResultSource(quota.expectedSource), "a legacy result guard does not add a strict consume preflight")
+	require.Zero(t, quota.guardedQueries, "a fresh legacy result keeps its ordinary post-consumption query")
 	require.Equal(t, int32(1), quota.resetCalls.Load())
 	firstQueries := quota.queryCalls.Load()
 

@@ -131,7 +131,7 @@ func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64) (OpenAI
 	if err != nil {
 		return OpenAIReferralCall{}, nil, err
 	}
-	headers, _, err := s.buildCodexQuotaHeaders(ctx, id, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, openAIQuotaHeaderOptions{Source: prepared.Source})
+	headers, _, actualSource, err := s.buildCodexQuotaHeaders(ctx, id, prepared.AccessToken, prepared.WorkspaceID, prepared.FedRAMP, openAIQuotaHeaderOptions{Source: prepared.Source})
 	if err != nil {
 		return OpenAIReferralCall{}, nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
 	}
@@ -140,7 +140,7 @@ func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64) (OpenAI
 		ProxyURL:       prepared.ProxyURL,
 		Headers:        headers,
 		ProgramID:      referralProgram(prepared.Credential),
-	}, prepared.Source, nil
+	}, actualSource, nil
 }
 
 func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id int64) (*OpenAIReferralEligibility, error) {
@@ -237,14 +237,8 @@ func (s *OpenAIQuotaService) SendReferralInvite(ctx context.Context, id int64, i
 	if err != nil {
 		return nil, err
 	}
-	eligibilitySource := eligibility.resultSource
-	if eligibilitySource != nil || source != nil {
-		if eligibilitySource == nil || source == nil {
-			return nil, infraerrors.Conflict("OPENAI_REFERRAL_SOURCE_CHANGED", "refresh invitation eligibility before sending from changed account credentials")
-		}
-		if !MatchOpenAIResultSource(eligibilitySource, source.Selected, source.Credential, OpenAIResultMatchOwnerFact) {
-			return nil, infraerrors.Conflict("OPENAI_REFERRAL_SOURCE_CHANGED", "refresh invitation eligibility before sending from changed account credentials")
-		}
+	if !openAIQuotaEligibilitySourcesMatch(eligibility.resultSource, source) {
+		return nil, infraerrors.Conflict("OPENAI_REFERRAL_SOURCE_CHANGED", "refresh invitation eligibility before sending from changed account credentials")
 	}
 	if call.ProgramID != input.ProgramID {
 		return nil, infraerrors.New(http.StatusConflict, "OPENAI_REFERRAL_PROGRAM_CHANGED", "refresh invitation eligibility before sending")

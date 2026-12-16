@@ -288,7 +288,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		}
 		return nil
 	}
-	resultSource := openAIAuxResultSource(account, account)
+	// Local state writes belong to this account observation before any HTTP query.
+	resultSource := openAIResultSourceForAttempt(account, account)
 	config := ResolveOpenAIAutoResetCreditConfig(account)
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return nil
@@ -473,7 +474,12 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		TTL:        openAIAutoResetAttemptTTL,
 		RequireKey: true,
 	}, func(execCtx context.Context) (any, error) {
-		resetResult, resetErr := s.quota.ResetCreditTargeted(execCtx, accountID, candidate.ID, redeemRequestID, resultSource)
+		expectedSource := resultSource
+		cardSource := usage.RateLimitResetCredits.resultSource
+		if openAIResultUsesDeviceCredentialAfterLegacySelection(cardSource) {
+			expectedSource = cardSource
+		}
+		resetResult, resetErr := s.quota.ResetCreditTargeted(execCtx, accountID, candidate.ID, redeemRequestID, expectedSource)
 		if resetErr != nil {
 			if resetResult != nil {
 				resultSource = resetResult.resultSource
@@ -495,7 +501,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			return nil
 		}
 		s.recordAudit(accountID, assessment, available, "failed", 0, infraerrors.Reason(err))
-		if resultSource == nil && reason == "OPENAI_AUTO_RESET_QUERY_SOURCE_CHANGED" {
+		if OpenAIStrictResultSource(resultSource) == nil && reason == "OPENAI_AUTO_RESET_QUERY_SOURCE_CHANGED" {
 			return err
 		}
 		return s.failState(ctx, resultSource, accountID, resetting, infraerrors.Reason(err), err)
@@ -532,7 +538,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	}
 	postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	var postQuota openAIQuotaResetWorkflowQuota = s.quota
-	if resultSource != nil {
+	if OpenAIStrictResultSource(resultSource) != nil {
 		postQuota = openAIAutoResetPostQuota{
 			openAIAutoResetQuota: s.quota,
 			expectedScope:        openAIAutoResetSourceScope(resultSource),

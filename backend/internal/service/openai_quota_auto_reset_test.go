@@ -312,8 +312,21 @@ func TestOpenAIQuotaAutoResetService_AssessesIndependentWindows(t *testing.T) {
 
 type autoResetTestAccountRepo struct {
 	AccountRepository
+	OpenAIResultRepository
 	mu      sync.Mutex
 	account *Account
+}
+
+func (r *autoResetTestAccountRepo) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	current, err := r.GetByID(ctx, source.Selected.ID)
+	if err != nil {
+		return OpenAIResultWrite{}, err
+	}
+	if !MatchOpenAIResultWrite(source, current, current, OpenAIResultSelectedTarget, OpenAIResultMatchOwnerFact) {
+		return OpenAIResultWrite{}, nil
+	}
+	err = r.UpdateExtra(ctx, current.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 func (r *autoResetTestAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {

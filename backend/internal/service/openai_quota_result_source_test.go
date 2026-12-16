@@ -25,6 +25,18 @@ type quotaSourceWriteRepository struct {
 	writes      []*OpenAIResultSource
 }
 
+type quotaVersionReadTokenCache struct {
+	*stubQuotaTokenCache
+	beforeCacheMiss func()
+}
+
+func (cache *quotaVersionReadTokenCache) GetAccessToken(ctx context.Context, key string) (string, error) {
+	if cache.beforeCacheMiss != nil {
+		cache.beforeCacheMiss()
+	}
+	return cache.stubQuotaTokenCache.GetAccessToken(ctx, key)
+}
+
 func (r *quotaSourceWriteRepository) UpdateOpenAIResultUsage(_ context.Context, source *OpenAIResultSource, _ map[string]any) (OpenAIResultWrite, error) {
 	r.writes = append(r.writes, source)
 	return r.writeResult, nil
@@ -106,6 +118,126 @@ func TestQueryUsageCarriesActualSourceAndReadHeaders(t *testing.T) {
 	require.NotContains(t, string(encoded), account.GetOpenAIAccessToken())
 	require.NotContains(t, string(encoded), "resultSource")
 	require.Zero(t, repo.extraUpdateCalls)
+}
+
+func TestQuotaLegacyUsageRetainsActualBearerWithoutStrictEligibility(t *testing.T) {
+	account := quotaSourceTestAccount()
+	account.Extra["codex_fingerprint_mode"] = "off"
+	const cachedBearer = "cached-legacy-bearer"
+	repository := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	cache := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): cachedBearer}}
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		require.Equal(t, "Bearer "+cachedBearer, request.Header.Get("Authorization"))
+		response.Header().Set("Content-Type", "application/json")
+		if request.URL.Path == manualResetCreditsPath {
+			_, _ = response.Write([]byte(`{"available_count":0,"credits":[]}`))
+			return
+		}
+		_, _ = response.Write([]byte(`{"credits":{"has_credits":true,"balance":"27.50"}}`))
+	}))
+	defer upstream.Close()
+	quota := NewOpenAIQuotaService(repository, nil, NewOpenAITokenProvider(repository, cache, nil), newQuotaRedirectingFactory(upstream), nil)
+
+	usage, err := quota.QueryUsage(context.Background(), account.ID)
+
+	require.NoError(t, err)
+	for _, source := range []*OpenAIResultSource{usage.resultSource, usage.RateLimitResetCredits.resultSource} {
+		require.NotNil(t, source)
+		require.Nil(t, OpenAIStrictResultSource(source))
+		require.Equal(t, cachedBearer, source.SentBearer)
+		require.Equal(t, account.GetOpenAIAccessToken(), source.Credential.GetOpenAIAccessToken())
+		require.Empty(t, openAIAutoResetSourceScope(source))
+	}
+	require.NoError(t, quota.CacheCreditsSnapshot(context.Background(), account.ID, usage))
+	require.Contains(t, repository.extraUpdates[account.ID], openaiQuotaCreditsKey)
+}
+
+func TestQuotaLegacyResultUsesProviderSelectedVersion(t *testing.T) {
+	for _, scenario := range []struct {
+		name               string
+		changePreparedData bool
+	}{
+		{name: "new token version with the same owner and route"},
+		{name: "new token version with different owner workspace and route", changePreparedData: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			preparedAccount := quotaSourceTestAccount()
+			preparedAccount.Extra["codex_fingerprint_mode"] = "off"
+			preparedVersion := time.Now().UnixMilli()
+			preparedAccount.Credentials["_token_version"] = preparedVersion
+			preparedProxy := &Proxy{ID: 1901, Protocol: "http", Host: "prepared-proxy.invalid", Port: 8080}
+			preparedAccount.ProxyID = &preparedProxy.ID
+			preparedAccount.Proxy = preparedProxy
+			providerAccount := snapshotOAuthRefreshAccount(preparedAccount)
+			providerAccount.Credentials["_token_version"] = preparedVersion + 1
+			providerAccount.Credentials["access_token"] = "provider-selected-bearer"
+			if scenario.changePreparedData {
+				providerAccount.Credentials["chatgpt_user_id"] = "provider-selected-owner"
+				providerAccount.Credentials["chatgpt_account_id"] = "provider-selected-workspace"
+				providerAccount.Credentials["chatgpt_account_is_fedramp"] = true
+				providerProxy := &Proxy{ID: 1902, Protocol: "http", Host: "provider-proxy.invalid", Port: 8080}
+				providerAccount.ProxyID = &providerProxy.ID
+				providerAccount.Proxy = providerProxy
+			}
+			repository := &referralAccountAfterFirstRead{
+				firstReadAccount: preparedAccount,
+				currentAccount:   providerAccount,
+			}
+			wireHeaders := make(chan http.Header, 2)
+			upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+				wireHeaders <- request.Header.Clone()
+				response.Header().Set("Content-Type", "application/json")
+				if request.URL.Path == manualResetCreditsPath {
+					_, _ = response.Write([]byte(`{"available_count":0,"credits":[]}`))
+					return
+				}
+				_, _ = response.Write([]byte(`{}`))
+			}))
+			defer upstream.Close()
+			redirect := newQuotaRedirectingFactory(upstream)
+			var preparedProxyURL string
+			factory := func(proxyURL string) (*req.Client, error) {
+				preparedProxyURL = proxyURL
+				return redirect(proxyURL)
+			}
+			cache := &stubQuotaTokenCache{tokens: map[string]string{}}
+			quota := NewOpenAIQuotaService(repository, nil, NewOpenAITokenProvider(repository, cache, nil), factory, nil)
+
+			usage, err := quota.QueryUsage(context.Background(), preparedAccount.ID)
+
+			require.NoError(t, err)
+			require.Len(t, wireHeaders, 2)
+			for range 2 {
+				header := <-wireHeaders
+				require.Equal(t, "Bearer provider-selected-bearer", header.Get("Authorization"))
+				require.Equal(t, preparedAccount.GetChatGPTAccountID(), header.Get("ChatGPT-Account-ID"))
+				require.Empty(t, header.Get("X-OpenAI-Fedramp"))
+			}
+			require.Equal(t, preparedProxy.URL(), preparedProxyURL)
+			for _, source := range []*OpenAIResultSource{usage.resultSource, usage.RateLimitResetCredits.resultSource} {
+				require.NotNil(t, source)
+				require.Nil(t, OpenAIStrictResultSource(source))
+				require.Equal(t, providerAccount.Credentials, source.Credential.Credentials)
+				require.Equal(t, providerAccount.ProxyID, source.Credential.ProxyID)
+				require.Equal(t, "provider-selected-bearer", source.SentBearer)
+			}
+			t.Logf("wire_workspace=%s wire_proxy=%s raw_credential_workspace=%s raw_credential_proxy=%v raw_credential_fedramp=%t", preparedAccount.GetChatGPTAccountID(), preparedProxyURL, usage.resultSource.Credential.GetChatGPTAccountID(), usage.resultSource.Credential.ProxyID, usage.resultSource.Credential.IsChatGPTAccountFedRAMP())
+		})
+	}
+}
+
+func TestQuotaEligibilityKeepsLegacyShadowBorrowingDeviceCredentials(t *testing.T) {
+	parent := quotaSourceTestAccount()
+	shadow := snapshotOAuthRefreshAccount(parent)
+	shadow.ID = parent.ID + 1
+	shadow.ParentAccountID = &parent.ID
+	shadow.Credentials = map[string]any{}
+	shadow.Extra["codex_fingerprint_mode"] = "off"
+	source := openAIResultSourceForAttempt(shadow, parent)
+
+	require.False(t, openAIResultUsesDeviceCredentialAfterLegacySelection(source))
+	require.True(t, openAIQuotaEligibilitySourcesMatch(source, source))
+	require.Nil(t, OpenAIStrictResultSource(source))
 }
 
 func TestQueryUsageFailureRetainsSourceWithoutPublishingFacts(t *testing.T) {
@@ -374,7 +506,10 @@ func TestQuotaReadHeadersFollowSelectedAgentMode(t *testing.T) {
 			quotaService := NewOpenAIQuotaService(repo, nil, nil, newQuotaRedirectingFactory(upstream), nil)
 			usage, err := quotaService.QueryUsage(context.Background(), account.ID)
 			require.NoError(t, err)
-			require.Nil(t, usage.resultSource)
+			require.NotNil(t, usage.resultSource)
+			require.Nil(t, OpenAIStrictResultSource(usage.resultSource))
+			require.Empty(t, usage.resultSource.SentBearer)
+			require.Equal(t, "synthetic-quota-agent-task", usage.resultSource.Credential.GetCredential("task_id"))
 			require.Len(t, headers, 2)
 			for _, header := range headers {
 				require.True(t, strings.HasPrefix(header.Get("Authorization"), "AgentAssertion "))

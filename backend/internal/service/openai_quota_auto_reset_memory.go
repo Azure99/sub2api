@@ -18,6 +18,7 @@ type openAIAutoResetMemoryResult struct {
 }
 
 func openAIAutoResetSourceScope(source *OpenAIResultSource) string {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		return ""
 	}
@@ -37,11 +38,12 @@ func checkOpenAIAutoResetSource(expectedScope string, source *OpenAIResultSource
 
 func (s *OpenAIQuotaAutoResetService) rememberConsumedResult(key string, result *OpenAIQuotaResetResult, expiresAt time.Time) {
 	remaining := time.Until(expiresAt)
-	if result.resultSource == nil || remaining <= 0 {
+	source := OpenAIStrictResultSource(result.resultSource)
+	if source == nil || remaining <= 0 {
 		return
 	}
 	entry := openAIAutoResetMemoryResult{
-		SourceScope:  openAIAutoResetSourceScope(result.resultSource),
+		SourceScope:  openAIAutoResetSourceScope(source),
 		Code:         result.Code,
 		WindowsReset: result.WindowsReset,
 		ExpiresAt:    expiresAt,

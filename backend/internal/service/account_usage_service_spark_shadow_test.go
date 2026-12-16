@@ -17,13 +17,14 @@ import (
 // UpdateExtra records the persisted updates for assertion.
 type sparkShadowUsageTestRepo struct {
 	AccountRepository
+	OpenAIResultRepository
 	accounts      map[int64]*Account
 	updateExtraCh chan map[string]any
 }
 
 func (r *sparkShadowUsageTestRepo) GetByID(_ context.Context, id int64) (*Account, error) {
 	if acc, ok := r.accounts[id]; ok {
-		return acc, nil
+		return snapshotOAuthRefreshAccount(acc), nil
 	}
 	return nil, fmt.Errorf("account %d not found", id)
 }
@@ -37,6 +38,22 @@ func (r *sparkShadowUsageTestRepo) UpdateExtra(_ context.Context, _ int64, updat
 		r.updateExtraCh <- copied
 	}
 	return nil
+}
+
+func (r *sparkShadowUsageTestRepo) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	selected, err := r.GetByID(ctx, source.Selected.ID)
+	if err != nil {
+		return OpenAIResultWrite{}, err
+	}
+	credential, err := r.GetByID(ctx, source.Credential.ID)
+	if err != nil {
+		return OpenAIResultWrite{}, err
+	}
+	if !MatchOpenAIResultWrite(source, selected, credential, OpenAIResultSelectedTarget, OpenAIResultMatchOwnerFact) {
+		return OpenAIResultWrite{}, nil
+	}
+	err = r.UpdateExtra(ctx, selected.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 // TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows covers
@@ -76,7 +93,11 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 	// and the AccountUsageService (needs UpdateExtra for persist).
 	updateExtraCh := make(chan map[string]any, 1)
 	repo := &sparkShadowUsageTestRepo{
-		accounts:      map[int64]*Account{200: shadow, 100: parent},
+		// The repository's rows are independent of the working usage account.
+		accounts: map[int64]*Account{
+			shadow.ID: snapshotOAuthRefreshAccount(shadow),
+			parent.ID: snapshotOAuthRefreshAccount(parent),
+		},
 		updateExtraCh: updateExtraCh,
 	}
 
@@ -184,7 +205,10 @@ func TestGetOpenAIUsage_SparkShadow_FailedOrEmptyQueryDoesNotRefreshSnapshot(t *
 				},
 			}
 			repo := &sparkShadowUsageTestRepo{
-				accounts:      map[int64]*Account{100: parent, 200: shadow},
+				accounts: map[int64]*Account{
+					parent.ID: snapshotOAuthRefreshAccount(parent),
+					shadow.ID: snapshotOAuthRefreshAccount(shadow),
+				},
 				updateExtraCh: make(chan map[string]any, 1),
 			}
 			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(parent): "fake-access-token"}}

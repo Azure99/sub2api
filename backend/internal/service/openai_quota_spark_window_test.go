@@ -28,11 +28,28 @@ import (
 // stubQuotaAccountRepo 是多账号 AccountRepository stub，仅实现 GetByID。
 type stubQuotaAccountRepo struct {
 	AccountRepository
+	OpenAIResultRepository
 	OpenAIOAuthRefreshSuccessRepository
 	accounts         map[int64]*Account
 	extraUpdates     map[int64]map[string]any
 	extraUpdateCalls int
 	extraUpdateErr   error
+}
+
+func (r *stubQuotaAccountRepo) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	selected, err := r.GetByID(ctx, source.Selected.ID)
+	if err != nil {
+		return OpenAIResultWrite{}, err
+	}
+	credential, err := r.GetByID(ctx, source.Credential.ID)
+	if err != nil {
+		return OpenAIResultWrite{}, err
+	}
+	if !MatchOpenAIResultWrite(source, selected, credential, OpenAIResultSelectedTarget, OpenAIResultMatchOwnerFact) {
+		return OpenAIResultWrite{}, nil
+	}
+	err = r.UpdateExtra(ctx, selected.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 func (r *stubQuotaAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
@@ -214,6 +231,10 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456", nil)
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)
+	require.NotNil(t, result.resultSource)
+	require.Nil(t, OpenAIStrictResultSource(result.resultSource))
+	require.Equal(t, "fake-token", result.resultSource.SentBearer)
+	require.Empty(t, result.resultSource.Credential.GetOpenAIAccessToken())
 	require.Equal(t, map[string]string{
 		"credit_id": "credit-123", "redeem_request_id": "redeem-456",
 	}, body)
@@ -587,13 +608,18 @@ func TestQueryUsageIncludesResetCreditExpirations_EndToEnd(t *testing.T) {
 		{ExpiresAt: "2026-07-04T04:05:06Z"},
 	}, usage.RateLimitResetCredits.Credits)
 	require.NoError(t, svc.CacheResetCreditsSnapshot(ctx, 100, usage.RateLimitResetCredits))
-	require.Equal(t, &OpenAIRateLimitResetCredits{
+	expectedSnapshot := &OpenAIRateLimitResetCredits{
 		AvailableCount: 2,
 		Credits: []OpenAIRateLimitResetCreditDetail{
 			{ExpiresAt: "2026-07-03T04:05:06Z"},
 			{ExpiresAt: "2026-07-04T04:05:06Z"},
 		},
-	}, repo.extraUpdates[100][openaiQuotaResetCreditsKey])
+	}
+	expectedJSON, err := json.Marshal(expectedSnapshot)
+	require.NoError(t, err)
+	persistedJSON, err := json.Marshal(repo.extraUpdates[100][openaiQuotaResetCreditsKey])
+	require.NoError(t, err)
+	require.JSONEq(t, string(expectedJSON), string(persistedJSON))
 
 	encoded, err := json.Marshal(usage)
 	require.NoError(t, err)
