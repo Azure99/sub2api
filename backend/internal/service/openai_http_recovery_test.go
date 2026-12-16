@@ -335,7 +335,10 @@ func TestDeviceHTTPRecoveryActualAgentParentRemainsOutsideBudget(t *testing.T) {
 	_, err := gateway.Forward(ctx, requestContext, selected, body)
 	var failure *UpstreamFailoverError
 	require.ErrorAs(t, err, &failure)
-	require.Nil(t, failure.ResultSource)
+	require.NotNil(t, failure.ResultSource)
+	require.Nil(t, OpenAIStrictResultSource(failure.ResultSource))
+	require.Empty(t, failure.ResultSource.SentBearer)
+	require.Equal(t, key.taskID, failure.ResultSource.Credential.GetCredential("task_id"))
 	require.False(t, failure.DeviceHTTPRequestTimeout)
 	require.False(t, failure.DeviceHTTPCapacity)
 	require.Len(t, upstream.requests, 1)

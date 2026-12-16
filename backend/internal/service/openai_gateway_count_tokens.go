@@ -72,8 +72,8 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to get access token")
 		return fmt.Errorf("responses input_tokens: get access token: %w", err)
 	}
-	if source != nil && account.IsShadow() {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil && account.IsShadow() {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
 		if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 			writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to get access token")
 			return err
@@ -86,6 +86,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		writeOpenAIResponsesInputTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
 		return fmt.Errorf("responses input_tokens: build upstream request: %w", err)
 	}
+	source = openAIResultSourceFromAuthenticationRequest(upstreamReq, source)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -335,8 +336,8 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to get access token")
 		return fmt.Errorf("get access token: %w", err)
 	}
-	if source != nil && account.IsShadow() {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil && account.IsShadow() {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
 		if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to get access token")
 			return err
@@ -348,6 +349,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		writeAnthropicCountTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
 		return fmt.Errorf("build input_tokens request: %w", err)
 	}
+	source = openAIResultSourceFromAuthenticationRequest(upstreamReq, source)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -492,10 +494,11 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 		return nil, err
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	authHeaders, authenticationCredential, err := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, account, token)
 	if err != nil {
 		return nil, err
 	}
+	req = withOpenAIAuthenticationRequestResultSource(req, account, authenticationCredential)
 	for key, values := range authHeaders {
 		for _, value := range values {
 			req.Header.Add(key, value)

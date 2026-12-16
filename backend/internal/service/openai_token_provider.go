@@ -196,7 +196,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 		if bindResultSource {
 			return snapshotOAuthRefreshAccount(account)
 		}
-		return nil
+		return account
 	}
 	cacheKey := OpenAITokenCacheKey(account)
 

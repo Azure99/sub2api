@@ -68,12 +68,23 @@ func isOpenAIImagesErrorContainer(key string) bool {
 	}
 }
 
-func (s *OpenAIGatewayService) coolOpenAIImagesInsufficientBalance(ctx context.Context, account *Account) {
+func (s *OpenAIGatewayService) coolOpenAIImagesInsufficientBalanceForSource(ctx context.Context, source *OpenAIResultSource, account *Account) {
 	if s == nil || s.accountRepo == nil || account == nil {
 		return
 	}
 	now := time.Now()
 	resetAt := now.Add(openAIImagesBalanceCooldown)
+	if source != nil {
+		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultModelRateLimit(ctx, source, openAIImageGenerationRateLimitKey, resetAt, openAIImagesBalanceRateLimitReason)
+		if err != nil {
+			slog.Warn("openai_images_balance_cooldown_failed", "account_id", account.ID, "error", err)
+			return
+		}
+		if write.Matched {
+			setAccountModelRateLimitSnapshot(account, openAIImageGenerationRateLimitKey, resetAt, openAIImagesBalanceRateLimitReason, now)
+		}
+		return
+	}
 	setAccountModelRateLimitSnapshot(account, openAIImageGenerationRateLimitKey, resetAt, openAIImagesBalanceRateLimitReason, now)
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, openAIImageGenerationRateLimitKey, resetAt, openAIImagesBalanceRateLimitReason); err != nil {
 		slog.Warn("openai_images_balance_cooldown_failed", "account_id", account.ID, "error", err)

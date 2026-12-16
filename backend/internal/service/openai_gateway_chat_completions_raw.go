@@ -161,6 +161,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("account %d missing %s credential", account.ID, tokenKind)
 	}
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = token
+	}
 
 	var bridgeUsage OpenAIUsage
 	if account.Platform == PlatformGrok {
@@ -229,7 +233,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
+	resp, responseCtx, err := s.sendCCUpstreamRequest(ctx, source, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -276,11 +280,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 					observer.ObserveOpenAI(respBody, "")
 				}
-				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, nil, account, resp, respBody, rejection, &usage, writeChatCompletionsError)
+				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, respBody, rejection, &usage, writeChatCompletionsError)
 				if !usageObserved {
 					return nil, forwardErr
 				}
 				return &OpenAIForwardResult{
+					ResultSource:                  source,
 					RequestID:                     resp.Header.Get("x-request-id"),
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
@@ -298,10 +303,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 				}, forwardErr
 			}
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPErrorForSource(responseCtx, source, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
+		return s.handleCompatErrorResponseForSource(responseCtx, source, resp, c, account, writeChatCompletionsError, billingModel)
 	}
 
 	if account.Platform == PlatformGrok {
@@ -312,9 +317,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	var result *OpenAIForwardResult
 	var forwardErr error
 	if clientStream {
-		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body))
+		result, forwardErr = s.streamRawChatCompletions(c, source, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body))
 	} else {
-		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+		result, forwardErr = s.bufferRawChatCompletions(c, source, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
 	if result != nil {
 		addOpenAIUsage(&result.Usage, bridgeUsage)
@@ -343,6 +348,7 @@ func (s *OpenAIGatewayService) rawChatCompletionsURL(account *Account) (string, 
 // 让级联代理或下游计费系统也能拿到完整用量。
 func (s *OpenAIGatewayService) streamRawChatCompletions(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -420,6 +426,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -556,7 +563,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			}
 		}
 		observer.ObserveOpenAI(rejectionPayload, strings.TrimSpace(gjson.GetBytes(rejectionPayload, "type").String()))
-		return s.writeOpenAICompatRequestRejection(c, nil, account, resp, rejectionPayload, *requestRejection, &usage, writeChatCompletionsError)
+		return s.writeOpenAICompatRequestRejection(c, source, account, resp, rejectionPayload, *requestRejection, &usage, writeChatCompletionsError)
 	}
 	releaseHeldLines := func() {
 		for _, line := range heldErrorLines {
@@ -651,7 +658,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		)
 		if !clientOutputStarted {
 			// 响应头尚未提交：可以透明换号重试，客户端不会看到半截流。
-			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+			failoverErr := newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+			failoverErr.ResultSource = source
+			return nil, failoverErr
 		}
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
@@ -661,7 +670,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
 		if refusalDetector.IsSilentRefusal() {
-			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+			failoverErr := newOpenAISilentRefusalFailoverError(c, account, requestID)
+			failoverErr.ResultSource = source
+			return nil, failoverErr
 		}
 		if len(pendingLines) > 0 {
 			writeStreamHeaders()
@@ -724,6 +735,7 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 // bufferRawChatCompletions 透传上游 CC 非流式 JSON 响应。
 func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -754,6 +766,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 			var result *OpenAIForwardResult
 			if usageObserved {
 				result = &OpenAIForwardResult{
+					ResultSource:                  source,
 					RequestID:                     requestID,
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
@@ -769,7 +782,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 					Duration:                      time.Since(startTime),
 				}
 			}
-			return result, s.writeOpenAICompatRequestRejection(c, nil, account, resp, respBody, rejection, &usage, writeChatCompletionsError)
+			return result, s.writeOpenAICompatRequestRejection(c, source, account, resp, respBody, rejection, &usage, writeChatCompletionsError)
 		}
 	}
 	responseModel := gjson.GetBytes(respBody, "model").String()
@@ -792,6 +805,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	_, _ = c.Writer.Write(respBody)
 
 	return &OpenAIForwardResult{
+		ResultSource:                  source,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,

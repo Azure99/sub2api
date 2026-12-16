@@ -523,8 +523,8 @@ func TestOpenCodeSessionForwardedByRawChatCompletionsAfterAccountOverride(t *tes
 	account := openCodeSessionTestAccount("https://opencode.ai/zen/v1")
 	c := newOpenCodeSessionTestContext(t, "conversation-789")
 
-	resp, err := svc.sendCCUpstreamRequest(
-		context.Background(), c, account,
+	resp, _, err := svc.sendCCUpstreamRequest(
+		context.Background(), nil, c, account,
 		"https://opencode.ai/zen/v1/chat/completions", []byte(`{"model":"gpt-5"}`),
 		false, "token", "", "",
 	)

@@ -100,16 +100,35 @@ func (s *RateLimitService) ObserveOpenAIAPIKeyHealthFailure(ctx context.Context,
 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err := s.accountRepo.SetTempUnschedulable(persistCtx, account.ID, until, reason); err != nil {
-		logger.L().Warn("openai.apikey_health_breaker_persist_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		return false
+	var source *OpenAIResultSource
+	var failoverErr *UpstreamFailoverError
+	var imageErr *OpenAIImagesUpstreamError
+	if errors.As(upstreamErr, &failoverErr) {
+		source = failoverErr.ResultSource
+	} else if errors.As(upstreamErr, &imageErr) {
+		source = imageErr.ResultSource()
+	}
+	if source != nil {
+		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(persistCtx, source, until, reason)
+		if err != nil {
+			logger.L().Warn("openai.apikey_health_breaker_persist_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			return false
+		}
+		if !write.Matched {
+			return false
+		}
+	} else {
+		if err := s.accountRepo.SetTempUnschedulable(persistCtx, account.ID, until, reason); err != nil {
+			logger.L().Warn("openai.apikey_health_breaker_persist_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			return false
+		}
 	}
 
 	if account.TempUnschedulableUntil == nil || account.TempUnschedulableUntil.Before(until) {
 		account.TempUnschedulableUntil = &until
 		account.TempUnschedulableReason = reason
 	}
-	s.notifyAccountSchedulingBlocked(account, until, openAIAPIKeyHealthBreakerReason)
+	notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, openAIAPIKeyHealthBreakerReason, OpenAIResultMatchOwnerFact)
 	if s.tempUnschedCache != nil {
 		if err := s.tempUnschedCache.SetTempUnsched(persistCtx, account.ID, state); err != nil {
 			logger.L().Warn("openai.apikey_health_breaker_cache_failed", zap.Int64("account_id", account.ID), zap.Error(err))

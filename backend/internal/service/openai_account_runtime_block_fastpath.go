@@ -146,11 +146,16 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorForSource(ctx con
 			message = upstreamMsg
 		}
 		if source != nil {
-			s.BlockOpenAIResultScheduling(source, account, time.Time{}, "openai_access_state", OpenAIResultMatchOwnerFact)
+			if OpenAIStrictResultSource(source) != nil {
+				s.BlockOpenAIResultScheduling(source, account, time.Time{}, "openai_access_state", OpenAIResultMatchOwnerFact)
+			}
 			repository := mustOpenAIResultRepository(s.accountRepo)
-			_, err := repository.SetOpenAIResultError(stateCtx, source, message, OpenAIResultMatchOwnerFact)
+			write, err := repository.SetOpenAIResultError(stateCtx, source, message, OpenAIResultMatchOwnerFact)
 			if err != nil {
 				slog.Warn("openai_result_error_write_failed", "error", err)
+			}
+			if err == nil && write.Matched && OpenAIStrictResultSource(source) == nil {
+				s.BlockOpenAIResultScheduling(source, account, time.Time{}, "openai_access_state", OpenAIResultMatchOwnerFact)
 			}
 		} else if s != nil && s.rateLimitService != nil {
 			s.rateLimitService.handleAuthError(stateCtx, account, message)
@@ -324,6 +329,7 @@ func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429ForSource(source *OpenAI
 }
 
 func (s *OpenAIGatewayService) openAIOAuth429RetryWindowActiveForSource(source *OpenAIResultSource, account *Account) bool {
+	source = OpenAIStrictResultSource(source)
 	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
 		return false
 	}
@@ -341,6 +347,7 @@ func (s *OpenAIGatewayService) openAIOAuth429RetryWindowActiveForSource(source *
 }
 
 func (s *OpenAIGatewayService) openAIOAuth429RetryDeadlineForSource(source *OpenAIResultSource, account *Account) time.Time {
+	source = OpenAIStrictResultSource(source)
 	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
 		return time.Time{}
 	}
@@ -525,6 +532,9 @@ func (s *OpenAIGatewayService) clearOpenAIAccountModelTransientState(accountID i
 
 func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Account, requestedModel string) bool {
 	if s == nil || account == nil {
+		return false
+	}
+	if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
 		return false
 	}
 	state := s.getOpenAIAccountModelTransientState()

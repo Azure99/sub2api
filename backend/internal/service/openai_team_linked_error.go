@@ -50,8 +50,8 @@ func (s *RateLimitService) maybeHandleOpenAITeamLinkedErrorForSource(ctx context
 		return
 	}
 	teamID := localTeamID
-	if source != nil {
-		teamID = strings.TrimSpace(source.Credential.GetChatGPTAccountID())
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		teamID = strings.TrimSpace(strictSource.Credential.GetChatGPTAccountID())
 	}
 	if teamID == "" {
 		return

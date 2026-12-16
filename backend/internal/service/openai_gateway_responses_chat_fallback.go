@@ -155,7 +155,11 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = apiKey
+	}
+	resp, responseCtx, err := s.sendCCUpstreamRequest(ctx, source, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -169,11 +173,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 					observer.ObserveOpenAI(respBody, "")
 				}
-				forwardErr := s.writeOpenAIResponsesRequestRejection(ctx, nil, resp, c, account, respBody, "", rejection)
+				forwardErr := s.writeOpenAIResponsesRequestRejection(responseCtx, source, resp, c, account, respBody, "", rejection)
 				if !usageObserved {
 					return nil, forwardErr
 				}
 				return &OpenAIForwardResult{
+					ResultSource:                  source,
 					RequestID:                     resp.Header.Get("x-request-id"),
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
@@ -191,20 +196,21 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 				}, forwardErr
 			}
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPErrorForSource(responseCtx, source, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		return s.handleErrorResponseForSource(ctx, nil, resp, c, account, chatBody, nil, billingModel)
+		return s.handleErrorResponseForSource(responseCtx, source, resp, c, account, chatBody, nil, billingModel)
 	}
 
 	if clientStream {
-		return s.streamChatCompletionsAsResponses(c, resp, account, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+		return s.streamChatCompletionsAsResponses(c, source, resp, account, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
-	return s.bufferChatCompletionsAsResponses(c, resp, account, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+	return s.bufferChatCompletionsAsResponses(c, source, resp, account, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 }
 
 func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -226,6 +232,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	usage := buffered.Usage
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -242,7 +249,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		}
 	}
 	if buffered.RequestRejection != nil {
-		err := s.writeCCRequestRejectionAsResponses(c, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &buffered.Usage)
+		err := s.writeCCRequestRejectionAsResponses(c, source, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &buffered.Usage)
 		if !buffered.UsageObserved {
 			return nil, err
 		}
@@ -262,6 +269,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 
 func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -319,7 +327,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 
 	streamErr := scan.Err
 	if scan.RequestRejection != nil {
-		streamErr = s.writeCCRequestRejectionAsResponses(c, account, resp, scan.TerminalPayload, *scan.RequestRejection, &scan.Usage)
+		streamErr = s.writeCCRequestRejectionAsResponses(c, source, account, resp, scan.TerminalPayload, *scan.RequestRejection, &scan.Usage)
 		if !scan.UsageObserved {
 			return nil, streamErr
 		}
@@ -329,6 +337,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 
 	if streamErr != nil {
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         scan.Usage,
@@ -347,6 +356,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	if err := state.ValidateToolCallArguments(); err != nil {
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         scan.Usage,
@@ -381,6 +391,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	return &OpenAIForwardResult{
+		ResultSource:                  source,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         scan.Usage,
@@ -621,6 +632,7 @@ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []by
 // display rules at an exit that previously did not apply them.
 func (s *OpenAIGatewayService) writeCCRequestRejectionAsResponses(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	account *Account,
 	resp *http.Response,
 	payload []byte,
@@ -628,7 +640,7 @@ func (s *OpenAIGatewayService) writeCCRequestRejectionAsResponses(
 	usage *OpenAIUsage,
 ) error {
 	publicError, message := s.recordOpenAIRequestRejection(
-		c.Request.Context(), nil, resp, c, account, payload, rejection, usage, "http_error",
+		c.Request.Context(), source, resp, c, account, payload, rejection, usage, "http_error",
 	)
 	if strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy") && strings.TrimSpace(publicError.Error.Get("message").String()) == "" {
 		message = "Request blocked by upstream cyber-security policy"

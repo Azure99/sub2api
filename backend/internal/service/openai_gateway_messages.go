@@ -382,7 +382,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 5. Get access token
 	var token string
 	var source *OpenAIResultSource
-	if account.IsOpenAIOAuth() && account.GetCodexFingerprintMode() == codexFingerprintDevice {
+	if account.IsOpenAI() {
 		token, source, err = s.getOpenAIResultToken(ctx, account)
 	} else {
 		token, _, err = s.getRequestCredential(ctx, c, account)
@@ -390,9 +390,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
-	if source != nil {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
@@ -425,6 +425,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
+	source = openAIResultSourceFromAuthenticationRequest(upstreamReq, source)
 
 	// Override session_id with a deterministic UUID derived from the isolated
 	// session key, ensuring different API keys produce different upstream sessions.

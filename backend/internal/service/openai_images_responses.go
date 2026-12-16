@@ -963,7 +963,7 @@ func openAIImagesUpstreamErrorFromHTTP(statusCode int, header http.Header, body 
 	}
 }
 
-// handleOpenAIImagesErrorResponse is the non-failover error handler for the
+// handleOpenAIImagesErrorResponseForSource is the non-failover error handler for the
 // images endpoints (/v1/images/generations and /v1/images/edits). Unlike the
 // generic handleErrorResponse — which collapses every non-failover upstream
 // error into a generic 502 "Upstream request failed" — it surfaces the real
@@ -974,21 +974,6 @@ func openAIImagesUpstreamErrorFromHTTP(statusCode int, header http.Header, body 
 // It returns an *OpenAIImagesUpstreamError (already written to the client) so
 // the images handler treats it as a terminal user-facing error rather than
 // re-writing a fallback response.
-func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
-	ctx context.Context,
-	resp *http.Response,
-	c *gin.Context,
-	account *Account,
-	requestedModel ...string,
-) (*OpenAIForwardResult, error) {
-	body := s.readUpstreamErrorBody(resp)
-	rejection, rejected := parseOpenAIRequestRejection(body, "", resp.StatusCode)
-	if rejected {
-		return s.handleOpenAIImagesErrorResponseForSource(ctx, nil, resp, c, account, body, &rejection, requestedModel...)
-	}
-	return s.handleOpenAIImagesErrorResponseForSource(ctx, nil, resp, c, account, body, nil, requestedModel...)
-}
-
 func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponseForSource(
 	ctx context.Context,
 	source *OpenAIResultSource,
@@ -2066,9 +2051,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
-	if source != nil {
-		upstreamCtx = withOpenAIAttemptCredentials(upstreamCtx, account, source.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		upstreamCtx = withOpenAIAttemptCredentials(upstreamCtx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 		if err := s.validateOpenAIShadowAttemptCredentials(upstreamCtx, account); err != nil {
 			return nil, err
 		}
@@ -2094,6 +2079,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
+	source = openAIResultSourceFromAuthenticationRequest(upstreamReq, source)
 	// 复用 Codex 认证、影子账号及指纹头；仅切换已构造请求的端点和响应协议。
 	upstreamReq.URL, err = url.Parse(targetURL)
 	if err != nil {

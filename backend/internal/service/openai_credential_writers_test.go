@@ -208,9 +208,9 @@ func TestLegacyPATMetadataUsesActualBearerAndPreservesCurrentCredentials(t *test
 
 			result, source, err := gateway.ForwardAlphaSearch(context.Background(), requestContext, account, body)
 
-			require.Nil(t, source, "metadata preparation must preserve legacy result behavior")
 			if scenario == "reauthorized during whoami" || scenario == "cache bearer differs" {
 				require.Error(t, err)
+				require.Nil(t, source)
 				require.Nil(t, result)
 				require.Empty(t, upstream.requests)
 				require.Equal(t, originalCredentials, account.Credentials)
@@ -227,6 +227,11 @@ func TestLegacyPATMetadataUsesActualBearerAndPreservesCurrentCredentials(t *test
 			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
+			require.NotNil(t, source)
+			require.Equal(t, result.ResultSource, source)
+			require.Nil(t, OpenAIStrictResultSource(source))
+			require.Equal(t, OpenAIResultProtectDeviceTarget, source.Protection)
+			require.Equal(t, "at-original-pat", source.SentBearer)
 			require.EqualValues(t, 1, whoamiCalls.Load())
 			require.Equal(t, "Bearer at-original-pat", whoamiAuthorization.Load())
 			require.Equal(t, "validated-workspace", upstream.lastReq.Header.Get("ChatGPT-Account-ID"))

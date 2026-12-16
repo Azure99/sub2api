@@ -902,18 +902,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	// Get access token
 	var token string
-	var actualSource *OpenAIResultSource
+	var bearerSource *OpenAIResultSource
 	if wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && !passthroughEnabled {
-		token, actualSource, err = s.getOpenAIResultToken(ctx, account)
+		token, bearerSource, err = s.getOpenAIResultToken(ctx, account)
 	} else {
 		token, _, err = s.GetAccessToken(ctx, account)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if actualSource != nil {
-		ctx = withOpenAIAttemptCredentials(ctx, account, actualSource.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, actualSource.Credential)
+	actualSource := bearerSource
+	if strictSource := OpenAIStrictResultSource(bearerSource); strictSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
@@ -1317,6 +1318,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		actualSource = openAIResultSourceFromAuthenticationRequest(upstreamReq, bearerSource)
 		if guardianReviewer {
 			upstreamReq.Header.Set("x-codex-guardian", "reviewer")
 			deleteOpenAIHeaderEqualFold(upstreamReq.Header, openAICodexRoutingHintHeader)
@@ -1770,6 +1772,28 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 	return !openai_compat.ShouldUseResponsesAPI(account.Extra)
 }
 
+type openAIAuthenticationRequestResultSourceKey struct{}
+
+// A successful Agent signature replaces the getter observation; Bearer attempts retain their token source.
+func withOpenAIAuthenticationRequestResultSource(request *http.Request, selected, credential *Account) *http.Request {
+	if credential == nil || !credential.IsOpenAIAgentIdentity() {
+		return request
+	}
+	source := openAIResultSourceForAttempt(selected, credential)
+	return request.WithContext(context.WithValue(request.Context(), openAIAuthenticationRequestResultSourceKey{}, source))
+}
+
+func openAIResultSourceFromAuthenticationRequest(request *http.Request, observedSource *OpenAIResultSource) *OpenAIResultSource {
+	if request == nil {
+		return observedSource
+	}
+	source, _ := request.Context().Value(openAIAuthenticationRequestResultSourceKey{}).(*OpenAIResultSource)
+	if source == nil {
+		return observedSource
+	}
+	return source
+}
+
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
 	// Determine target URL based on account type
 	var targetURL string
@@ -1833,10 +1857,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	// Build authentication for this request. Agent Identity signs a fresh
 	// assertion here; OAuth/PAT/API-key keep their existing Bearer behavior.
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	authHeaders, authenticationCredential, err := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, account, token)
 	if err != nil {
 		return nil, fmt.Errorf("build openai authentication headers: %w", err)
 	}
+	req = withOpenAIAuthenticationRequestResultSource(req, account, authenticationCredential)
 	for key, values := range authHeaders {
 		for _, value := range values {
 			req.Header.Add(key, value)

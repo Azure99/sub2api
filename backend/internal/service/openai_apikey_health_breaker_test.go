@@ -24,8 +24,42 @@ func (r *openAIAPIKeyHealthSettingRepo) GetValue(context.Context, string) (strin
 
 type openAIAPIKeyHealthAccountRepo struct {
 	AccountRepository
-	setCalls int
-	reason   string
+	OpenAIResultRepository
+	setCalls     int
+	reason       string
+	rejectResult bool
+}
+
+func (r *openAIAPIKeyHealthAccountRepo) SetOpenAIResultPenaltyCooldown(ctx context.Context, source *OpenAIResultSource, until time.Time, reason string) (OpenAIResultWrite, error) {
+	if r.rejectResult {
+		return OpenAIResultWrite{}, nil
+	}
+	err := r.SetTempUnschedulable(ctx, source.Selected.ID, until, reason)
+	return OpenAIResultWrite{Matched: err == nil}, err
+}
+
+func TestOpenAIAPIKeyHealthBreakerKeepsCountsWithoutPublishingUnmatchedPenalty(t *testing.T) {
+	encoded, err := json.Marshal(OpenAIAPIKeyHealthBreakerSettings{Enabled: true, WindowMinutes: 1, FailureThreshold: 3, CooldownMinutes: 5})
+	require.NoError(t, err)
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{value: string(encoded)}, &config.Config{})
+	cache := &openAIAPIKeyHealthCacheStub{tripped: true}
+	repository := &openAIAPIKeyHealthAccountRepo{rejectResult: true}
+	blocker := &openAIAPIKeyHealthRuntimeBlocker{}
+	rates := NewRateLimitService(repository, nil, &config.Config{}, nil, cache)
+	rates.SetSettingService(settings)
+	rates.SetOpenAIAPIKeyHealthCache(cache)
+	rates.SetAccountRuntimeBlocker(blocker)
+	account := openAIHealthPoolAccount()
+	failure := &UpstreamFailoverError{
+		StatusCode:   http.StatusBadGateway,
+		ResultSource: openAIResultSourceForAttempt(account, account),
+	}
+	require.False(t, rates.ObserveOpenAIAPIKeyHealthFailure(context.Background(), account, failure))
+	require.Equal(t, 1, cache.recordCalls)
+	require.Zero(t, cache.setCalls)
+	require.Zero(t, repository.setCalls)
+	require.Zero(t, blocker.calls)
+	require.Nil(t, account.TempUnschedulableUntil)
 }
 
 func (r *openAIAPIKeyHealthAccountRepo) SetTempUnschedulable(_ context.Context, _ int64, _ time.Time, reason string) error {

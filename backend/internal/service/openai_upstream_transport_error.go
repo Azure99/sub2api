@@ -192,9 +192,14 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportErrorForSource(ctx c
 	// Immediate in-memory block so this process skips the account until the
 	// persisted cooldown is visible on the scheduling Account. Selection is
 	// fail-open: empty snapshot/DB cooldown fields drop a stale local block.
-	s.BlockOpenAIResultScheduling(source, account, until, "transport_error", OpenAIResultMatchOwnerFact)
+	if source == nil || OpenAIStrictResultSource(source) != nil {
+		s.BlockOpenAIResultScheduling(source, account, until, "transport_error", OpenAIResultMatchOwnerFact)
+	}
 
 	if s.accountRepo == nil {
+		if source != nil && OpenAIStrictResultSource(source) == nil {
+			s.BlockOpenAIResultScheduling(source, account, until, "transport_error", OpenAIResultMatchOwnerFact)
+		}
 		// No DB configured — block is in-memory only; emit a distinct event so
 		// operators are not misled into thinking the block survived a restart.
 		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
@@ -227,6 +232,9 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportErrorForSource(ctx c
 			zap.Error(writeErr),
 		)
 		return
+	}
+	if source != nil && OpenAIStrictResultSource(source) == nil {
+		s.BlockOpenAIResultScheduling(source, account, until, "transport_error", OpenAIResultMatchOwnerFact)
 	}
 
 	// DB write succeeded: both in-memory and persisted.

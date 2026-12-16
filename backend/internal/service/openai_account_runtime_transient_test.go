@@ -37,6 +37,26 @@ func TestHandleOpenAITransientError_BlocksOnlyRequestedModel(t *testing.T) {
 	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.6-terra"))
 }
 
+func TestHandleOpenAITransientError_DeviceOAuthDoesNotConsumeAPIKeyCooldown(t *testing.T) {
+	service := &OpenAIGatewayService{}
+	service.rateLimitService = NewRateLimitService(transientCooldownAccountRepo{}, nil, &config.Config{}, nil, nil)
+	apiKeyAccount := &Account{
+		ID:       5105,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+	}
+	for range 2 {
+		service.handleOpenAIAccountUpstreamError(context.Background(), apiKeyAccount, http.StatusBadGateway, http.Header{}, []byte(`{"error":{"message":"temporary upstream failure"}}`), "gpt-5.5")
+	}
+	require.True(t, service.isOpenAIAccountRequestRuntimeBlocked(apiKeyAccount, "gpt-5.5"))
+
+	deviceAccount := *apiKeyAccount
+	deviceAccount.Type = AccountTypeOAuth
+	deviceAccount.Extra = map[string]any{codexFingerprintModeExtraKey: "device"}
+	require.False(t, service.isOpenAIAccountRequestRuntimeBlocked(&deviceAccount, "gpt-5.5"))
+	require.True(t, service.isOpenAIAccountRequestRuntimeBlocked(apiKeyAccount, "gpt-5.5"))
+}
+
 func TestHandleOpenAITransientError_TransientStatusesUseModelScope(t *testing.T) {
 	for _, statusCode := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 521, 522, 523, 524} {
 		t.Run(http.StatusText(statusCode), func(t *testing.T) {

@@ -66,9 +66,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if err != nil {
 		return nil, source, err
 	}
-	if source != nil {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, source, err
@@ -82,9 +82,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if err != nil {
 		return nil, source, err
 	}
-	if source != nil {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 
@@ -93,8 +93,8 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	// 拒绝为 no_matching_rule。对 PAT 账号使用等价的 hosted web_search
 	// Responses 路径兜底，避免把可用账号误判为搜索不可用。
 	authenticationAccount := account
-	if source != nil {
-		authenticationAccount = source.Credential
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		authenticationAccount = strictSource.Credential
 	}
 	if authenticationAccount.IsOpenAIPersonalAccessToken() {
 		result, err := s.forwardAlphaSearchViaResponsesWebSearch(ctx, source, c, account, body, token, proxyURL, requestedModel, upstreamModel)
@@ -105,6 +105,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if err != nil {
 		return nil, source, err
 	}
+	source = openAIResultSourceFromAuthenticationRequest(req, source)
 
 	upstreamStart := time.Now()
 	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
@@ -261,6 +262,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	if err != nil {
 		return nil, err
 	}
+	source = openAIResultSourceFromAuthenticationRequest(req, source)
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
 
 	upstreamStart := time.Now()
@@ -414,10 +416,11 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	authHeaders, authenticationCredential, err := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, account, token)
 	if err != nil {
 		return nil, fmt.Errorf("build openai authentication headers: %w", err)
 	}
+	req = withOpenAIAuthenticationRequestResultSource(req, account, authenticationCredential)
 	for key, values := range authHeaders {
 		for _, value := range values {
 			req.Header.Add(key, value)
@@ -558,10 +561,11 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	authHeaders, authenticationCredential, err := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, account, token)
 	if err != nil {
 		return nil, fmt.Errorf("build openai authentication headers: %w", err)
 	}
+	req = withOpenAIAuthenticationRequestResultSource(req, account, authenticationCredential)
 	for key, values := range authHeaders {
 		for _, value := range values {
 			req.Header.Add(key, value)
@@ -695,8 +699,9 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 		return source, nil
 	}
 	authenticationAccount := account
-	if source != nil {
-		authenticationAccount = source.Credential
+	strictSource := OpenAIStrictResultSource(source)
+	if strictSource != nil {
+		authenticationAccount = strictSource.Credential
 	}
 	if !authenticationAccount.IsOpenAIPersonalAccessToken() {
 		return source, nil
@@ -711,7 +716,7 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 	if oauthService == nil {
 		return source, nil
 	}
-	metadataSource := source
+	metadataSource := strictSource
 	if metadataSource == nil {
 		credential := snapshotOAuthRefreshAccount(account)
 		if strings.TrimSpace(token) != strings.TrimSpace(credential.GetOpenAIAccessToken()) {
@@ -720,6 +725,7 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 		metadataSource = &OpenAIResultSource{
 			Selected:   snapshotOAuthRefreshAccount(account),
 			Credential: credential,
+			SentBearer: token,
 		}
 	}
 	tokenInfo, err := oauthService.ValidateCodexPersonalAccessToken(ctx, token, proxyURL)
@@ -727,7 +733,7 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 		return nil, fmt.Errorf("validate Codex PAT metadata for alpha/search: %w", err)
 	}
 	updates := oauthService.BuildAccountCredentials(tokenInfo)
-	if source != nil || s.accountRepo != nil {
+	if strictSource != nil || s.accountRepo != nil {
 		write, err := mustOpenAIResultRepository(s.accountRepo).MergeOpenAIResultPATMetadata(ctx, metadataSource, updates)
 		if err != nil {
 			return nil, fmt.Errorf("persist Codex PAT metadata for alpha/search: %w", err)
@@ -737,7 +743,7 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 		}
 	}
 	if source != nil {
-		credential := snapshotOAuthRefreshAccount(source.Credential)
+		credential := snapshotOAuthRefreshAccount(metadataSource.Credential)
 		credentials := shallowCopyMap(credential.Credentials)
 		for key, value := range updates {
 			credentials[key] = value
@@ -748,10 +754,10 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 			account.Credentials = shallowCopyMap(credential.Credentials)
 			selected = snapshotOAuthRefreshAccount(account)
 		}
-		return &OpenAIResultSource{
-			Selected:   selected,
-			Credential: credential,
-		}, nil
+		updatedSource := *source
+		updatedSource.Selected = selected
+		updatedSource.Credential = credential
+		return &updatedSource, nil
 	}
 	credentials := shallowCopyMap(metadataSource.Credential.Credentials)
 	for key, value := range updates {

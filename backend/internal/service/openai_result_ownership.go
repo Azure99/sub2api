@@ -254,8 +254,15 @@ func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selecte
 		return "", nil, err
 	}
 	if selected.Platform != PlatformOpenAI || selected.GetCodexFingerprintMode() != codexFingerprintDevice || !selected.IsOpenAIOAuth() {
-		token, _, err := s.GetAccessToken(ctx, selected)
-		return token, nil, err
+		credential, err := s.getAccessTokenWithCredential(ctx, selected)
+		if err != nil {
+			return "", nil, err
+		}
+		source := openAIResultSourceForAttempt(selected, credential.Credential)
+		if source != nil {
+			source.SentBearer = credential.Token
+		}
+		return credential.Token, source, nil
 	}
 	credential, err := resolveCredentialAccount(ctx, s.accountRepo, selected)
 	if err != nil {
@@ -268,8 +275,12 @@ func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selecte
 		ctx = withOpenAIAttemptCredentials(ctx, selected, credential)
 	}
 	if credential.IsOpenAIAgentIdentity() {
-		token, _, err := s.GetAccessToken(ctx, selected)
-		return token, nil, err
+		actual, err := s.getAccessTokenWithCredential(ctx, selected)
+		if err != nil {
+			return "", nil, err
+		}
+		source := openAIResultSourceForAttempt(selected, actual.Credential)
+		return actual.Token, source, nil
 	}
 	actual := credential
 	token := credential.GetOpenAIAccessToken()
@@ -285,6 +296,7 @@ func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selecte
 	source := &OpenAIResultSource{
 		Selected:   snapshotOAuthRefreshAccount(selected),
 		Credential: snapshotOAuthRefreshAccount(actual),
+		SentBearer: token,
 	}
 	if err := s.readAndValidateOpenAIHTTPRecoverySource(ctx, source); err != nil {
 		return "", nil, err
@@ -378,14 +390,7 @@ func (s *RateLimitService) handleOpenAIOAuth401(ctx context.Context, source *Ope
 			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "oauth_401", OpenAIResultMatchAccessToken)
 		}
 		if decision.Invalidate && s.tokenCacheInvalidator != nil {
-			invalidator, ok := s.tokenCacheInvalidator.(interface {
-				InvalidateOpenAITokenIfCurrent(context.Context, *Account) error
-			})
-			if !ok {
-				err = fmt.Errorf("OpenAI result token invalidator requires compare-and-delete support")
-			} else {
-				err = invalidator.InvalidateOpenAITokenIfCurrent(ctx, account)
-			}
+			err = s.invalidateOpenAIResultToken(ctx, source)
 			if err != nil {
 				slog.Warn("oauth_401_invalidate_cache_failed", "account_id", account.ID, "error", err)
 			}

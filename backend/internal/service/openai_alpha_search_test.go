@@ -21,6 +21,7 @@ import (
 
 type alphaSearchAccountStateRepo struct {
 	AccountRepository
+	OpenAIResultRepository
 	setErrorCalls int
 	lastError     string
 }
@@ -29,6 +30,11 @@ func (r *alphaSearchAccountStateRepo) SetError(_ context.Context, _ int64, error
 	r.setErrorCalls++
 	r.lastError = errorMsg
 	return nil
+}
+
+func (r *alphaSearchAccountStateRepo) SetOpenAIResultError(ctx context.Context, source *OpenAIResultSource, reason string, _ OpenAIResultMatchPolicy) (OpenAIResultWrite, error) {
+	err := r.SetError(ctx, source.Selected.ID, reason)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 func alphaSearchResponsesSSE(output string) string {
@@ -388,7 +394,8 @@ func TestForwardAlphaSearchAccessStateUsesTypedFailover(t *testing.T) {
 		},
 		Body: io.NopCloser(strings.NewReader(`{"error":{"code":"deactivated_workspace","message":"Workspace is deactivated"}}`)),
 	}}
-	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	repo := &alphaSearchAccountStateRepo{}
+	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, accountRepo: repo}
 	account := &Account{
 		ID:          11,
 		Platform:    PlatformOpenAI,
@@ -404,6 +411,8 @@ func TestForwardAlphaSearchAccessStateUsesTypedFailover(t *testing.T) {
 
 	require.Nil(t, result)
 	assertOpenAIAlphaSearchAccessStateFailover(t, err, "req_alpha_access_state")
+	require.Equal(t, 1, repo.setErrorCalls)
+	require.Equal(t, "Workspace is deactivated", repo.lastError)
 	require.Equal(t, chatgptCodexAlphaSearchURL, upstream.lastReq.URL.String())
 	require.False(t, c.Writer.Written())
 }
@@ -423,7 +432,8 @@ func TestForwardAlphaSearchPATFallbackAccessStateUsesTypedFailover(t *testing.T)
 		},
 		Body: io.NopCloser(strings.NewReader(`{"error":{"code":"account_disabled","message":"Account is disabled"}}`)),
 	}}
-	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	repo := &alphaSearchAccountStateRepo{}
+	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, accountRepo: repo}
 	account := &Account{
 		ID:          12,
 		Platform:    PlatformOpenAI,
@@ -440,6 +450,8 @@ func TestForwardAlphaSearchPATFallbackAccessStateUsesTypedFailover(t *testing.T)
 
 	require.Nil(t, result)
 	assertOpenAIAlphaSearchAccessStateFailover(t, err, "req_alpha_pat_access_state")
+	require.Equal(t, 1, repo.setErrorCalls)
+	require.Equal(t, "Account is disabled", repo.lastError)
 	require.Equal(t, chatgptCodexURL, upstream.lastReq.URL.String())
 	require.False(t, c.Writer.Written())
 }

@@ -534,7 +534,7 @@ func TestNativeHTTPCompactFallbackRecalculatesVerbosityAndRetainsSchema(t *testi
 	}
 }
 
-func TestNativeHTTPAgentIdentityParentKeepsNilBearerSource(t *testing.T) {
+func TestNativeHTTPAgentIdentityKeepsSignedSourceAndEmptyBearer(t *testing.T) {
 	const inferenceCallID = "b00f9d75-08c8-46cb-b557-b15be124585b"
 	const responsesBody = `{
 	  "model": "gpt-5.4",
@@ -637,6 +637,8 @@ func TestNativeHTTPAgentIdentityParentKeepsNilBearerSource(t *testing.T) {
 			upstream := &nativeHTTPRecordingUpstream{
 				t: t,
 				reply: func(int) *http.Response {
+					parent.Credentials["task_id"] = "task-after-request-signature"
+					selected.Credentials["task_id"] = "task-after-request-signature"
 					return nativeHTTPSSEReply(alphaSearchResponsesSSE("Agent reply"))
 				},
 			}
@@ -674,8 +676,15 @@ func TestNativeHTTPAgentIdentityParentKeepsNilBearerSource(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			require.Nil(t, result.ResultSource)
-			require.Nil(t, source)
+			require.NotNil(t, result.ResultSource)
+			require.Equal(t, OpenAIResultProtectDeviceTarget, result.ResultSource.Protection)
+			require.Nil(t, OpenAIStrictResultSource(result.ResultSource))
+			require.Empty(t, result.ResultSource.SentBearer)
+			require.Equal(t, key.taskID, result.ResultSource.Credential.GetCredential("task_id"))
+			require.Equal(t, "task-after-request-signature", selected.GetCredential("task_id"))
+			if entry.path == "/v1/alpha/search" {
+				require.Equal(t, result.ResultSource, source)
+			}
 			require.Len(t, upstream.requests, 1)
 			sent := upstream.requests[0]
 			require.Nil(t, sent.profile)

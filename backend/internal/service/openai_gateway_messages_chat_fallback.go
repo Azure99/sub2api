@@ -138,10 +138,14 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if err != nil {
 		return nil, err
 	}
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = apiKey
+	}
 	// 发送前记录最终映射模型（端点由 sendCCUpstreamRequest 统一记录），
 	// 失败路径的错误日志才能带上真实的 account-mapped model。
 	SetOpsUpstreamModel(c, upstreamModel)
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
+	resp, responseCtx, err := s.sendCCUpstreamRequest(ctx, source, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -156,11 +160,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 					observer.ObserveOpenAI(respBody, "")
 				}
-				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, nil, account, resp, respBody, rejection, &usage, writeAnthropicError)
+				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, respBody, rejection, &usage, writeAnthropicError)
 				if !usageObserved {
 					return nil, forwardErr
 				}
 				return &OpenAIForwardResult{
+					ResultSource:                  source,
 					RequestID:                     resp.Header.Get("x-request-id"),
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
@@ -178,23 +183,24 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 				}, forwardErr
 			}
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPErrorForSource(responseCtx, source, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
 		// Non-failover error: return Anthropic-formatted error to client via the
 		// shared compat handler (passthrough rules, ops recording, cyber_policy).
-		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
+		return s.handleCompatErrorResponseForSource(responseCtx, source, resp, c, account, writeAnthropicError, billingModel)
 	}
 
 	// 5. Convert response
 	if clientStream {
-		return s.streamChatCompletionsAsAnthropic(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+		return s.streamChatCompletionsAsAnthropic(c, source, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
-	return s.bufferChatCompletionsAsAnthropic(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+	return s.bufferChatCompletionsAsAnthropic(c, source, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 }
 
 func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -212,6 +218,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	usage := buffered.Usage
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -228,7 +235,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 		}
 	}
 	if buffered.RequestRejection != nil {
-		err := s.writeOpenAICompatRequestRejection(c, nil, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &buffered.Usage, writeAnthropicError)
+		err := s.writeOpenAICompatRequestRejection(c, source, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &buffered.Usage, writeAnthropicError)
 		if !buffered.UsageObserved {
 			return nil, err
 		}
@@ -247,6 +254,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 
 func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	c *gin.Context,
+	source *OpenAIResultSource,
 	resp *http.Response,
 	account *Account,
 	originalModel string,
@@ -291,7 +299,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 
 	streamErr := scan.Err
 	if scan.RequestRejection != nil {
-		streamErr = s.writeOpenAICompatRequestRejection(c, nil, account, resp, scan.TerminalPayload, *scan.RequestRejection, &scan.Usage, writeAnthropicError)
+		streamErr = s.writeOpenAICompatRequestRejection(c, source, account, resp, scan.TerminalPayload, *scan.RequestRejection, &scan.Usage, writeAnthropicError)
 		if !scan.UsageObserved {
 			return nil, streamErr
 		}
@@ -303,6 +311,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		// A rejected request or a broken upstream read cannot synthesize a
 		// successful message_stop during conversion finalization.
 		return &OpenAIForwardResult{
+			ResultSource:                  source,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -342,6 +351,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	}
 
 	return &OpenAIForwardResult{
+		ResultSource:                  source,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,

@@ -521,13 +521,13 @@ func (s *RateLimitService) handleUpstreamErrorForSource(ctx context.Context, sou
 		if authAccount.Platform == PlatformOpenAI && !authAccount.IsOpenAIOAuth() {
 			diagnosis := classifyOpenAIOAuth401(responseBody, upstreamMsg, time.Time{})
 			if diagnosis.PermanentReason != "" {
-				s.handleAuthError(ctx, authAccount, diagnosis.PermanentReason)
+				s.setOpenAIResultPenaltyError(ctx, source, authAccount, diagnosis.PermanentReason, "auth_error")
 				return true
 			}
 		}
 		if authAccount.IsOpenAIOAuth() {
-			if source != nil {
-				authAccount = source.Credential
+			if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+				authAccount = strictSource.Credential
 			}
 			return s.handleOpenAIOAuth401(ctx, source, authAccount, responseBody, upstreamMsg)
 		}
@@ -593,7 +593,7 @@ func (s *RateLimitService) handleUpstreamErrorForSource(ctx context.Context, sou
 			if upstreamMsg != "" {
 				msg = "Authentication failed (401): " + upstreamMsg
 			}
-			s.handleAuthError(ctx, authAccount, msg)
+			s.setOpenAIResultPenaltyError(ctx, source, authAccount, msg, "auth_error")
 			shouldDisable = true
 		}
 	case 402:
@@ -1144,7 +1144,7 @@ func (s *RateLimitService) handleOpenAI403ForSource(ctx context.Context, source 
 
 	var count int64
 	var err error
-	if source == nil {
+	if OpenAIStrictResultSource(source) == nil {
 		count, err = s.openAI403CounterCache.IncrementOpenAI403Count(ctx, account.ID, openAI403CounterWindowMinutes)
 	} else if cache, ok := s.openAI403CounterCache.(OpenAIResult403CounterCache); ok {
 		count, err = cache.IncrementOpenAI403CountForScope(ctx, account.ID, OpenAIResultScope(source), openAI403CounterWindowMinutes)
@@ -1164,7 +1164,9 @@ func (s *RateLimitService) handleOpenAI403ForSource(ctx context.Context, source 
 	until := time.Now().Add(time.Duration(openAI403CooldownMinutesDefault) * time.Minute)
 	reason := fmt.Sprintf("OpenAI 403 temporary cooldown (%d/%d): %s", count, openAI403DisableThreshold, msg)
 	if source != nil {
-		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "openai_403_temp", OpenAIResultMatchOwnerFact)
+		if OpenAIStrictResultSource(source) != nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "openai_403_temp", OpenAIResultMatchOwnerFact)
+		}
 		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(ctx, source, until, reason)
 		if err != nil {
 			slog.Warn("openai_403_set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
@@ -1172,6 +1174,9 @@ func (s *RateLimitService) handleOpenAI403ForSource(ctx context.Context, source 
 		}
 		if !write.Matched {
 			return false
+		}
+		if OpenAIStrictResultSource(source) == nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "openai_403_temp", OpenAIResultMatchOwnerFact)
 		}
 	} else {
 		s.notifyAccountSchedulingBlocked(account, until, "openai_403_temp")
@@ -1321,9 +1326,9 @@ func (s *RateLimitService) handle429ForSource(ctx context.Context, source *OpenA
 	// window. Persisting a rate-limit reset on the first 429 would make the next
 	// retry ineligible and silently turn same-account recovery into a switch.
 	if account != nil && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
-		if source != nil {
+		if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
 			checker := mustOpenAIResult429RuntimeChecker(s.runtimeBlocker)
-			if checker.ShouldRetryOpenAIOAuth429ForSource(source, account, headers, responseBody) {
+			if checker.ShouldRetryOpenAIOAuth429ForSource(strictSource, account, headers, responseBody) {
 				return
 			}
 		} else if checker, ok := s.runtimeBlocker.(interface {
@@ -2152,11 +2157,16 @@ func (s *RateLimitService) handle529ForSource(ctx context.Context, source *OpenA
 
 	until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
 	if source != nil {
-		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "529", OpenAIResultMatchOwnerFact)
-		_, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultOverloaded(ctx, source, until)
+		if OpenAIStrictResultSource(source) != nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "529", OpenAIResultMatchOwnerFact)
+		}
+		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultOverloaded(ctx, source, until)
 		if err != nil {
 			slog.Warn("openai_result_overload_set_failed", "account_id", account.ID, "error", err)
 			return
+		}
+		if write.Matched && OpenAIStrictResultSource(source) == nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "529", OpenAIResultMatchOwnerFact)
 		}
 		return
 	}
@@ -3082,11 +3092,24 @@ func (s *RateLimitService) triggerTempUnschedulableForSource(ctx context.Context
 	}
 
 	if source != nil {
-		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "temp_unschedulable", OpenAIResultMatchOwnerFact)
-		_, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(ctx, source, until, reason)
+		if OpenAIStrictResultSource(source) != nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "temp_unschedulable", OpenAIResultMatchOwnerFact)
+		}
+		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(ctx, source, until, reason)
 		if err != nil {
 			slog.Warn("openai_result_temp_unsched_set_failed", "account_id", account.ID, "error", err)
 			return false
+		}
+		if !write.Matched {
+			return false
+		}
+		if OpenAIStrictResultSource(source) == nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "temp_unschedulable", OpenAIResultMatchOwnerFact)
+			if s.tempUnschedCache != nil {
+				if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
+					slog.Warn("temp_unsched_cache_set_failed", "account_id", account.ID, "error", err)
+				}
+			}
 		}
 		return true
 	}
@@ -3151,7 +3174,7 @@ func (s *RateLimitService) handleStreamTimeoutForSource(ctx context.Context, sou
 	// 增加超时计数
 	var count int64 = 1
 	if s.timeoutCounterCache != nil {
-		if source == nil {
+		if OpenAIStrictResultSource(source) == nil {
 			count, err = s.timeoutCounterCache.IncrementTimeoutCount(ctx, account.ID, settings.ThresholdWindowMinutes)
 		} else if cache, ok := s.timeoutCounterCache.(OpenAIResultTimeoutCounterCache); ok {
 			count, err = cache.IncrementTimeoutCountForScope(ctx, account.ID, OpenAIResultScope(source), settings.ThresholdWindowMinutes)
@@ -3206,7 +3229,9 @@ func (s *RateLimitService) triggerStreamTimeoutTempUnschedForSource(ctx context.
 	}
 
 	if source != nil {
-		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "stream_timeout_temp_unschedulable", OpenAIResultMatchOwnerFact)
+		if OpenAIStrictResultSource(source) != nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "stream_timeout_temp_unschedulable", OpenAIResultMatchOwnerFact)
+		}
 		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(ctx, source, until, reason)
 		if err != nil {
 			slog.Warn("stream_timeout_set_temp_unsched_failed", "account_id", account.ID, "error", err)
@@ -3214,6 +3239,9 @@ func (s *RateLimitService) triggerStreamTimeoutTempUnschedForSource(ctx context.
 		}
 		if !write.Matched {
 			return false
+		}
+		if OpenAIStrictResultSource(source) == nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, "stream_timeout_temp_unschedulable", OpenAIResultMatchOwnerFact)
 		}
 	} else {
 		s.notifyAccountSchedulingBlocked(account, until, "stream_timeout_temp_unschedulable")
@@ -3223,7 +3251,7 @@ func (s *RateLimitService) triggerStreamTimeoutTempUnschedForSource(ctx context.
 		}
 	}
 
-	if source == nil && s.tempUnschedCache != nil {
+	if OpenAIStrictResultSource(source) == nil && s.tempUnschedCache != nil {
 		if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
 			slog.Warn("stream_timeout_set_temp_unsched_cache_failed", "account_id", account.ID, "error", err)
 		}

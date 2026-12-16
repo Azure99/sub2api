@@ -406,9 +406,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
-	if source != nil {
-		ctx = withOpenAIAttemptCredentials(ctx, account, source.Credential)
-		c.Set(codexAccountIdentitySourceContextKey, source.Credential)
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		ctx = withOpenAIAttemptCredentials(ctx, account, strictSource.Credential)
+		c.Set(codexAccountIdentitySourceContextKey, strictSource.Credential)
 	}
 	if err := s.validateOpenAIShadowAttemptCredentials(ctx, account); err != nil {
 		return nil, err
@@ -431,6 +431,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
+	source = openAIResultSourceFromAuthenticationRequest(upstreamReq, source)
 
 	if promptCacheKey != "" {
 		apiKeyID := getAPIKeyIDFromContext(c)

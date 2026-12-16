@@ -38,7 +38,9 @@ func (s *RateLimitService) setOpenAIResultPenaltyError(ctx context.Context, sour
 		s.handleAuthError(ctx, account, reason)
 		return true
 	}
-	notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, time.Time{}, runtimeReason, OpenAIResultMatchOwnerFact)
+	if OpenAIStrictResultSource(source) != nil {
+		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, time.Time{}, runtimeReason, OpenAIResultMatchOwnerFact)
+	}
 	write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultError(ctx, source, reason, OpenAIResultMatchOwnerFact)
 	if err != nil {
 		slog.Warn("openai_result_penalty_error_failed", "account_id", account.ID, "error", err)
@@ -47,10 +49,14 @@ func (s *RateLimitService) setOpenAIResultPenaltyError(ctx context.Context, sour
 	if !write.Matched {
 		return false
 	}
+	if OpenAIStrictResultSource(source) == nil {
+		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, time.Time{}, runtimeReason, OpenAIResultMatchOwnerFact)
+	}
 	return true
 }
 
 func (s *RateLimitService) resetOpenAI403CounterForSource(ctx context.Context, accountID int64, source *OpenAIResultSource) {
+	source = OpenAIStrictResultSource(source)
 	if s == nil || s.openAI403CounterCache == nil || accountID <= 0 {
 		return
 	}
@@ -73,6 +79,7 @@ func (s *RateLimitService) resetOpenAI403CounterForSource(ctx context.Context, a
 }
 
 func (s *RateLimitService) resetTimeoutCounterForSource(ctx context.Context, accountID int64, source *OpenAIResultSource) {
+	source = OpenAIStrictResultSource(source)
 	if s.timeoutCounterCache == nil {
 		return
 	}

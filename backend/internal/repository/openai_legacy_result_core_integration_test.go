@@ -163,6 +163,33 @@ func TestOpenAILegacy401UsesActualCredentialTargetAndLockedRefreshState(t *testi
 	}
 }
 
+func TestOpenAILegacyTeamFactKeepsOnlyCurrentWorkspaceTargets(t *testing.T) {
+	for _, mode := range []string{"off", "device"} {
+		for _, workspace := range []string{"owner-workspace", "replacement-workspace"} {
+			t.Run(mode+"/"+workspace, func(t *testing.T) {
+				ctx := context.Background()
+				repository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+				account := createPartialCredentialAccount(t, repository, mode)
+				credentials := copyJSONMap(account.Credentials)
+				credentials["chatgpt_account_id"] = workspace
+				require.NoError(t, repository.UpdateCredentials(ctx, account.ID, credentials))
+				applied, err := repository.SetOpenAITeamLinkedError(ctx, account.ID, "owner-workspace", "workspace fact from legacy response")
+				require.NoError(t, err)
+				require.Equal(t, workspace == "owner-workspace", applied)
+				stored, err := repository.GetByID(ctx, account.ID)
+				require.NoError(t, err)
+				if applied {
+					require.Equal(t, service.StatusError, stored.Status)
+					require.Equal(t, "workspace fact from legacy response", stored.ErrorMessage)
+				} else {
+					require.Equal(t, service.StatusActive, stored.Status)
+					require.Empty(t, stored.ErrorMessage)
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAILegacyAPIKeyPenaltyWritersProtectReauthorizedDevice(t *testing.T) {
 	for _, writer := range []string{"health breaker cooldown", "images balance model limit"} {
 		for _, replaceAuthorization := range []bool{false, true} {

@@ -463,7 +463,7 @@ func openAICodexPlanGatedOAuthAccount() *Account {
 // 请求本身就走 /v1/images/* 时必须保留冷却。
 //
 // OAuth 账号的 /v1/images/* 上游同样是 Codex Responses（openai_images_responses.go
-// → handleOpenAIImagesErrorResponse → handleOpenAIAccountUpstreamError →
+// → handleOpenAIImagesErrorResponseForSource → handleOpenAIAccountUpstreamError →
 // HandleUpstreamModelNotFound），所以这条路径也会命中 plan-gated 分支。账号确实
 // 不具备生图能力时，冷却是唯一的刹车：调度层靠 model_rate_limits 跳过该账号后
 // 快速 503；一旦跳过冷却，每个请求都会完整走一遍号池，对上游形成无上界的 400 放大。

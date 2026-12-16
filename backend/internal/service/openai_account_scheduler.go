@@ -2719,7 +2719,7 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForSource(source
 	}
 	if success {
 		s.clearOpenAIResultRetryWindow(source, accountID)
-		if source == nil {
+		if OpenAIStrictResultSource(source) == nil {
 			s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
 		}
 	}

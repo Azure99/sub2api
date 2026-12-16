@@ -549,7 +549,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						streamStarted = true
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+						h.gatewayService.ReportOpenAIAccountScheduleResultForSource(failoverErr.ResultSource, account, openAIAccountScheduleModel(c, account, reqModel, false, nil), service.OpenAIAccountScheduleFailed, nil, err)
 					}
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)

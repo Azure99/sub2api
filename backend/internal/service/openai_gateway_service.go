@@ -1261,71 +1261,116 @@ func hashSensitiveValueForLog(raw string) string {
 
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
+	credential, err := s.getAccessTokenWithCredential(ctx, account)
+	return credential.Token, credential.Kind, err
+}
+
+// Token can differ from Credential's stored AT on a legacy cache hit.
+// Credential is the raw row used by the getter, not a verified bearer owner.
+// Callers must snapshot it when capturing an upstream result source.
+type openAIRequestCredential struct {
+	Token      string
+	Kind       string
+	Credential *Account
+}
+
+func (s *OpenAIGatewayService) getAccessTokenWithCredential(ctx context.Context, account *Account) (openAIRequestCredential, error) {
 	if account.IsShadow() {
 		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil {
-			return "", "", err
+			return openAIRequestCredential{}, err
 		}
 		account = credAccount
 	}
 	switch account.Type {
 	case AccountTypeOAuth:
 		if account.IsOpenAIAgentIdentity() {
-			return "", OpenAIAuthModeAgentIdentity, nil
+			return openAIRequestCredential{
+				Kind:       OpenAIAuthModeAgentIdentity,
+				Credential: account,
+			}, nil
 		}
 		if account.Platform == PlatformGrok {
 			if s.grokTokenProvider != nil {
 				accessToken, err := s.grokTokenProvider.GetAccessToken(ctx, account)
 				if err != nil {
-					return "", "", err
+					return openAIRequestCredential{}, err
 				}
-				return accessToken, "oauth", nil
+				return openAIRequestCredential{
+					Token:      accessToken,
+					Kind:       "oauth",
+					Credential: account,
+				}, nil
 			}
 			accessToken := account.GetGrokAccessToken()
 			if accessToken == "" {
-				return "", "", errors.New("access_token not found in credentials")
+				return openAIRequestCredential{}, errors.New("access_token not found in credentials")
 			}
-			return accessToken, "oauth", nil
+			return openAIRequestCredential{
+				Token:      accessToken,
+				Kind:       "oauth",
+				Credential: account,
+			}, nil
 		}
 		// 使用 TokenProvider 获取缓存的 token
 		if s.openAITokenProvider != nil {
-			accessToken, err := s.openAITokenProvider.GetAccessToken(ctx, account)
+			accessToken, credentialAccount, err := s.openAITokenProvider.getAccessToken(ctx, account, openAITokenSourceLegacy)
 			if err != nil {
-				return "", "", err
+				return openAIRequestCredential{}, err
 			}
-			return accessToken, "oauth", nil
+			return openAIRequestCredential{
+				Token:      accessToken,
+				Kind:       "oauth",
+				Credential: credentialAccount,
+			}, nil
 		}
 		// 降级：TokenProvider 未配置时直接从账号读取
 		accessToken := account.GetOpenAIAccessToken()
 		if accessToken == "" {
-			return "", "", errors.New("access_token not found in credentials")
+			return openAIRequestCredential{}, errors.New("access_token not found in credentials")
 		}
-		return accessToken, "oauth", nil
+		return openAIRequestCredential{
+			Token:      accessToken,
+			Kind:       "oauth",
+			Credential: account,
+		}, nil
 	case AccountTypeSetupToken:
 		if !account.IsOpenAIOAuthLike() {
-			return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
+			return openAIRequestCredential{}, fmt.Errorf("unsupported account type: %s", account.Type)
 		}
 		// OpenAI setup tokens are inference-only bearer credentials. They use the
 		// Codex OAuth forwarding protocol but have no refresh-token lifecycle.
 		accessToken := account.GetOpenAIAccessToken()
 		if accessToken == "" {
-			return "", "", errors.New("access_token not found in credentials")
+			return openAIRequestCredential{}, errors.New("access_token not found in credentials")
 		}
-		return accessToken, "oauth", nil
+		return openAIRequestCredential{
+			Token:      accessToken,
+			Kind:       "oauth",
+			Credential: account,
+		}, nil
 	case AccountTypeAPIKey:
 		if account.Platform == PlatformGrok {
 			apiKey := strings.TrimSpace(account.GetCredential("api_key"))
 			if apiKey == "" {
-				return "", "", errors.New("api_key not found in credentials")
+				return openAIRequestCredential{}, errors.New("api_key not found in credentials")
 			}
-			return apiKey, "apikey", nil
+			return openAIRequestCredential{
+				Token:      apiKey,
+				Kind:       "apikey",
+				Credential: account,
+			}, nil
 		}
 		apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 		if apiKey == "" {
-			return "", "", errors.New("api_key not found in credentials")
+			return openAIRequestCredential{}, errors.New("api_key not found in credentials")
 		}
-		return apiKey, "apikey", nil
+		return openAIRequestCredential{
+			Token:      apiKey,
+			Kind:       "apikey",
+			Credential: account,
+		}, nil
 	default:
-		return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
+		return openAIRequestCredential{}, fmt.Errorf("unsupported account type: %s", account.Type)
 	}
 }

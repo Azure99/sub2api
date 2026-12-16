@@ -16,12 +16,21 @@ const teamLinkedDeactivatedBody = `{"detail":{"code":"deactivated_workspace","me
 
 type teamLinkedAccountRepoStub struct {
 	mockAccountRepoForGemini
-	teamAccounts []Account
-	listErr      error
-	listCalls    int
-	setErrorIDs  []int64
-	setErrorMsgs map[int64]string
-	failSetError map[int64]error
+	teamAccounts   []Account
+	listErr        error
+	listCalls      int
+	setErrorIDs    []int64
+	setErrorMsgs   map[int64]string
+	failSetError   map[int64]error
+	currentTeamIDs map[int64]string
+}
+
+func (r *teamLinkedAccountRepoStub) SetOpenAITeamLinkedError(ctx context.Context, targetID int64, workspace, reason string) (bool, error) {
+	if currentWorkspace, exists := r.currentTeamIDs[targetID]; exists && currentWorkspace != workspace {
+		return false, nil
+	}
+	err := r.SetError(ctx, targetID, reason)
+	return err == nil, err
 }
 
 // ListByPlatform 镜像真实仓库语义：仅返回该平台的 active 账户。
@@ -112,6 +121,20 @@ func TestTeamLinkedError_FanoutMarksSameTeamAccounts(t *testing.T) {
 	require.Equal(t, int64(2), blocker.accounts[0].ID)
 	require.Equal(t, int64(6), blocker.accounts[1].ID)
 	require.Equal(t, int64(1), blocker.accounts[2].ID)
+}
+
+func TestTeamLinkedError_LegacySourceKeepsWorkspaceFactAndSkipsMovedTarget(t *testing.T) {
+	repository := &teamLinkedAccountRepoStub{
+		teamAccounts:   newTeamLinkedFixture(),
+		currentTeamIDs: map[int64]string{6: "team-B"},
+	}
+	rates, _ := newTeamLinkedTestService(repository)
+	trigger := newTeamLinkedAccount(1, "team-A")
+	source := openAIResultSourceForAttempt(&trigger, &trigger)
+	require.Nil(t, OpenAIStrictResultSource(source))
+	rates.maybeHandleOpenAITeamLinkedErrorForSource(context.Background(), source, &trigger, http.StatusPaymentRequired, []byte(teamLinkedDeactivatedBody))
+	require.Equal(t, []int64{2}, repository.setErrorIDs)
+	require.Contains(t, repository.setErrorMsgs[2], "team-linked error triggered by account #1")
 }
 
 func TestTeamLinkedError_GenericPaymentErrorDoesNotFanout(t *testing.T) {

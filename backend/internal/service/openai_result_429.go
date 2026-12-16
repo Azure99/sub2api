@@ -62,8 +62,14 @@ func (s *RateLimitService) applyOpenAIResult429State(ctx context.Context, source
 
 func (s *RateLimitService) setOpenAI429RateLimited(ctx context.Context, source *OpenAIResultSource, account *Account, until time.Time, reason string) bool {
 	if source != nil {
-		notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, reason, OpenAIResultMatchOwnerFact)
-		return s.applyOpenAIResult429State(ctx, source, OpenAI429State{ResetAt: &until})
+		if OpenAIStrictResultSource(source) != nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, reason, OpenAIResultMatchOwnerFact)
+		}
+		matched := s.applyOpenAIResult429State(ctx, source, OpenAI429State{ResetAt: &until})
+		if matched && OpenAIStrictResultSource(source) == nil {
+			notifyOpenAIResultSchedulingBlocked(s.runtimeBlocker, source, account, until, reason, OpenAIResultMatchOwnerFact)
+		}
+		return matched
 	}
 	s.notifyAccountSchedulingBlocked(account, until, reason)
 	if err := s.accountRepo.SetRateLimited(ctx, account.ID, until); err != nil {

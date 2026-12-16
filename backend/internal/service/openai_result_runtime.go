@@ -134,6 +134,7 @@ func (s *OpenAIGatewayService) blockOpenAIResultScope(account *Account, scope st
 }
 
 func (s *OpenAIGatewayService) BlockOpenAIResultScheduling(source *OpenAIResultSource, account *Account, until time.Time, reason string, policy OpenAIResultMatchPolicy) {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		s.BlockAccountScheduling(account, until, reason)
 		return
@@ -220,6 +221,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIRefreshSchedulingClear(account *Acco
 }
 
 func (s *OpenAIGatewayService) isOpenAIResultRuntimeBlocked(source *OpenAIResultSource, account *Account) bool {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		if s.isOpenAIAccountRuntimeBlocked(account) {
 			return true
@@ -310,6 +312,7 @@ func (s *OpenAIGatewayService) clearOpenAIResultSchedulingBlocksIfUnchanged(acco
 }
 
 func (s *OpenAIGatewayService) clearOpenAIResultRetryWindow(source *OpenAIResultSource, accountID int64) {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
 		return
@@ -350,6 +353,7 @@ func (s *OpenAIGatewayService) readOrStartOpenAIResultRetryWindow(source *OpenAI
 }
 
 func notifyOpenAIResultSchedulingBlocked(blocker AccountRuntimeBlocker, source *OpenAIResultSource, account *Account, until time.Time, reason string, policy OpenAIResultMatchPolicy) {
+	source = OpenAIStrictResultSource(source)
 	if blocker == nil {
 		return
 	}

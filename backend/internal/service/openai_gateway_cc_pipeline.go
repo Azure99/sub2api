@@ -228,6 +228,7 @@ func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey
 // userAgent 为空时保留默认 UA；Grok 的默认 UA 兜底由调用方解析后传入。
 func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	ctx context.Context,
+	source *OpenAIResultSource,
 	c *gin.Context,
 	account *Account,
 	targetURL string,
@@ -236,7 +237,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	bearerToken string,
 	userAgent string,
 	grokCacheIdentity string,
-) (*http.Response, error) {
+) (*http.Response, context.Context, error) {
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
@@ -247,13 +248,13 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// Ollama Cloud 请求期定价预检（raw CC 出站）：未定价模型在任何上游 I/O 之前
 	// 显式 400，且 400 已由 helper 写出。非 failover 错误 ⇒ 不换号、不写账号处置。
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
-		return nil, err
+		return nil, ctx, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
 	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
+		return nil, ctx, fmt.Errorf("build upstream request: %w", err)
 	}
 	// 记录本次实际选择的协议端点，供错误日志和用量日志在没有
 	// OpenAIForwardResult（例如 503/传输失败）时使用。每次发送都覆盖，
@@ -303,9 +304,13 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		return nil, ctx, s.handleOpenAIUpstreamTransportErrorForSource(ctx, source, c, account, err, openAIStandardUpstreamRequest)
 	}
-	return resp, nil
+	responseCtx := ctx
+	if account.IsOpenAI() {
+		responseCtx = withOpenAIResponseHeadersObservedAt(ctx, time.Now())
+	}
+	return resp, responseCtx, nil
 }
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。

@@ -374,14 +374,21 @@ func isAgentIdentityTaskInvalidWSDialError(err *openAIWSDialError) bool {
 }
 
 func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeaders(ctx context.Context, account *Account, token string) (http.Header, error) {
+	headers, _, err := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, account, token)
+	return headers, err
+}
+
+// The returned credential is the raw row used for authentication after task
+// registration and signing. Callers capture it before processing the result.
+func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeadersWithCredential(ctx context.Context, account *Account, token string) (http.Header, *Account, error) {
 	if account == nil {
-		return nil, errors.New("account is nil")
+		return nil, nil, errors.New("account is nil")
 	}
 	credAccount := account
 	if account.IsShadow() {
 		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		credAccount = resolved
 	}
@@ -389,12 +396,12 @@ func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeaders(ctx context.Cont
 	if credAccount != nil && credAccount.IsOpenAIAgentIdentity() {
 		agentHeaders, err := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, credAccount)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return agentHeaders, nil
+		return agentHeaders, credAccount, nil
 	}
 	headers.Set("Authorization", "Bearer "+token)
-	return headers, nil
+	return headers, credAccount, nil
 }
 
 func buildAgentIdentityAuthenticationHeaders(ctx context.Context, repo AccountRepository, wsInvalidator agentIdentityWSConnectionInvalidator, taskMu *sync.Mutex, account *Account) (http.Header, error) {

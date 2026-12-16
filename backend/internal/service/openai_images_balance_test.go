@@ -18,9 +18,32 @@ import (
 
 type openAIImagesBalanceRepo struct {
 	AccountRepository
-	scope  string
-	reason string
-	until  time.Time
+	OpenAIResultRepository
+	scope        string
+	reason       string
+	until        time.Time
+	rejectResult bool
+}
+
+func (r *openAIImagesBalanceRepo) SetOpenAIResultModelRateLimit(ctx context.Context, source *OpenAIResultSource, scope string, resetAt time.Time, reason string) (OpenAIResultWrite, error) {
+	if r.rejectResult {
+		return OpenAIResultWrite{}, nil
+	}
+	err := r.SetModelRateLimit(ctx, source.Selected.ID, scope, resetAt, reason)
+	return OpenAIResultWrite{Matched: err == nil}, err
+}
+
+func TestOpenAIImagesBalanceDoesNotPublishUnmatchedResult(t *testing.T) {
+	account := &Account{
+		ID:       7,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+	}
+	repository := &openAIImagesBalanceRepo{rejectResult: true}
+	gateway := &OpenAIGatewayService{accountRepo: repository}
+	gateway.coolOpenAIImagesInsufficientBalanceForSource(context.Background(), openAIResultSourceForAttempt(account, account), account)
+	require.Empty(t, repository.scope)
+	require.False(t, account.isRateLimitActiveForKey(openAIImageGenerationRateLimitKey))
 }
 
 func (r *openAIImagesBalanceRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, resetAt time.Time, reason ...string) error {
