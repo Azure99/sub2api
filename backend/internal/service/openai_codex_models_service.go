@@ -1632,6 +1632,7 @@ type codexModelsManifestUpstreamError struct {
 	headers        http.Header
 	body           []byte
 	credentialMode codexFingerprintMode
+	resultSource   *OpenAIResultSource
 }
 
 func (e *codexModelsManifestUpstreamError) Error() string { return e.err.Error() }
@@ -1914,10 +1915,11 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestForCredential(ctx context
 		// 清单按请求头分桶缓存并跨用户共享：不携带用户身份。
 		credAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(ctx), headers)
 	} else {
-		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, credAccount, authToken)
+		authHeaders, signedCredential, authErr := s.buildOpenAIAuthenticationHeadersWithCredential(ctx, credAccount, authToken)
 		if authErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication: %v", authErr)
 		}
+		credAccount = signedCredential
 		for key, values := range authHeaders {
 			for _, value := range values {
 				headers.Add(key, value)
@@ -1958,7 +1960,7 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestForCredential(ctx context
 		accountID:           account.ID,
 		credentialAccountID: credAccount.ID,
 		credentialAccount:   credAccount,
-		selectedAccount:     account,
+		selectedAccount:     snapshotOAuthRefreshAccount(account),
 		accountConcurrency:  account.Concurrency,
 		useAPIKeyUpstream:   useAPIKeyUpstream,
 		deviceMode:          account.GetCodexFingerprintMode() == codexFingerprintDevice && !credAccount.IsOpenAIAgentIdentity(),
@@ -1993,13 +1995,15 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestForCredential(ctx context
 				credentialMode: previouslySentMode,
 			}
 		}
-		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(fetchCtx, fetchCredential, "")
+		authHeaders, signedCredential, authErr := s.buildOpenAIAuthenticationHeadersWithCredential(fetchCtx, fetchCredential, "")
 		if authErr != nil {
 			return nil, &codexModelsManifestUpstreamError{
 				err:            infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication after task recovery: %v", authErr),
 				credentialMode: previouslySentMode,
 			}
 		}
+		fetchCredential = signedCredential
+		fetchRequest.credentialAccount = fetchCredential
 		fetchRequest.headers.Del("Authorization")
 		fetchRequest.headers.Del("ChatGPT-Account-ID")
 		for key, values := range authHeaders {
@@ -2047,14 +2051,7 @@ func (s *OpenAIGatewayService) handleCodexModelsManifestAccountAuthError(ctx con
 	if headers == nil {
 		headers = http.Header{}
 	}
-	var source *OpenAIResultSource
-	if account.GetCodexFingerprintMode() == codexFingerprintDevice {
-		source = &OpenAIResultSource{
-			Selected:   snapshotOAuthRefreshAccount(account),
-			Credential: snapshotOAuthRefreshAccount(credAccount),
-		}
-	}
-	s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, upstreamErr.statusCode, headers, upstreamErr.body)
+	s.handleOpenAIAccountUpstreamErrorForSource(ctx, upstreamErr.resultSource, account, upstreamErr.statusCode, headers, upstreamErr.body)
 }
 
 func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, request openAIModelsRequest, fetch func(ctx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error), ifNoneMatch string) (*OpenAIModelsResponse, error) {
@@ -2132,6 +2129,10 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 	if ifNoneMatch = strings.TrimSpace(ifNoneMatch); ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
+	source := openAIResultSourceForAttempt(request.selectedAccount, request.credentialAccount)
+	if source != nil && !request.credentialAccount.IsOpenAIAgentIdentity() {
+		source.SentBearer = strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+	}
 
 	var resp *http.Response
 	if request.useAPIKeyUpstream {
@@ -2185,11 +2186,12 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 			message = resp.Status
 		}
 		return nil, &codexModelsManifestUpstreamError{
-			err:        infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_UPSTREAM_FAILED", "codex models manifest upstream error %d: %s", resp.StatusCode, message),
-			statusCode: resp.StatusCode,
-			headers:    resp.Header.Clone(),
-			body:       body,
-			retryable:  isRetryableCodexModelsManifestStatus(resp.StatusCode, request.useAPIKeyUpstream),
+			err:          infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_UPSTREAM_FAILED", "codex models manifest upstream error %d: %s", resp.StatusCode, message),
+			statusCode:   resp.StatusCode,
+			headers:      resp.Header.Clone(),
+			body:         body,
+			retryable:    isRetryableCodexModelsManifestStatus(resp.StatusCode, request.useAPIKeyUpstream),
+			resultSource: source,
 		}
 	}
 

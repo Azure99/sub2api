@@ -254,3 +254,71 @@ func TestOpenAILegacyModelMetadataResultUsesSentSource(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAILegacyManifest401UsesSentSource(t *testing.T) {
+	for _, targetMode := range []string{"off", "device"} {
+		t.Run(targetMode, func(t *testing.T) {
+			ctx := context.Background()
+			repository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+			account := createPartialCredentialAccount(t, repository, "off")
+			client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+			require.NoError(t, err)
+			previousTransport := client.Transport
+			t.Cleanup(func() { client.Transport = previousTransport })
+			calls := 0
+			client.Transport = req.HttpRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.Method != http.MethodGet || request.Header.Get("Authorization") != "Bearer "+account.GetOpenAIAccessToken() {
+					return nil, fmt.Errorf("unexpected manifest attempt: %s %s", request.Method, request.URL.Path)
+				}
+				if err := putLegacyAuxTargetMode(repository, account, targetMode); err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_revoked","message":"old manifest bearer revoked"}}`)),
+					Request:    request,
+				}, nil
+			})
+			rates := service.NewRateLimitService(repository, nil, &config.Config{}, nil, nil)
+			gateway := service.NewOpenAIGatewayService(
+				repository,
+				nil, // usage logs
+				nil, // usage billing
+				nil, // users
+				nil, // subscriptions
+				nil, // group rates
+				nil, // gateway cache
+				&config.Config{},
+				nil, // scheduler snapshots
+				nil, // concurrency
+				nil, // billing
+				rates,
+				nil, // billing cache
+				nil, // HTTP upstream (legacy fetch uses the existing HTTP client)
+				nil, // deferred work
+				nil, // OpenAI token provider
+				nil, // Grok token provider
+				nil, // pricing resolver
+				nil, // channels
+				nil, // balance notifications
+				nil, // settings
+				nil, // platform quota
+			)
+			_, _, err = gateway.FetchCodexModelsManifestWithCredentialMode(ctx, account, service.CodexCanonicalClientVersion(), "")
+			require.Error(t, err)
+			require.Equal(t, 1, calls)
+			stored, err := repository.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Equal(t, targetMode, stored.Extra["codex_fingerprint_mode"])
+			if targetMode == "device" {
+				require.Equal(t, service.StatusActive, stored.Status)
+				require.Empty(t, stored.ErrorMessage)
+			} else {
+				require.Equal(t, service.StatusError, stored.Status)
+				require.Contains(t, stored.ErrorMessage, "Token revoked")
+			}
+		})
+	}
+}

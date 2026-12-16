@@ -3363,6 +3363,7 @@ func TestFetchCodexModelsManifestAPIKeyRejectsBaseURLFragment(t *testing.T) {
 // manifest upstream errors (#4544).
 type codexModelsAccountStateRepo struct {
 	AccountRepository
+	OpenAIResultRepository
 	mu                  sync.Mutex
 	setErrorCalls       int
 	lastErrorMsg        string
@@ -3384,6 +3385,15 @@ func (r *codexModelsAccountStateRepo) SetTempUnschedulable(_ context.Context, _ 
 	r.setTempUnschedCalls++
 	r.lastTempReason = reason
 	return nil
+}
+
+func (r *codexModelsAccountStateRepo) SetOpenAIResult401(ctx context.Context, source *OpenAIResultSource, diagnosis OpenAI401Diagnosis) (OpenAI401Effect, error) {
+	effect := diagnosis.Resolve(source.Credential)
+	effect.Matched = true
+	if effect.Permanent {
+		return effect, r.SetError(ctx, source.Selected.ID, effect.Reason)
+	}
+	return effect, r.SetTempUnschedulable(ctx, source.Selected.ID, effect.Until, effect.Reason)
 }
 
 func newCodexModels401TestService(repo AccountRepository) *OpenAIGatewayService {
