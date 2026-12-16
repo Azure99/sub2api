@@ -12,13 +12,36 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// OpenAIResultSource binds a selected local row to the credentials actually
-// returned by the token provider for an upstream attempt.
+// OpenAIResultSource binds a selected local row to the credential row used by
+// an upstream attempt. Protection controls result writes, not outbound policy.
 type OpenAIResultSource struct {
 	Selected                  *Account
 	Credential                *Account
 	RequireCurrentAccessToken bool
+	Protection                OpenAIResultProtection
+	SentBearer                string
 }
+
+type OpenAIResultProtection uint8
+
+const (
+	OpenAIResultProtectSource OpenAIResultProtection = iota
+	OpenAIResultProtectDeviceTarget
+)
+
+func OpenAIStrictResultSource(source *OpenAIResultSource) *OpenAIResultSource {
+	if source == nil || source.Protection == OpenAIResultProtectDeviceTarget {
+		return nil
+	}
+	return source
+}
+
+type OpenAIResultTarget uint8
+
+const (
+	OpenAIResultSelectedTarget OpenAIResultTarget = iota
+	OpenAIResultCredentialTarget
+)
 
 type OpenAIResultWrite struct {
 	Matched bool
@@ -145,6 +168,56 @@ func MatchOpenAIResultSource(expected *OpenAIResultSource, selected, credential 
 		return false
 	}
 	return sameOpenAIRefreshOwnerAndProxy(expected.Credential, credential)
+}
+
+// Legacy results retain ID-based effects while their actual write target is
+// legacy. Ordinary device targets retain the source that produced the result.
+func MatchOpenAIResultWrite(expected *OpenAIResultSource, selected, credential *Account, target OpenAIResultTarget, policy OpenAIResultMatchPolicy) bool {
+	if expected.Protection != OpenAIResultProtectDeviceTarget {
+		if selected == nil || credential == nil {
+			return false
+		}
+		return MatchOpenAIResultSource(expected, selected, credential, policy)
+	}
+	if target == OpenAIResultSelectedTarget {
+		if selected == nil {
+			return false
+		}
+		if !selected.IsOpenAIOAuth() || selected.GetCodexFingerprintMode() != codexFingerprintDevice {
+			return true
+		}
+		if selected.IsShadow() && !reflect.DeepEqual(selected.ParentAccountID, expected.Selected.ParentAccountID) {
+			return false
+		}
+		if credential == nil {
+			return false
+		}
+		if credential.IsOpenAIAgentIdentity() {
+			return true
+		}
+		if expected.SentBearer == "" || expected.SentBearer != expected.Credential.GetOpenAIAccessToken() {
+			return false
+		}
+		return MatchOpenAIResultSource(expected, selected, credential, policy)
+	}
+	if target != OpenAIResultCredentialTarget {
+		panic("unknown OpenAI result write target")
+	}
+	if credential == nil {
+		return false
+	}
+	if !credential.IsOpenAIOAuth() || credential.GetCodexFingerprintMode() != codexFingerprintDevice {
+		return true
+	}
+	if credential.IsOpenAIAgentIdentity() {
+		return true
+	}
+	if expected.SentBearer == "" || expected.SentBearer != expected.Credential.GetOpenAIAccessToken() {
+		return false
+	}
+	credentialSource := *expected
+	credentialSource.Selected = expected.Credential
+	return MatchOpenAIResultSource(&credentialSource, credential, credential, policy)
 }
 
 // Legacy accounts may persist only the organization ID used by quota calls.
@@ -333,4 +406,26 @@ func (s *RateLimitService) handleOpenAIOAuth401(ctx context.Context, source *Ope
 		}
 	}
 	return true
+}
+
+func (s *RateLimitService) invalidateOpenAIResultToken(ctx context.Context, source *OpenAIResultSource) error {
+	if strictSource := OpenAIStrictResultSource(source); strictSource != nil {
+		invalidator, ok := s.tokenCacheInvalidator.(interface {
+			InvalidateOpenAITokenIfCurrent(context.Context, *Account) error
+		})
+		if !ok {
+			return fmt.Errorf("OpenAI result token invalidator requires compare-and-delete support")
+		}
+		return invalidator.InvalidateOpenAITokenIfCurrent(ctx, strictSource.Credential)
+	}
+	if source.SentBearer == "" {
+		return nil
+	}
+	invalidator, ok := s.tokenCacheInvalidator.(interface {
+		InvalidateOpenAISentBearer(context.Context, *Account, string) error
+	})
+	if !ok {
+		return fmt.Errorf("OpenAI legacy result token invalidator requires sent-bearer compare-and-delete support")
+	}
+	return invalidator.InvalidateOpenAISentBearer(ctx, source.Credential, source.SentBearer)
 }

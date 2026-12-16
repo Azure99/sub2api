@@ -7,7 +7,7 @@ import (
 )
 
 func (r *accountRepository) RecoverOpenAIResultState(ctx context.Context, source *service.OpenAIResultSource) (result service.OpenAIResultRecovery, err error) {
-	tx, locked, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchAccessToken)
+	tx, locked, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchAccessToken)
 	if err != nil {
 		return result, err
 	}

@@ -16,6 +16,45 @@ type geminiTokenCacheStub struct {
 	deleteErr   error
 }
 
+type sentBearerTokenCache struct {
+	*openAITokenCacheStub
+}
+
+func (cache *sentBearerTokenCache) DeleteAccessTokenIfEqual(_ context.Context, key, token string) error {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.tokens[key] == token {
+		delete(cache.tokens, key)
+	}
+	return nil
+}
+
+func TestInvalidateOpenAISentBearerUsesActualTokenWithoutChangingRawCredentials(t *testing.T) {
+	account := &Account{
+		ID:          10,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "raw-account-token"},
+	}
+	for _, cachedToken := range []string{"actual-sent-token", "new-authorization-token"} {
+		t.Run(cachedToken, func(t *testing.T) {
+			cache := &sentBearerTokenCache{openAITokenCacheStub: newOpenAITokenCacheStub()}
+			key := OpenAITokenCacheKey(account)
+			require.NoError(t, cache.SetAccessToken(context.Background(), key, cachedToken, time.Hour))
+			invalidator := NewCompositeTokenCacheInvalidator(cache)
+			require.NoError(t, invalidator.InvalidateOpenAISentBearer(context.Background(), account, "actual-sent-token"))
+			stored, err := cache.GetAccessToken(context.Background(), key)
+			require.NoError(t, err)
+			if cachedToken == "actual-sent-token" {
+				require.Empty(t, stored)
+			} else {
+				require.Equal(t, cachedToken, stored)
+			}
+			require.Equal(t, "raw-account-token", account.GetOpenAIAccessToken())
+		})
+	}
+}
+
 func (s *geminiTokenCacheStub) GetAccessToken(ctx context.Context, cacheKey string) (string, error) {
 	return "", nil
 }

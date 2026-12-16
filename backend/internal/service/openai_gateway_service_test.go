@@ -45,6 +45,7 @@ func (r *tempUnschedulableOpenAIAccountRepo) SetModelRateLimit(_ context.Context
 
 type snapshotUpdateAccountRepo struct {
 	stubOpenAIAccountRepo
+	OpenAIResultRepository
 	updateExtraCalls chan map[string]any
 }
 
@@ -57,6 +58,11 @@ func (r *snapshotUpdateAccountRepo) UpdateExtra(ctx context.Context, id int64, u
 		r.updateExtraCalls <- copied
 	}
 	return nil
+}
+
+func (r *snapshotUpdateAccountRepo) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	err := r.UpdateExtra(ctx, source.Selected.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 func (r stubOpenAIAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {

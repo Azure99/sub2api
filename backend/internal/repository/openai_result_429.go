@@ -15,7 +15,7 @@ func (r *accountRepository) ApplyOpenAIResult429State(ctx context.Context, sourc
 	if state.ResetAt == nil && !state.ClearError && state.WindowStart == nil && state.WindowEnd == nil {
 		return result, false, nil
 	}
-	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, false, err
 	}
@@ -24,7 +24,7 @@ func (r *accountRepository) ApplyOpenAIResult429State(ctx context.Context, sourc
 		return result, false, nil
 	}
 	clearError := state.ClearError && current.Selected.Status == service.StatusError &&
-		service.MatchOpenAIResultSource(source, current.Selected, current.Credential, service.OpenAIResultMatchAccessToken)
+		service.MatchOpenAIResultWrite(source, current.Selected, current.Credential, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchAccessToken)
 	update, err := tx.ExecContext(ctx, `UPDATE accounts SET
  status=CASE WHEN $5 AND status='error' THEN 'active' ELSE status END,
  error_message=CASE WHEN $5 AND status='error' THEN '' ELSE error_message END,
@@ -59,7 +59,7 @@ func (r *accountRepository) ApplyOpenAIResult429State(ctx context.Context, sourc
 }
 
 func (r *accountRepository) setOpenAIResult429PlanType(ctx context.Context, source *service.OpenAIResultSource, plan string) (result service.OpenAIResultWrite, err error) {
-	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, err
 	}

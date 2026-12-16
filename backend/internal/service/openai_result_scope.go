@@ -10,6 +10,7 @@ import (
 // OpenAIResultScope binds cached effects to the same route and owner policy as SQL writes.
 // A nil source retains the existing account-ID-only cache key.
 func OpenAIResultScope(source *OpenAIResultSource) string {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		return ""
 	}
@@ -21,15 +22,14 @@ func OpenAIResultScope(source *OpenAIResultSource) string {
 
 // OpenAIResultCredentialScope binds authentication effects to the actual sent AT.
 func OpenAIResultCredentialScope(source *OpenAIResultSource) string {
+	source = OpenAIStrictResultSource(source)
 	if source == nil {
 		return ""
 	}
 	credential := source.Credential
-	target := &OpenAIResultSource{
-		Selected:   credential,
-		Credential: credential,
-	}
-	return openAIResultAccessTokenScope(target)
+	target := *source
+	target.Selected = credential
+	return openAIResultAccessTokenScope(&target)
 }
 
 // Unlike the 401 credential scope, this retains the selected row as the target.

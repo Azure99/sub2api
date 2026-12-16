@@ -8,7 +8,7 @@ import (
 )
 
 func (r *accountRepository) MergeOpenAIResultPATMetadata(ctx context.Context, source *service.OpenAIResultSource, updates map[string]any) (result service.OpenAIResultWrite, err error) {
-	tx, locked, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchAccessToken)
+	tx, locked, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultCredentialTarget, service.OpenAIResultMatchAccessToken)
 	if err != nil {
 		return result, err
 	}

@@ -122,11 +122,15 @@ func CheckTokenVersion(ctx context.Context, account *Account, repo AccountReposi
 }
 
 func (c *CompositeTokenCacheInvalidator) InvalidateOpenAITokenIfCurrent(ctx context.Context, account *Account) error {
+	return c.InvalidateOpenAISentBearer(ctx, account, account.GetOpenAIAccessToken())
+}
+
+func (c *CompositeTokenCacheInvalidator) InvalidateOpenAISentBearer(ctx context.Context, account *Account, sentBearer string) error {
 	cache, ok := c.cache.(interface {
 		DeleteAccessTokenIfEqual(context.Context, string, string) error
 	})
 	if !ok {
 		return fmt.Errorf("OpenAI result token cleanup requires compare-and-delete cache support")
 	}
-	return cache.DeleteAccessTokenIfEqual(ctx, OpenAITokenCacheKey(account), account.GetOpenAIAccessToken())
+	return cache.DeleteAccessTokenIfEqual(ctx, OpenAITokenCacheKey(account), sentBearer)
 }

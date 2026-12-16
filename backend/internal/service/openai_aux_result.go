@@ -24,6 +24,23 @@ func openAIAuxResultSource(selected, credential *Account) *OpenAIResultSource {
 	}
 }
 
+func openAIResultSourceForAttempt(selected, credential *Account) *OpenAIResultSource {
+	if source := openAIAuxResultSource(selected, credential); source != nil {
+		return source
+	}
+	if selected == nil || credential == nil {
+		return nil
+	}
+	if selected.Platform != PlatformOpenAI {
+		return nil
+	}
+	return &OpenAIResultSource{
+		Selected:   snapshotOAuthRefreshAccount(selected),
+		Credential: snapshotOAuthRefreshAccount(credential),
+		Protection: OpenAIResultProtectDeviceTarget,
+	}
+}
+
 func updateOpenAIAuxResultExtra(ctx context.Context, repo AccountRepository, source *OpenAIResultSource, accountID int64, updates map[string]any) (bool, error) {
 	if source == nil {
 		err := repo.UpdateExtra(ctx, accountID, updates)

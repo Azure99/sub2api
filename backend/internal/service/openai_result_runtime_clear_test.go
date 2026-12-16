@@ -10,6 +10,90 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIResultSchedulingClearWithoutStateDoesNotCreateEntries(t *testing.T) {
+	gateway := &OpenAIGatewayService{}
+	account := &Account{
+		ID:       1,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+	}
+	source := &OpenAIResultSource{
+		Selected:   account,
+		Credential: account,
+		Protection: OpenAIResultProtectDeviceTarget,
+	}
+	require.Nil(t, gateway.PrepareOpenAIResultSchedulingClear(source))
+	_, exists := gateway.openaiResultRuntime.Load(account.ID)
+	require.False(t, exists)
+	_, hasLock := gateway.openaiAccountRuntimeBlockLocks.Load(account.ID)
+	require.False(t, hasLock)
+}
+
+func TestOpenAIResultSchedulingClearObservesLegacyRetryWithoutBlock(t *testing.T) {
+	gateway := &OpenAIGatewayService{}
+	account := &Account{
+		ID:       1,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+	}
+	source := openAIResultSourceForAttempt(account, account)
+	require.True(t, gateway.openAIOAuth429RetryWindowActiveForSource(nil, account))
+	_, hasBlock := gateway.openaiAccountRuntimeBlockUntil.Load(account.ID)
+	require.False(t, hasBlock)
+	_, hasLock := gateway.openaiAccountRuntimeBlockLocks.Load(account.ID)
+	require.False(t, hasLock)
+	require.False(t, gateway.openAIOAuth429RetryDeadlineForSource(nil, account).IsZero())
+
+	clearObserved := gateway.PrepareOpenAIResultSchedulingClear(source)
+	require.NotNil(t, clearObserved)
+	clearObserved()
+
+	require.True(t, gateway.openAIOAuth429RetryDeadlineForSource(nil, account).IsZero())
+	_, hasEntries := gateway.openaiResultRuntime.Load(account.ID)
+	require.False(t, hasEntries)
+}
+
+func TestOpenAILegacySchedulingClearRequiresActualBearerForParentAuthScope(t *testing.T) {
+	for _, sentBearer := range []string{"", "different-cache-bearer", "parent-access"} {
+		t.Run(sentBearer, func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			parent := openAITokenSourceAccount()
+			parent.Extra[codexFingerprintModeExtraKey] = "off"
+			parent.Credentials["access_token"] = "parent-access"
+			strictCredentialSource := &OpenAIResultSource{Selected: parent, Credential: parent}
+			gateway.BlockOpenAIResultScheduling(strictCredentialSource, parent, time.Now().Add(time.Hour), "oauth_401", OpenAIResultMatchAccessToken)
+			require.False(t, gateway.ShouldRetryOpenAIOAuth429(parent, nil, nil))
+			successSource := openAIResultSourceForAttempt(parent, parent)
+			successSource.SentBearer = sentBearer
+			clearObserved := gateway.PrepareOpenAIResultSchedulingClear(successSource)
+			if sentBearer != "parent-access" {
+				require.Nil(t, clearObserved)
+				require.False(t, gateway.ShouldRetryOpenAIOAuth429(parent, nil, nil))
+				return
+			}
+			require.NotNil(t, clearObserved)
+			clearObserved()
+			require.True(t, gateway.ShouldRetryOpenAIOAuth429(parent, nil, nil))
+		})
+	}
+}
+
+func TestOpenAILegacySchedulingClearPreservesLaterParentAuthBlock(t *testing.T) {
+	gateway := &OpenAIGatewayService{}
+	parent := openAITokenSourceAccount()
+	parent.Extra[codexFingerprintModeExtraKey] = "off"
+	strictCredentialSource := &OpenAIResultSource{Selected: parent, Credential: parent}
+	until := time.Now().Add(time.Hour)
+	gateway.BlockOpenAIResultScheduling(strictCredentialSource, parent, until, "oauth_401", OpenAIResultMatchAccessToken)
+	successSource := openAIResultSourceForAttempt(parent, parent)
+	successSource.SentBearer = parent.GetOpenAIAccessToken()
+	clearObserved := gateway.PrepareOpenAIResultSchedulingClear(successSource)
+	require.NotNil(t, clearObserved)
+	gateway.BlockOpenAIResultScheduling(strictCredentialSource, parent, until, "oauth_401", OpenAIResultMatchAccessToken)
+	clearObserved()
+	require.False(t, gateway.ShouldRetryOpenAIOAuth429(parent, nil, nil))
+}
+
 func TestOpenAIObservedRuntimeClearPreservesIndependentUpdates(t *testing.T) {
 	clearers := []struct {
 		name    string

@@ -16,7 +16,7 @@ import (
 
 var _ service.OpenAIResultRepository = (*accountRepository)(nil)
 
-func (r *accountRepository) beginOpenAIResultWrite(ctx context.Context, source *service.OpenAIResultSource, policy service.OpenAIResultMatchPolicy) (*dbent.Tx, *service.OpenAIResultSource, bool, error) {
+func (r *accountRepository) beginOpenAIResultWrite(ctx context.Context, source *service.OpenAIResultSource, target service.OpenAIResultTarget, policy service.OpenAIResultMatchPolicy) (*dbent.Tx, *service.OpenAIResultSource, bool, error) {
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return nil, nil, false, err
@@ -38,15 +38,11 @@ func (r *accountRepository) beginOpenAIResultWrite(ctx context.Context, source *
 			credential = snapshot
 		}
 	}
-	if selected == nil || credential == nil {
-		return tx, nil, false, nil
-	}
-
 	current := &service.OpenAIResultSource{
 		Selected:   selected,
 		Credential: credential,
 	}
-	return tx, current, service.MatchOpenAIResultSource(source, selected, credential, policy), nil
+	return tx, current, service.MatchOpenAIResultWrite(source, selected, credential, target, policy), nil
 }
 
 func (r *accountRepository) commitOpenAIResultWrite(ctx context.Context, tx *dbent.Tx, id int64, changed bool) (service.OpenAIResultWrite, error) {
@@ -79,7 +75,7 @@ func rollbackOpenAIResultWrite(tx *dbent.Tx, resultErr *error) {
 }
 
 func (r *accountRepository) SetOpenAIResultError(ctx context.Context, source *service.OpenAIResultSource, reason string, policy service.OpenAIResultMatchPolicy) (result service.OpenAIResultWrite, err error) {
-	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, policy)
+	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, policy)
 	if err != nil {
 		return result, err
 	}
@@ -99,7 +95,7 @@ func (r *accountRepository) SetOpenAIResultError(ctx context.Context, source *se
 }
 
 func (r *accountRepository) SetOpenAIResultPenaltyCooldown(ctx context.Context, source *service.OpenAIResultSource, until time.Time, reason string) (result service.OpenAIResultWrite, err error) {
-	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, err
 	}
@@ -128,7 +124,7 @@ func (r *accountRepository) UpdateOpenAIResultUsage(ctx context.Context, source 
 	if len(updates) == 0 {
 		return result, nil
 	}
-	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, err
 	}
@@ -151,7 +147,7 @@ func (r *accountRepository) UpdateOpenAIResultUsage(ctx context.Context, source 
 }
 
 func (r *accountRepository) SetOpenAIResult401(ctx context.Context, source *service.OpenAIResultSource, diagnosis service.OpenAI401Diagnosis) (effect service.OpenAI401Effect, err error) {
-	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchAccessToken)
+	tx, current, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultCredentialTarget, service.OpenAIResultMatchAccessToken)
 	if err != nil {
 		return effect, err
 	}
@@ -183,7 +179,7 @@ func (r *accountRepository) SetOpenAIResult401(ctx context.Context, source *serv
 }
 
 func (r *accountRepository) SetOpenAIResultOverloaded(ctx context.Context, source *service.OpenAIResultSource, until time.Time) (result service.OpenAIResultWrite, err error) {
-	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, err
 	}
@@ -206,7 +202,7 @@ func (r *accountRepository) SetOpenAIResultModelRateLimit(ctx context.Context, s
 	if scope == "" {
 		return result, nil
 	}
-	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultMatchOwnerFact)
+	tx, _, matched, err := r.beginOpenAIResultWrite(ctx, source, service.OpenAIResultSelectedTarget, service.OpenAIResultMatchOwnerFact)
 	if err != nil {
 		return result, err
 	}

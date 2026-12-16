@@ -63,6 +63,7 @@ func newTestContext() (*gin.Context, *httptest.ResponseRecorder) {
 
 type openAIAccountTestRepo struct {
 	mockAccountRepoForGemini
+	OpenAIResultRepository
 	updatedExtra       map[string]any
 	bulkUpdatedIDs     []int64
 	bulkUpdatedPayload AccountBulkUpdate
@@ -99,6 +100,38 @@ func (r *openAIAccountTestRepo) SetError(_ context.Context, id int64, errorMsg s
 	r.setErrorID = id
 	r.setErrorMsg = errorMsg
 	return nil
+}
+
+func (r *openAIAccountTestRepo) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	err := r.UpdateExtra(ctx, source.Selected.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
+}
+
+func (r *openAIAccountTestRepo) SetOpenAIResultError(ctx context.Context, source *OpenAIResultSource, reason string, _ OpenAIResultMatchPolicy) (OpenAIResultWrite, error) {
+	err := r.SetError(ctx, source.Selected.ID, reason)
+	return OpenAIResultWrite{Matched: err == nil}, err
+}
+
+func (r *openAIAccountTestRepo) ApplyOpenAIResult429State(ctx context.Context, source *OpenAIResultSource, state OpenAI429State) (OpenAIResultWrite, bool, error) {
+	accountID := source.Selected.ID
+	if state.PlanType != "" {
+		_, err := r.BulkUpdate(ctx, []int64{accountID}, AccountBulkUpdate{
+			Credentials: map[string]any{"plan_type": state.PlanType},
+		})
+		return OpenAIResultWrite{Matched: err == nil}, false, err
+	}
+	if state.ResetAt == nil {
+		return OpenAIResultWrite{}, false, nil
+	}
+	if err := r.SetRateLimited(ctx, accountID, *state.ResetAt); err != nil {
+		return OpenAIResultWrite{}, false, err
+	}
+	if state.ClearError {
+		if err := r.ClearError(ctx, accountID); err != nil {
+			return OpenAIResultWrite{}, false, err
+		}
+	}
+	return OpenAIResultWrite{Matched: true}, state.ClearError, nil
 }
 
 func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.T) {
