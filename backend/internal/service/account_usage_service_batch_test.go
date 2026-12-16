@@ -130,6 +130,7 @@ func (r *usageBatchLogRepoStub) GetDailyStatsAggregated(context.Context, int64, 
 
 func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 	t.Parallel()
+	const missingAccountID int64 = 7004
 
 	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 
@@ -172,7 +173,7 @@ func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 		cache:        NewUsageCache(),
 	}
 
-	usageByAccount, errorsByAccount, err := svc.GetUsageBatch(context.Background(), []int64{7001, 7002, 7003, 7002}, false)
+	usageByAccount, errorsByAccount, err := svc.GetUsageBatch(context.Background(), []int64{7001, 7002, 7003, missingAccountID, 7002}, false)
 	if err != nil {
 		t.Fatalf("GetUsageBatch() error = %v", err)
 	}
@@ -187,6 +188,9 @@ func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 
 	if !strings.Contains(strings.ToLower(errorsByAccount[7003]), "does not support usage query") {
 		t.Fatalf("expected API key account error to be preserved, got %q", errorsByAccount[7003])
+	}
+	if errorsByAccount[missingAccountID] != ErrAccountNotFound.Error() {
+		t.Fatalf("expected missing account error to be preserved, got %q", errorsByAccount[missingAccountID])
 	}
 }
 
