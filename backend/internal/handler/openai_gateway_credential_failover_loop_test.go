@@ -37,6 +37,7 @@ type grokCredentialHandlerRepo struct {
 	setErrorErr    error
 	setTempErr     error
 	missingOnGet   map[int64]bool
+	missingReadIDs []int64
 }
 
 func (r *grokCredentialHandlerRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
@@ -64,6 +65,7 @@ func (r *grokCredentialHandlerRepo) GetByID(_ context.Context, id int64) (*servi
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.missingOnGet[id] {
+		r.missingReadIDs = append(r.missingReadIDs, id)
 		return nil, nil
 	}
 	for _, account := range r.accounts {

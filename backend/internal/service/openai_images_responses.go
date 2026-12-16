@@ -1033,6 +1033,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponseForSource(
 	}
 	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, body, modelForCooldown)
 	failoverErr := s.newOpenAIAccountFailoverErrorForSource(
+		ctx,
 		source,
 		account,
 		resp.StatusCode,
@@ -2009,6 +2010,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 			})
 			shouldDisable := s.handleFailoverSideEffectsForSource(responseCtx, source, resp, account, respBody, upstreamModel)
 			return nil, s.newOpenAIAccountFailoverErrorForSource(
+				upstreamCtx,
 				source,
 				account,
 				resp.StatusCode,
@@ -2238,6 +2240,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseErrorForSource(
 		responseBody := []byte(fmt.Sprintf(`{"error":{"type":"upstream_error","code":%q,"message":%q}}`, code, message))
 		shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, statusCode, headers, responseBody, requestedModel)
 		return s.newOpenAIAccountFailoverErrorForSource(
+			ctx,
 			source,
 			account,
 			statusCode,
@@ -2302,6 +2305,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseErrorForSource(
 			return err
 		}
 		return s.newOpenAIAccountFailoverErrorForSource(
+			ctx,
 			source,
 			account,
 			upstreamErr.StatusCode,
@@ -2318,6 +2322,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseErrorForSource(
 	}
 	shouldDisable := s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, upstreamErr.StatusCode, headers, responseBody, requestedModel)
 	return s.newOpenAIAccountFailoverErrorForSource(
+		ctx,
 		source,
 		account,
 		upstreamErr.StatusCode,

@@ -33,6 +33,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, account); err != nil {
+		return nil, err
+	}
 	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
 	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
 	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
@@ -784,6 +787,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseForSource
 
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		if openAIHTTPRecoveryEnabled(ctx, source, account) {
+			payload = restoreCodexToolNamesFromContext(c, []byte(openAICompatPayloadWithEventType(string(buffered.TerminalPayload), buffered.TerminalEventType)))
+		}
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				ResultSource:   source,
@@ -802,7 +808,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseForSource
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		if openAIStreamFailedEventShouldFailover(payload, message) {
+		if s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, "response.failed", resp.Header, payload, message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payload, message, upstreamModel, resp.Header)
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
@@ -1404,10 +1410,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 				// Once Anthropic output has started, switching accounts would splice
 				// two model streams together. Surface a proper Anthropic error event
 				// instead of returning a failover error that the handler cannot retry.
-				shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
+				terminalType := "response.failed"
 				if isBareErrorEvent {
-					shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
+					terminalType = "error"
 				}
+				shouldFailover := s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, terminalType, resp.Header, payloadBytes, message)
 				if !clientOutputStarted && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payloadBytes, message, upstreamModel, resp.Header)
 					return true

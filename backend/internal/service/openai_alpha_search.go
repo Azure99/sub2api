@@ -34,6 +34,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if s == nil || c == nil || account == nil {
 		return nil, source, fmt.Errorf("service, context, and account are required")
 	}
+	if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, account); err != nil {
+		return nil, source, err
+	}
 	identitySource, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
 	if err != nil {
 		return nil, source, err
@@ -134,7 +137,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 			}
 		}
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody)
+		shouldFailover := s.shouldFailoverOpenAIUpstreamResponseForSource(ctx, source, account, resp.StatusCode, resp.Header, upstreamMessage, respBody)
 		if isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
 			shouldFailover = true
 		}
@@ -150,8 +153,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 				shouldDisable = s.handleFailoverSideEffectsForSource(responseCtx, source, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
+			if openAIHTTPRecoveryEnabled(ctx, source, account) || account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
 				return nil, source, s.newOpenAIAccountFailoverErrorForSource(
+					ctx,
 					source,
 					account,
 					resp.StatusCode,
@@ -167,9 +171,11 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 			}
 			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMessage, respBody) {
 				failoverErr := newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
+				failoverErr.ResultSource = source
 				return nil, source, failoverErr
 			}
 			return nil, source, &UpstreamFailoverError{
+				ResultSource:           source,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: retryableOnSameAccount,
@@ -184,6 +190,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if account.Type == AccountTypeAPIKey && resp.StatusCode == http.StatusBadRequest &&
 		!isOpenAIContextWindowError(sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))), respBody) {
 		return nil, source, &UpstreamFailoverError{
+			ResultSource:    source,
 			StatusCode:      resp.StatusCode,
 			ResponseBody:    respBody,
 			ResponseHeaders: resp.Header,
@@ -284,7 +291,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 			}
 		}
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) {
+		if s.shouldFailoverOpenAIUpstreamResponseForSource(ctx, source, account, resp.StatusCode, resp.Header, upstreamMessage, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			// 仍按 alpha/search 工具请求处理：PAT 的工具链路失败不能直接永久置错。
 			shouldDisable := false
@@ -292,8 +299,9 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 				shouldDisable = s.handleFailoverSideEffectsForSource(responseCtx, source, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
+			if openAIHTTPRecoveryEnabled(ctx, source, account) || account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
 				return nil, s.newOpenAIAccountFailoverErrorForSource(
+					ctx,
 					source,
 					account,
 					resp.StatusCode,
@@ -309,9 +317,11 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 			}
 			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMessage, respBody) {
 				failoverErr := newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
+				failoverErr.ResultSource = source
 				return nil, failoverErr
 			}
 			return nil, &UpstreamFailoverError{
+				ResultSource:           source,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: retryableOnSameAccount,
@@ -346,6 +356,35 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 				s.WriteAlphaSearchResponse(c, rejection.StatusCode, headers, clientBody)
 				return nil, nil
 			}
+		}
+		if openAIHTTPRecoveryEnabled(ctx, source, account) && terminal != nil {
+			message := extractOpenAISSEErrorMessage(terminal.payload)
+			status := openAIStreamFailedEventSemanticStatus(terminal.payload, message)
+			model := openAIAlphaSearchSchedulingModel(account, requestedModel)
+			classificationHeaders := resp.Header
+			if status == http.StatusTooManyRequests {
+				classificationHeaders = openAIWSSemantic429Headers(account, model, resp.Header)
+			}
+			if !deviceHTTPCapacity(status, classificationHeaders, terminal.payload, message) {
+				return nil, err
+			}
+			shouldDisable := false
+			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(status, message, terminal.payload) {
+				shouldDisable = s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, status, classificationHeaders, terminal.payload, model)
+			}
+			return nil, s.newOpenAIAccountFailoverErrorForSource(
+				ctx,
+				source,
+				account,
+				status,
+				terminal.payload,
+				message,
+				openAIAccountFailoverOptions{
+					ResponseHeaders:       resp.Header,
+					ClassificationHeaders: classificationHeaders,
+					AccountDisabled:       shouldDisable,
+				},
+			)
 		}
 		return nil, err
 	}

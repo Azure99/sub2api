@@ -1202,6 +1202,13 @@ func validateOpenAIResponsesImageModel(reqBody map[string]any, model string) err
 	return fmt.Errorf("/v1/responses image_generation requests require a Responses-capable text model; image-only model %q is not allowed", model)
 }
 
+func openAIResponsesImageOnlyMainModel(model string) string {
+	if isOpenAIImageGenerationModel(model) {
+		return openAIImagesResponsesMainModelValue()
+	}
+	return model
+}
+
 func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 	if len(reqBody) == 0 {
 		return false
@@ -1271,7 +1278,7 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 		reqBody["tool_choice"] = map[string]any{"type": "image_generation"}
 		modified = true
 	}
-	mainModel := openAIImagesResponsesMainModelValue()
+	mainModel := openAIResponsesImageOnlyMainModel(imageModel)
 	if imageModel != mainModel {
 		modified = true
 	}

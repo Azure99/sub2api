@@ -162,6 +162,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportErrorForSource(ctx c
 	}
 
 	return &UpstreamFailoverError{
+		ResultSource: source,
 		StatusCode:   http.StatusBadGateway,
 		ResponseBody: openAITransportFailoverBody,
 	}

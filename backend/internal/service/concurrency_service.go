@@ -18,6 +18,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// GatewayStreamHeartbeatBytesKey is shared by the queue writer and HTTP
+// semantic-output accounting. It does not change native session identity.
+const GatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
+
 // ConcurrencyCache 定义并发控制的缓存接口
 // 使用有序集合存储槽位，按时间戳清理过期条目
 type ConcurrencyCache interface {
@@ -525,16 +529,21 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 
 // IncrementAccountWaitCount increments the wait queue counter for an account.
 func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		return true, nil
-	}
-
-	result, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
+	result, err := s.IncrementAccountWaitCountWithError(ctx, accountID, maxWait)
 	if err != nil {
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
 		return true, nil
 	}
 	return result, nil
+}
+
+// IncrementAccountWaitCountWithError preserves a configured cache's read/write
+// error for HTTP recovery admission. Ordinary admission keeps its old fallback.
+func (s *ConcurrencyService) IncrementAccountWaitCountWithError(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	if s.cache == nil {
+		return true, nil
+	}
+	return s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
 }
 
 // DecrementAccountWaitCount decrements the wait queue counter for an account.

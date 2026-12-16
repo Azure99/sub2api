@@ -15,6 +15,18 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+type requestRejection403Counter struct {
+	countingOpenAI403CounterCache
+}
+
+func (counter *requestRejection403Counter) IncrementOpenAI403CountForScope(ctx context.Context, accountID int64, _ string, window int) (int64, error) {
+	return counter.IncrementOpenAI403Count(ctx, accountID, window)
+}
+
+func (counter *requestRejection403Counter) ResetOpenAI403CountForScope(ctx context.Context, accountID int64, _ string) error {
+	return counter.ResetOpenAI403Count(ctx, accountID)
+}
+
 func terminalRejectionSSE(t *testing.T, eventType, code, message string) string {
 	t.Helper()
 	errorFields := map[string]any{"code": code}
@@ -35,6 +47,137 @@ func terminalRejectionSSE(t *testing.T, eventType, code, message string) string 
 	payload, err := json.Marshal(event)
 	require.NoError(t, err)
 	return fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, payload)
+}
+
+func TestForwardExplicitRequestRejectionStopsReplay(t *testing.T) {
+	tests := []struct {
+		name            string
+		eventType       string
+		message         string
+		expectedMessage string
+	}{
+		{
+			name:            "failed response without message",
+			eventType:       "response.failed",
+			expectedMessage: "Upstream rejected the request",
+		},
+		{
+			name:            "bare retry advice followed by EOF",
+			eventType:       "error",
+			message:         "Selected model is at capacity; please retry",
+			expectedMessage: "Selected model is at capacity; please retry",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			account := openAITokenSourceAccount()
+			repository := &bridgeTerminalAccountRepository{current: snapshotOAuthRefreshAccount(account)}
+			upstream := &nativeHTTPRecordingUpstream{
+				t: t,
+				reply: func(int) *http.Response {
+					return nativeHTTPSSEReply(terminalRejectionSSE(t, test.eventType, "invalid_prompt", test.message))
+				},
+			}
+			gateway := &OpenAIGatewayService{
+				cfg:              &config.Config{},
+				accountRepo:      repository,
+				rateLimitService: &RateLimitService{accountRepo: repository},
+				httpUpstream:     upstream,
+			}
+			body := []byte(`{"model":"gpt-5.4","input":"hello","stream":true}`)
+			ginContext, recorder := nativeHTTPContext(body)
+			ctx := WithOpenAIHTTPAttempt(context.Background(), &OpenAIHTTPAttempt{}, nil)
+			_, err := gateway.Forward(ctx, ginContext, account, body)
+
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover), "explicit rejection must stop the handler's failover loop: %v", err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Contains(t, recorder.Result().Header.Get("Content-Type"), "text/event-stream")
+			dispatches := readImagesRejectionSSEDispatches(t, recorder.Body.String())
+			require.Len(t, dispatches, 1)
+			require.Equal(t, "response.failed", dispatches[0].eventName)
+			terminal := decodeImagesRejectionJSON(t, dispatches[0].data)
+			require.Equal(t, "response.failed", terminal.Get("type").String())
+			require.Equal(t, "invalid_prompt", terminal.Get("response.error.code").String())
+			require.Equal(t, test.expectedMessage, terminal.Get("response.error.message").String())
+			require.Equal(t, StatusActive, repository.current.Status)
+			require.Nil(t, repository.current.TempUnschedulableUntil)
+			source := &OpenAIResultSource{Selected: account, Credential: account}
+			require.False(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
+		})
+	}
+}
+
+func TestForwardHTTPInvalidPromptIsNotCapacity(t *testing.T) {
+	account := openAITokenSourceAccount()
+	repository := &bridgeTerminalAccountRepository{current: snapshotOAuthRefreshAccount(account)}
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			return nativeHTTPJSONResponse(http.StatusBadRequest, `{"error":{"code":"invalid_prompt","type":"invalid_request_error","message":"Selected model is at capacity; please retry"}}`)
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:              &config.Config{},
+		accountRepo:      repository,
+		rateLimitService: &RateLimitService{accountRepo: repository},
+		httpUpstream:     upstream,
+	}
+	body := []byte(`{"model":"gpt-5.4","input":"hello","stream":false}`)
+	ginContext, recorder := nativeHTTPContext(body)
+	ctx := WithOpenAIHTTPAttempt(context.Background(), &OpenAIHTTPAttempt{}, nil)
+	_, err := gateway.Forward(ctx, ginContext, account, body)
+	require.Error(t, err)
+	var failover *UpstreamFailoverError
+	require.False(t, errors.As(err, &failover), "%v", err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	response := decodeImagesRejectionJSON(t, recorder.Body.String())
+	require.Equal(t, "invalid_prompt", response.Get("error.code").String())
+	require.Equal(t, StatusActive, repository.current.Status)
+	require.Nil(t, repository.current.TempUnschedulableUntil)
+}
+
+func TestForwardAccessProgramRefusalKeepsSelectionAndAccountState(t *testing.T) {
+	account := openAITokenSourceAccount()
+	repository := &bridgeTerminalAccountRepository{current: snapshotOAuthRefreshAccount(account)}
+	counter := &requestRejection403Counter{}
+	const upstreamError = `{"error":{"code":"access_program_not_enabled","type":"invalid_request_error","message":"The selected program is not enabled; try again later","param":"access_programs.cyber"}}`
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			return nativeHTTPJSONResponse(http.StatusForbidden, upstreamError)
+		},
+	}
+	gateway := &OpenAIGatewayService{
+		cfg:              &config.Config{},
+		httpUpstream:     upstream,
+		accountRepo:      repository,
+		rateLimitService: &RateLimitService{accountRepo: repository, openAI403CounterCache: counter},
+	}
+	body := []byte(`{"model":"gpt-5.4","input":"hello","stream":false,"access_programs":{"cyber":"daybreak_blue"}}`)
+	ginContext, recorder := nativeHTTPContext(body)
+	ctx := WithOpenAIHTTPAttempt(context.Background(), &OpenAIHTTPAttempt{}, nil)
+	_, err := gateway.Forward(ctx, ginContext, account, body)
+
+	require.Error(t, err)
+	var failover *UpstreamFailoverError
+	require.False(t, errors.As(err, &failover))
+	require.Len(t, upstream.requests, 1)
+	sentBody := decodeImagesRejectionJSON(t, string(upstream.requests[0].body))
+	require.JSONEq(t, `{"cyber":"daybreak_blue"}`, sentBody.Get("access_programs").Raw)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
+	require.Contains(t, recorder.Result().Header.Get("Content-Type"), "application/json")
+	require.JSONEq(t, upstreamError, recorder.Body.String())
+	require.Equal(t, StatusActive, repository.current.Status)
+	require.Empty(t, repository.current.ErrorMessage)
+	require.Nil(t, repository.current.TempUnschedulableUntil)
+	require.Empty(t, repository.current.TempUnschedulableReason)
+	require.Zero(t, counter.increments)
+	source := &OpenAIResultSource{Selected: account, Credential: account}
+	require.False(t, gateway.isOpenAIResultRuntimeBlocked(source, account))
 }
 
 func TestForwardExplicitCompactRejectionStopsModelFallback(t *testing.T) {

@@ -117,6 +117,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (*OpenAIForwardResult, error) {
+	if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, account); err != nil {
+		return nil, err
+	}
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -872,6 +875,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponseForSource(
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		if openAIHTTPRecoveryEnabled(ctx, source, account) {
+			payload = restoreCodexToolNamesFromContext(c, []byte(openAICompatPayloadWithEventType(string(buffered.TerminalPayload), buffered.TerminalEventType)))
+		}
 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
 		// 无普通 result 时，handler 按标记中实测的 token 用量记录，并写风控/邮件。
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
@@ -892,7 +898,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponseForSource(
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		if openAIStreamFailedEventShouldFailover(payload, message) {
+		if s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, "response.failed", resp.Header, payload, message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payload, message, upstreamModel, resp.Header)
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
@@ -1191,10 +1197,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 				}
 				return true
 			}
-			shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
-			if strings.TrimSpace(event.Type) == "error" {
-				shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
-			}
+			shouldFailover := s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, strings.TrimSpace(event.Type), resp.Header, payloadBytes, message)
 			if !clientOutputStarted && shouldFailover {
 				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, openAIStandardUpstreamRequest, requestID, payloadBytes, message, upstreamModel, resp.Header)
 				return true
@@ -1338,7 +1341,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 		}
 		if !clientDisconnected && !clientOutputStarted {
 			if refusalDetector.IsSilentRefusal() {
-				return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+				failoverErr := newOpenAISilentRefusalFailoverError(c, account, requestID)
+				failoverErr.ResultSource = source
+				return nil, failoverErr
 			}
 			if len(pendingSSE) > 0 {
 				writeStreamHeaders()
@@ -1549,7 +1554,11 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 			}
 			// Send SSE comment as keepalive
 			writeStreamHeaders()
-			if _, err := fmt.Fprint(c.Writer, ":\n\n"); err != nil {
+			written, err := fmt.Fprint(c.Writer, ":\n\n")
+			if openAIHTTPRecoveryEnabled(ctx, source, account) {
+				recordOpenAIStreamKeepaliveBytes(c, written)
+			}
+			if err != nil {
 				logger.L().Info("openai chat_completions stream: client disconnected during keepalive",
 					zap.String("request_id", requestID),
 				)

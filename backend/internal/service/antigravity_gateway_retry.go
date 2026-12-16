@@ -609,6 +609,7 @@ urlFallbackLoop:
 				return nil, err
 			}
 
+			recordOpenAIHTTPTransportAttempt(upstreamReq, p.account)
 			resp, err = p.httpUpstream.Do(upstreamReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 			if err == nil && resp == nil {
 				err = errors.New("upstream returned nil response")

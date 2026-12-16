@@ -78,6 +78,18 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 	return resolved
 }
 
+// resolveOpenAIResponsesInitialMappedModels preserves the first-send choice.
+// Native V2 does not use the legacy compact override before a model error.
+func (s *OpenAIGatewayService) resolveOpenAIResponsesInitialMappedModels(account *Account, requestedModel string, legacyCompact bool) (billingModel, upstreamModel string) {
+	billingModel, upstreamModel = resolveOpenAIForwardMappedModels(account, requestedModel, legacyCompact)
+	if legacyCompact {
+		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
+			upstreamModel = compactModel
+		}
+	}
+	return billingModel, upstreamModel
+}
+
 func isOpenAICompactModelFailure(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
 	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
 		return true

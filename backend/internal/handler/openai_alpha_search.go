@@ -20,6 +20,7 @@ import (
 
 // AlphaSearch proxies the standalone search endpoint used by Codex Responses Lite.
 func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
+	const reqStream = false
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 	setOpenAIClientTransportHTTP(c)
@@ -129,6 +130,15 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	switchCount := 0
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+	var httpRecovery openAIHTTPRecovery
+	recoveryFailover := openAIHTTPRecoveryLoopState{
+		FailedAccountIDs:      failedAccountIDs,
+		LastFailure:           &lastFailoverErr,
+		SwitchCount:           &switchCount,
+		MaxSwitches:           h.maxAccountSwitches,
+		OAuth429FailoverState: &oauth429FailoverState,
+	}
+	c.Request = c.Request.WithContext(httpRecovery.context(c.Request.Context()))
 	routingStart := time.Now()
 
 	// 分组利润控制：alpha search 文本入口请求级装门并固定 pricingAt
@@ -137,20 +147,55 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	c.Request = c.Request.WithContext(asPricingCtx)
 
 	for {
-		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
-			apiKey.GroupID,
-			"",
-			sessionHash,
-			requestedModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportHTTPSSE,
-			service.OpenAIEndpointCapabilityAlphaSearch,
-			false,
-			false,
-			false,
-			service.PlatformOpenAI,
-		)
+		recoveryModel := service.OpenAIHTTPRecoveryModel{
+			ClientRequestedModel: clientRequestedModel(c, requestedModel),
+			ChannelInputModel:    requestedModel,
+			Endpoint:             service.OpenAIHTTPRecoveryAlphaSearch,
+		}
+		recoveryModel = recoveryModel.WithChannelMapping(channelMapping)
+		recoveryRequest := service.OpenAIAccountScheduleRequest{
+			GroupID:            apiKey.GroupID,
+			SessionHash:        sessionHash,
+			StickyAccountID:    httpRecovery.TargetAccountID,
+			RequestedModel:     requestedModel,
+			HTTPRecoveryModel:  recoveryModel,
+			RequiredCapability: service.OpenAIEndpointCapabilityAlphaSearch,
+			RequireCompact:     false,
+		}
+		selection, _, err := func() (*service.AccountSelectionResult, service.OpenAIAccountScheduleDecision, error) {
+			if httpRecovery.TargetAccountID > 0 {
+				return h.gatewayService.SelectOpenAIHTTPRecoveryAccount(httpRecovery.context(c.Request.Context()), recoveryRequest)
+			}
+			return h.gatewayService.SelectAccountWithSchedulerForCapability(
+				c.Request.Context(),
+				apiKey.GroupID,
+				"",
+				sessionHash,
+				requestedModel,
+				failedAccountIDs,
+				service.OpenAIUpstreamTransportHTTPSSE,
+				service.OpenAIEndpointCapabilityAlphaSearch,
+				false,
+				false,
+				false,
+				service.PlatformOpenAI,
+			)
+		}()
+		if err != nil && httpRecovery.TargetAccountID > 0 && !errors.Is(err, service.ErrNoAvailableAccounts) {
+			reqLog.Warn("openai.http_recovery_selection_failed", zap.Error(err))
+			if !failoverClientGone(c) {
+				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability")
+			}
+			return
+		}
+		if err != nil && httpRecovery.TargetAccountID > 0 && errors.Is(err, service.ErrNoAvailableAccounts) {
+			action := httpRecovery.finishTargetAndAdvanceFailover(h, recoveryFailover)
+			if action == openAIHTTPRecoveryStop {
+				h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+				return
+			}
+			continue
+		}
 		if err != nil || selection == nil || selection.Account == nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_alpha_search.account_select_aborted_client_disconnected", zap.Error(err))
@@ -177,7 +222,34 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		accountRelease, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog)
+		recoveryRequest.SessionHash = sessionHash
+		recoveryRequest.HTTPRecoveryModel = recoveryRequest.HTTPRecoveryModel.WithChannelMapping(channelMapping)
+		accountRelease, slotResult, admissionErr := httpRecovery.acquireAccountSlot(
+			c.Request.Context(),
+			h,
+			c,
+			selection,
+			recoveryRequest,
+			reqStream,
+			&streamStarted,
+			reqLog,
+			nil,
+		)
+		if admissionErr != nil {
+			reqLog.Warn("openai.http_recovery_eligibility_check_failed", zap.Error(admissionErr))
+			if !failoverClientGone(c) {
+				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability")
+			}
+			return
+		}
+		if httpRecovery.TargetAccountID > 0 && (slotResult == openAISlotAcquireRecoveryUnavailable || slotResult == openAISlotAcquireProfitVetoed) {
+			action := httpRecovery.finishTargetAndAdvanceFailover(h, recoveryFailover)
+			if action == openAIHTTPRecoveryStop {
+				h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+				return
+			}
+			continue
+		}
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
@@ -189,6 +261,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		if slotResult != openAISlotAcquireOK {
 			return
 		}
+		account = selection.Account
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardStart := time.Now()
@@ -198,8 +271,23 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			if accountRelease != nil {
 				defer accountRelease()
 			}
-			return h.gatewayService.ForwardAlphaSearch(c.Request.Context(), c, account, forwardBody)
+			return h.gatewayService.ForwardAlphaSearch(httpRecovery.context(c.Request.Context()), c, account, forwardBody)
 		}()
+		sourceAction, sourceReadErr := httpRecovery.finishTargetAfterSourceValidationError(h, err, recoveryFailover)
+		if sourceReadErr != nil {
+			reqLog.Warn("openai.http_recovery_source_read_failed", zap.Error(sourceReadErr))
+			if !failoverClientGone(c) {
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability", streamStarted)
+			}
+			return
+		}
+		if sourceAction == openAIHTTPRecoveryStop {
+			h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+			return
+		}
+		if sourceAction == openAIHTTPRecoveryFailover {
+			continue
+		}
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
 
 		if err == nil {
@@ -242,7 +330,21 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			)
 			return
 		}
-		if failoverErr.RetryableOnSameAccount {
+		recoveryAction, recoveryDelay := httpRecovery.planAndConsumeRetry(account, failoverErr)
+		if recoveryAction == openAIHTTPRecoveryStop {
+			h.handleFailoverExhausted(c, failoverErr, false)
+			return
+		}
+		if recoveryAction == openAIHTTPRecoveryRetry {
+			reqLog.Warn("openai_alpha_search.device_http_recovery_wait", zap.Int64("account_id", account.ID), zap.Duration("delay", recoveryDelay))
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case <-time.After(recoveryDelay):
+			}
+			continue
+		}
+		if recoveryAction == openAIHTTPRecoveryOfficial && failoverErr.RetryableOnSameAccount {
 			retryLimit := account.GetPoolModeRetryCount()
 			if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 				sameAccountRetryCount[account.ID]++
@@ -272,7 +374,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 		switchCount++
-		if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+		if h.gatewayService.ShouldStopOpenAIHTTPRecoveryFailover(account, failoverErr, switchCount, &oauth429FailoverState) {
 			h.handleFailoverExhausted(c, failoverErr, false)
 			return
 		}

@@ -804,11 +804,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(
 				if !outputStarted && invalidEncryptedContent == nil {
 					shouldFailover := false
 					if requestRejection == nil && !cyberHit {
-						if eventType == "error" {
-							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
-						} else {
-							shouldFailover = openAIStreamFailedEventShouldFailover(dataBytes, failedMessage)
-						}
+						shouldFailover = s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, eventType, resp.Header, dataBytes, failedMessage)
 					}
 					if shouldFailover {
 						sawFailedEvent = true
@@ -918,7 +914,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(
 				}
 			}
 			if requestRejection == nil {
-				if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
+				if sanitizedData, sanitized := s.sanitizeOpenAIHTTPResponseFailedEventForClient(
+					ctx,
+					source,
+					account,
+					resp.Header,
+					mappedModel,
 					dataBytes,
 					eventType,
 					openAIStreamClientOutputStarted(c, clientOutputStarted),
@@ -964,7 +965,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(
 				!sawFailedEvent && !responsesSemanticOutputSeen && !clientOutputStarted &&
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				sawTerminalEvent = true
-				streamEarlyErr = newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
+				failoverErr := newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
+				failoverErr.ResultSource = source
+				streamEarlyErr = failoverErr
 				return
 			}
 
@@ -2524,6 +2527,39 @@ func stripOpenAISafetyReviewDetailsFromFailedResponseForClient(payload []byte) [
 }
 
 func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
+	return sanitizeOpenAIResponseFailedEventWithCapacityPolicy(payload, eventType, clientOutputStarted, openAIClientCapacityLegacyDetection)
+}
+
+type openAIClientCapacityRewritePolicy uint8
+
+const (
+	openAIClientCapacityLegacyDetection openAIClientCapacityRewritePolicy = iota
+	openAIClientCapacityConfirmed
+	openAIClientCapacityPreserveQuotaOrRequestError
+)
+
+func (s *OpenAIGatewayService) sanitizeOpenAIHTTPResponseFailedEventForClient(ctx context.Context, source *OpenAIResultSource, account *Account, headers http.Header, canonicalModel string, payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
+	if !openAIHTTPRecoveryEnabled(ctx, source, account) {
+		return sanitizeOpenAIResponseFailedEventForClient(payload, eventType, clientOutputStarted)
+	}
+	eventType = strings.TrimSpace(eventType)
+	if eventType != "error" && eventType != "response.failed" {
+		return payload, false
+	}
+	policy := openAIClientCapacityPreserveQuotaOrRequestError
+	message := extractOpenAISSEErrorMessage(payload)
+	status := openAIStreamFailureStatus(payload, message)
+	classificationHeaders := headers
+	if status == http.StatusTooManyRequests {
+		classificationHeaders = openAIWSSemantic429Headers(account, canonicalModel, headers)
+	}
+	if deviceHTTPCapacity(status, classificationHeaders, payload, message) {
+		policy = openAIClientCapacityConfirmed
+	}
+	return sanitizeOpenAIResponseFailedEventWithCapacityPolicy(payload, eventType, clientOutputStarted, policy)
+}
+
+func sanitizeOpenAIResponseFailedEventWithCapacityPolicy(payload []byte, eventType string, clientOutputStarted bool, policy openAIClientCapacityRewritePolicy) ([]byte, bool) {
 	eventType = strings.TrimSpace(eventType)
 	isFailedEvent := eventType == "response.failed"
 	if (!isFailedEvent && eventType != "error") || len(payload) == 0 || !gjson.ValidBytes(payload) {
@@ -2533,8 +2569,15 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	// 容量降载码对 Codex CLI 是致命错误；事件既然要写给客户端（failover 已不可用），
 	// 就改写为客户端可重试的错误码。error 帧与 response.failed 都要改：上游降载
 	// 总是先推 error 帧再收 failed，两帧携带同一个错误。
-	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
-		updated = rewritten
+	switch policy {
+	case openAIClientCapacityLegacyDetection:
+		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
+			updated = rewritten
+		}
+	case openAIClientCapacityConfirmed:
+		if rewritten, changed := rewriteOpenAICapacityShedErrorForClient(updated, policy); changed {
+			updated = rewritten
+		}
 	}
 	next, ok := stripOpenAISafetyReviewDetailsForClientEvent(updated, eventType)
 	if !ok {

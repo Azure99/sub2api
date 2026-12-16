@@ -246,9 +246,10 @@ func evaluateCompositePoolAttemptPolicy(
 	account *service.Account,
 	requestedModel string,
 	requireCompact bool,
+	recoveryRequest *service.OpenAIAccountScheduleRequest,
 ) compositePoolAttemptPolicy {
 	return evaluateCompositePoolAttemptPolicyForBillingGroup(
-		baseCtx, billing, gateway, apiKey, apiKey, subscription, account, requestedModel, requireCompact,
+		baseCtx, billing, gateway, apiKey, apiKey, subscription, account, requestedModel, requireCompact, recoveryRequest,
 	)
 }
 
@@ -262,6 +263,7 @@ func evaluateCompositePoolAttemptPolicyForBillingGroup(
 	account *service.Account,
 	requestedModel string,
 	requireCompact bool,
+	recoveryRequest *service.OpenAIAccountScheduleRequest,
 ) compositePoolAttemptPolicy {
 	if schedAPIKey == nil {
 		schedAPIKey = billingAPIKey
@@ -281,7 +283,12 @@ func evaluateCompositePoolAttemptPolicyForBillingGroup(
 	}
 	if gateway != nil && schedAPIKey != nil && schedAPIKey.GroupID != nil {
 		result.Mapping = gateway.CompositePoolAttemptChannelMapping(result.AttemptCtx, schedAPIKey.GroupID, requestedModel)
-		platformRestricted, accountRestricted := gateway.CompositePoolAttemptChannelRestriction(result.AttemptCtx, schedAPIKey.GroupID, account, requestedModel, requireCompact)
+		var platformRestricted, accountRestricted bool
+		if recoveryRequest != nil {
+			platformRestricted, accountRestricted = gateway.ReadOpenAIHTTPRecoveryChannelRestrictionForMapping(result.AttemptCtx, account, *recoveryRequest, result.Mapping)
+		} else {
+			platformRestricted, accountRestricted = gateway.CompositePoolAttemptChannelRestriction(result.AttemptCtx, schedAPIKey.GroupID, account, requestedModel, requireCompact)
+		}
 		result.Failure.ChannelRestricted = platformRestricted || accountRestricted
 		result.Failure.AccountChannelRestricted = accountRestricted && !platformRestricted
 	}

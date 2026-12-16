@@ -270,6 +270,10 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool 
 }
 
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
+	return s.shouldFailoverOpenAIUpstreamResponseForSource(context.Background(), nil, account, statusCode, nil, upstreamMsg, upstreamBody)
+}
+
+func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponseForSource(ctx context.Context, source *OpenAIResultSource, account *Account, statusCode int, headers http.Header, upstreamMsg string, upstreamBody []byte) bool {
 	// cyber_policy is request-scoped even when an intermediary wraps the
 	// provider response in a retryable 5xx status. Never punish or rotate the
 	// selected credential for it.
@@ -280,6 +284,9 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 		return false
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, upstreamMsg, upstreamBody) {
+		return true
+	}
+	if openAIHTTPRecoveryEnabled(ctx, source, account) && deviceHTTPCapacity(statusCode, headers, upstreamBody, upstreamMsg) {
 		return true
 	}
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
@@ -401,6 +408,7 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverError(
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	return s.newOpenAIAccountFailoverErrorForSource(
+		context.Background(),
 		nil,
 		account,
 		statusCode,
@@ -423,6 +431,7 @@ type openAIAccountFailoverOptions struct {
 }
 
 func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorForSource(
+	ctx context.Context,
 	source *OpenAIResultSource,
 	account *Account,
 	statusCode int,
@@ -430,6 +439,42 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorForSource(
 	upstreamMsg string,
 	options openAIAccountFailoverOptions,
 ) *UpstreamFailoverError {
+	if openAIHTTPRecoveryEnabled(ctx, source, account) {
+		const retryWithinHTTPRecoveryBudget = true
+		if deviceHTTPCapacity(statusCode, options.ClassificationHeaders, responseBody, upstreamMsg) {
+			failure := newOpenAIUpstreamFailoverError(statusCode, options.ResponseHeaders, responseBody, upstreamMsg, retryWithinHTTPRecoveryBudget)
+			failure.ResultSource = source
+			failure.DeviceHTTPCapacity = true
+			failure.RetryableOnSameAccount = !options.AccountDisabled
+			failure.RequestScopedTransient = true
+			failure.ClientStatusCode = http.StatusServiceUnavailable
+			failure.ClientMessage = openAICapacityShedClientMessage(upstreamMsg, responseBody)
+			failure.UpstreamRetryAfter, _ = parseUpstreamRetryAfterDelay(options.ResponseHeaders, responseBody)
+			return failure
+		}
+		ordinaryTimeout := statusCode == http.StatusRequestTimeout
+		if isOpenAIHTTPUpstreamAccessStateError(statusCode, upstreamMsg, responseBody) {
+			ordinaryTimeout = false
+		}
+		if isOpenAIContextWindowError(upstreamMsg, responseBody) {
+			ordinaryTimeout = false
+		}
+		if ordinaryTimeout {
+			failure := newOpenAIUpstreamFailoverError(statusCode, options.ResponseHeaders, responseBody, upstreamMsg, retryWithinHTTPRecoveryBudget)
+			failure.ResultSource = source
+			failure.DeviceHTTPRequestTimeout = true
+			failure.RetryableOnSameAccount = !options.AccountDisabled
+			return failure
+		}
+		if isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
+			const doNotRetrySameAccount = false
+			failure := newOpenAIUpstreamFailoverError(statusCode, options.ResponseHeaders, responseBody, upstreamMsg, doNotRetrySameAccount)
+			failure.ResultSource = source
+			failure.RequestScopedTransient = false
+			failure.RetryableOnSameAccount = false
+			return failure
+		}
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountForSource(source, account, statusCode, options.AccountDisabled, options.ClassificationHeaders, responseBody)
 	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
 		if upstreamRetryAfter, ok := parseUpstreamRetryAfterDelay(options.ResponseHeaders, responseBody); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
@@ -443,6 +488,7 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorForSource(
 		upstreamMsg,
 		options.RetryableOnSameAccount || oauth429Retry,
 	)
+	failoverErr.ResultSource = source
 	if options.AccountDisabled && account != nil && account.Platform == PlatformOpenAI && failoverErr.RequestScopedTransient {
 		// A configured model cooldown takes precedence over capacity-shed replay.
 		failoverErr.RetryableOnSameAccount = false
@@ -525,7 +571,13 @@ func (e *UpstreamFailoverError) IsOpenAIRequestBodyTooLarge() bool {
 // IsOpenAICapacityShed reports whether typed client fields were derived from a
 // recognized provider overload rather than supplied by an unrelated failure.
 func (e *UpstreamFailoverError) IsOpenAICapacityShed() bool {
-	return e != nil && e.RequestScopedTransient && isOpenAIRequestScopedCapacityShed("", e.ResponseBody)
+	if e == nil {
+		return false
+	}
+	if e.DeviceHTTPCapacity {
+		return true
+	}
+	return e.RequestScopedTransient && isOpenAIRequestScopedCapacityShed("", e.ResponseBody)
 }
 
 func marshalOpenAIUpstreamJSON(v any) ([]byte, error) {
@@ -689,13 +741,15 @@ func (s *OpenAIGatewayService) handleErrorResponseForSource(
 			Detail:             upstreamDetail,
 		})
 		s.handleOpenAIAccountUpstreamErrorForSource(ctx, source, account, resp.StatusCode, resp.Header, body, requestedModel...)
-		return nil, newOpenAIUpstreamFailoverError(
+		failoverErr := newOpenAIUpstreamFailoverError(
 			resp.StatusCode,
 			resp.Header,
 			body,
 			upstreamMsg,
 			false,
 		)
+		failoverErr.ResultSource = source
+		return nil, failoverErr
 	}
 
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
@@ -774,6 +828,7 @@ func (s *OpenAIGatewayService) handleErrorResponseForSource(
 	})
 	if shouldDisable {
 		return nil, &UpstreamFailoverError{
+			ResultSource:           source,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
@@ -1002,6 +1057,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponseForSource(
 	})
 	if shouldDisable {
 		return nil, &UpstreamFailoverError{
+			ResultSource:           source,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),

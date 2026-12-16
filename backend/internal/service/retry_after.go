@@ -42,21 +42,25 @@ func UpstreamRateLimitRetryAfterSeconds(statusCode int, headers http.Header, bod
 	if isOpenAIRequestScopedCapacityShed(ExtractUpstreamErrorMessage(body), body) {
 		return 0, false
 	}
+	return upstreamRetryAfterHintSeconds(headers, body, maxSeconds)
+}
+
+// OpenAIFailoverRateLimitRetryAfterSeconds uses the failure's completed
+// classification. Genuine quota errors can contain an overload code without
+// becoming request-scoped capacity shedding.
+func OpenAIFailoverRateLimitRetryAfterSeconds(failure *UpstreamFailoverError, maxSeconds int) (int, bool) {
+	if failure == nil || failure.StatusCode != http.StatusTooManyRequests || failure.IsOpenAICapacityShed() {
+		return 0, false
+	}
+	return upstreamRetryAfterHintSeconds(failure.ResponseHeaders, failure.ResponseBody, maxSeconds)
+}
+
+func upstreamRetryAfterHintSeconds(headers http.Header, body []byte, maxSeconds int) (int, bool) {
 	delay, ok := parseUpstreamRetryAfterDelay(headers, body)
 	if !ok || delay <= 0 {
 		return 0, false
 	}
-	if maxSeconds <= 0 {
-		maxSeconds = defaultRetryAfterMaxSeconds
-	}
-	seconds := int(math.Ceil(delay.Seconds()))
-	if seconds < 1 {
-		seconds = 1
-	}
-	if seconds > maxSeconds {
-		seconds = maxSeconds
-	}
-	return seconds, true
+	return ceilRetryAfterSeconds(delay, maxSeconds), true
 }
 
 // SetUpstreamRateLimitRetryAfter mirrors an upstream rate-limit hint onto the
@@ -68,6 +72,16 @@ func SetUpstreamRateLimitRetryAfter(c *gin.Context, statusCode int, headers http
 	}
 	if seconds, ok := UpstreamRateLimitRetryAfterSeconds(statusCode, headers, body, DownstreamRetryAfterMaxSeconds(cfg)); ok {
 		c.Header("Retry-After", strconv.Itoa(seconds))
+	}
+}
+
+// ClearOpenAICapacityRetryAfterHeaders removes only the established capacity
+// delay headers before the selected client error envelope is written.
+func ClearOpenAICapacityRetryAfterHeaders(headers http.Header) {
+	for key := range headers {
+		if isOpenAICapacityShedRetryAfterHeaderKey(key) {
+			delete(headers, key)
+		}
 	}
 }
 

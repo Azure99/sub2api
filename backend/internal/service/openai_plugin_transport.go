@@ -30,6 +30,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
+	recordOpenAIHTTPTransportAttempt(request, account)
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }
 
@@ -51,6 +52,7 @@ func doOpenAIDeviceUpstream(upstream HTTPUpstream, request *http.Request, proxyU
 	}
 	request.Header.Set("Accept-Encoding", "zstd,gzip")
 	request = request.WithContext(WithHTTPUpstreamProfile(request.Context(), HTTPUpstreamProfileOpenAI))
+	recordOpenAIHTTPTransportAttempt(request, account)
 	return upstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, tlsfingerprint.Codex0177)
 }
 

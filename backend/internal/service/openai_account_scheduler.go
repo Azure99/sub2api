@@ -69,6 +69,7 @@ var openAIAdvancedSchedulerSettingCache atomic.Value // *cachedOpenAIAdvancedSch
 var openAIAdvancedSchedulerSettingSF singleflight.Group
 
 type OpenAIAccountScheduleRequest struct {
+	HTTPRecovery            bool
 	GroupID                 *int64
 	Platform                string
 	SessionHash             string
@@ -86,6 +87,7 @@ type OpenAIAccountScheduleRequest struct {
 	PreviousResponseCanMove bool
 	UseUpstreamTokenCost    bool
 	RequestedModel          string
+	HTTPRecoveryModel       OpenAIHTTPRecoveryModel
 	RequiredTransport       OpenAIUpstreamTransport
 	RequiredCapability      OpenAIEndpointCapability
 	RequiredImageCapability OpenAIImagesCapability
@@ -520,7 +522,13 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	req OpenAIAccountScheduleRequest,
 ) (*AccountSelectionResult, bool, error) {
 	sessionHash := strings.TrimSpace(req.SessionHash)
-	if sessionHash == "" || s == nil || s.service == nil || s.service.cache == nil {
+	if s == nil || s.service == nil {
+		return nil, false, nil
+	}
+	if sessionHash == "" && (!req.HTTPRecovery || req.StickyAccountID <= 0) {
+		return nil, false, nil
+	}
+	if s.service.cache == nil && !req.HTTPRecovery {
 		return nil, false, nil
 	}
 
@@ -547,10 +555,24 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
-	account, err := s.service.getSchedulableAccount(ctx, accountID)
+	var account *Account
+	var err error
+	if req.HTTPRecovery {
+		account, err = s.service.accountRepo.GetByID(ctx, accountID)
+	} else {
+		account, err = s.service.getSchedulableAccount(ctx, accountID)
+	}
+	if req.HTTPRecovery && err != nil && !errors.Is(err, ErrAccountNotFound) {
+		return nil, false, err
+	}
 	if err != nil || account == nil {
 		clearBinding()
 		return nil, false, nil
+	}
+	if req.HTTPRecovery {
+		if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, account); err != nil {
+			return nil, false, nil
+		}
 	}
 	// composite pool denied 平台：sticky 账号只是暂时排除——必须在
 	// shouldClearStickySession / recheck 等会 clearBinding 的分支之前跳过，
@@ -562,15 +584,34 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
-	if !s.isAccountRequestCompatible(ctx, account, req) {
+	compatible, _, err := s.isAccountRequestCompatibleReasonWithError(ctx, account, req)
+	if err != nil {
+		return nil, false, err
+	}
+	if !compatible {
 		return nil, false, nil
 	}
 	if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
 	}
-	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
-	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+	if req.HTTPRecovery {
+		account, err = s.service.RecheckOpenAIHTTPRecoveryAccountFromDB(ctx, account, req)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
+	}
+	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) {
+		clearBinding()
+		return nil, false, nil
+	}
+	compatible, _, err = s.isAccountRequestCompatibleReasonWithError(ctx, account, req)
+	if err != nil {
+		return nil, false, err
+	}
+	if !compatible || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -1808,27 +1849,32 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatible(ctx context.C
 // openAISelectionFilterStats so that "no available accounts" errors state why
 // each candidate was dropped instead of failing silently (#4599).
 func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx context.Context, account *Account, req OpenAIAccountScheduleRequest) (bool, string) {
+	compatible, reason, _ := s.isAccountRequestCompatibleReasonWithError(ctx, account, req)
+	return compatible, reason
+}
+
+func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReasonWithError(ctx context.Context, account *Account, req OpenAIAccountScheduleRequest) (bool, string, error) {
 	if account == nil {
-		return false, "account_nil"
+		return false, "account_nil", nil
 	}
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
 		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !CompositeAccountMeetsClaimTier(ctx, account, publicModel) {
-			return false, "account_model_not_owned"
+			return false, "account_model_not_owned", nil
 		}
 	}
 	if req.RequirePrivacySet && !account.IsPrivacySet() {
-		return false, "privacy_not_set"
+		return false, "privacy_not_set", nil
 	}
 	// composite account_pool：候选池 immutable，粘性/previous_response_id/抢槽后
 	// 复检都必须重新校验池成员资格，防止池外账号经复检路径混入（池塌缩）。
 	if openAICompositePoolActive(ctx) && !openAICompositePoolAllowsAccount(ctx, account) {
-		return false, "platform_mismatch"
+		return false, "platform_mismatch", nil
 	}
 	if s != nil && s.service != nil && s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
-		return false, "runtime_blocked"
+		return false, "runtime_blocked", nil
 	}
 	if s != nil && s.service != nil && s.service.isOpenAIProxyStreamQuarantined(ctx, account) {
-		return false, "proxy_stream_quarantined"
+		return false, "proxy_stream_quarantined", nil
 	}
 	// Quota auto-pause must be evaluated during the initial filter too. Without it the
 	// TopK candidate pool can be filled with paused accounts and the later fresh/DB
@@ -1836,42 +1882,57 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	// "no available accounts" even though healthy ones exist.
 	if paused, decision := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
 		if decision.reason != "" {
-			return false, decision.reason
+			return false, decision.reason, nil
 		}
 		reason := "quota_auto_pause"
 		if decision.window != "" {
 			reason += "_" + decision.window
 		}
-		return false, reason
+		return false, reason, nil
 	}
 	// 母账号健康联动：影子账号的凭据来自母账号，母账号不可调度时影子也不应被选中。
 	// Parent-health gate: shadow borrows the parent's credentials; an unschedulable
 	// parent must block the shadow across all scheduler paths.
-	if !parentHealthyForShadow(account, func(id int64) *Account {
+	if req.HTTPRecovery {
+		healthy, err := parentHealthyForShadowWithError(account, func(id int64) (*Account, error) {
+			return s.service.accountRepo.GetByID(ctx, id)
+		})
+		if err != nil {
+			return false, "shadow_parent_read_failed", err
+		}
+		if !healthy {
+			return false, "shadow_parent_unhealthy", nil
+		}
+	} else if !parentHealthyForShadow(account, func(id int64) *Account {
 		return s.lookupShadowParentAccount(ctx, id)
 	}) {
-		return false, "shadow_parent_unhealthy"
+		return false, "shadow_parent_unhealthy", nil
 	}
 	if req.RequestedModel != "" && !openAISchedulingModelSupported(ctx, account, req.RequestedModel, req.RequireCompact) {
-		return false, "model_not_supported"
+		return false, "model_not_supported", nil
 	}
-	if req.GroupID != nil && s != nil && s.service != nil &&
+	if req.HTTPRecovery {
+		platformRestricted, accountRestricted := s.service.readOpenAIHTTPRecoveryChannelRestriction(ctx, account, req)
+		if platformRestricted || accountRestricted {
+			return false, "channel_upstream_restricted", nil
+		}
+	} else if req.GroupID != nil && s != nil && s.service != nil &&
 		s.service.needsUpstreamChannelRestrictionCheck(ctx, req.GroupID) &&
 		s.service.isUpstreamModelRestrictedByChannel(ctx, *req.GroupID, account, req.RequestedModel, req.RequireCompact) {
-		return false, "channel_upstream_restricted"
+		return false, "channel_upstream_restricted", nil
 	}
 	if !accountSupportsOpenAICapabilities(account, req.RequiredCapability, req.RequiredImageCapability) {
-		return false, "capability_mismatch"
+		return false, "capability_mismatch", nil
 	}
 	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
-		return false, reason
+		return false, reason, nil
 	}
 	// 分组利润控制：不合格账号在候选过滤与抢槽后终检阶段即被排除，
 	// 排序/评分/粘性/熔断只在合格账号之间工作；named reason 进入 filter stats。
 	if vetoed, reason := openAIProfitControlVetoReason(ctx, account); vetoed {
-		return false, reason
+		return false, reason, nil
 	}
-	return true, ""
+	return true, "", nil
 }
 
 func (s *defaultOpenAIAccountScheduler) ReportResult(accountID int64, success bool, firstTokenMs *int) {

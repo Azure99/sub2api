@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -129,6 +130,88 @@ func TestAlphaSearchDeviceShadowUsesActualPATParentForHostedSearch(t *testing.T)
 	require.Empty(t, shadow.Credentials, "the parent authentication tuple does not become shadow row metadata")
 	require.Equal(t, chatgptCodexURL, upstream.lastReq.URL.String())
 	require.Equal(t, "Bearer "+parent.GetOpenAIAccessToken(), upstream.lastReq.Header.Get("Authorization"))
+}
+
+func TestOrdinaryHTTPTypedFailuresCarryTheActualShadowParent(t *testing.T) {
+	for _, entry := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"gpt-5.4","stream":false,"input":"hello"}`,
+		},
+		{
+			name: "chat completions",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-5.4","stream":false,"messages":[{"role":"user","content":"hello"}]}`,
+		},
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{
+			  "model": "gpt-5.4",
+			  "max_tokens": 128,
+			  "stream": false,
+			  "messages": [
+			    {
+			      "role": "user",
+			      "content": "hello"
+			    }
+			  ]
+			}`,
+		},
+		{
+			name: "alpha search",
+			path: "/v1/alpha/search",
+			body: `{"model":"gpt-5.4","commands":{"search_query":[{"q":"hello"}]}}`,
+		},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			parent := openAITokenSourceAccount()
+			parent.Extra[codexFingerprintModeExtraKey] = "off"
+			parentID := parent.ID
+			shadow := &Account{
+				ID:              1201,
+				Platform:        PlatformOpenAI,
+				Type:            AccountTypeOAuth,
+				ParentAccountID: &parentID,
+				Credentials:     map[string]any{},
+				Extra: map[string]any{
+					codexFingerprintModeExtraKey: "device",
+				},
+			}
+			upstream := &httpUpstreamRecorder{err: errors.New("synthetic upstream timeout")}
+			gateway := &OpenAIGatewayService{
+				cfg:          &config.Config{},
+				accountRepo:  &openAITokenSourceReadRepository{account: parent},
+				httpUpstream: upstream,
+			}
+			requestContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+			requestContext.Request = httptest.NewRequest(http.MethodPost, entry.path, bytes.NewBufferString(entry.body))
+			var err error
+			switch entry.path {
+			case "/v1/responses":
+				_, err = gateway.Forward(context.Background(), requestContext, shadow, []byte(entry.body))
+			case "/v1/chat/completions":
+				_, err = gateway.ForwardAsChatCompletions(context.Background(), requestContext, shadow, []byte(entry.body), "", "")
+			case "/v1/messages":
+				_, err = gateway.ForwardAsAnthropic(context.Background(), requestContext, shadow, []byte(entry.body), "", "")
+			case "/v1/alpha/search":
+				_, _, err = gateway.ForwardAlphaSearch(context.Background(), requestContext, shadow, []byte(entry.body))
+			}
+
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.NotNil(t, failure.ResultSource)
+			require.Equal(t, shadow.ID, failure.ResultSource.Selected.ID)
+			require.Equal(t, parent.ID, failure.ResultSource.Credential.ID)
+			require.Equal(t, "Bearer "+failure.ResultSource.Credential.GetOpenAIAccessToken(), upstream.lastReq.Header.Get("Authorization"))
+			require.Equal(t, parent.GetChatGPTAccountID(), upstream.lastReq.Header.Get("ChatGPT-Account-ID"))
+		})
+	}
 }
 
 type alphaSourceMetadataRepository struct {

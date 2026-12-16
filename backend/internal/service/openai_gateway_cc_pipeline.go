@@ -132,7 +132,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPErrorForSource(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
-	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
+	shouldFailover := s.shouldFailoverOpenAIUpstreamResponseForSource(ctx, source, account, resp.StatusCode, resp.Header, upstreamMsg, respBody)
 	tempUnscheduled := false
 	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		tempUnscheduled = s.rateLimitService.checkErrorPolicyForSource(ctx, source, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
@@ -173,6 +173,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPErrorForSource(
 	}
 	retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
 	return s.newOpenAIAccountFailoverErrorForSource(
+		ctx,
 		source,
 		account,
 		resp.StatusCode,

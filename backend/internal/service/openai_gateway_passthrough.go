@@ -1612,6 +1612,10 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 	if len(payload) == 0 || !bytes.Contains(payload, []byte(`"error"`)) || !gjson.ValidBytes(payload) || !isOpenAIUpstreamCapacityShedEvent(payload) {
 		return payload, false
 	}
+	return rewriteOpenAICapacityShedErrorForClient(payload, openAIClientCapacityLegacyDetection)
+}
+
+func rewriteOpenAICapacityShedErrorForClient(payload []byte, policy openAIClientCapacityRewritePolicy) ([]byte, bool) {
 	updated := payload
 	changed := false
 	for _, path := range []string{"response.error.code", "error.code"} {
@@ -1620,8 +1624,12 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 			continue
 		}
 		code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(updated, path).String()))
-		if code != "" && code != "server_is_overloaded" && code != "slow_down" && code != openAICapacityShedRetryableClientCode {
-			continue
+		if policy == openAIClientCapacityLegacyDetection {
+			switch code {
+			case "", "server_is_overloaded", "slow_down", openAICapacityShedRetryableClientCode:
+			default:
+				continue
+			}
 		}
 		if code != openAICapacityShedRetryableClientCode {
 			next, err := sjson.SetBytes(updated, path, openAICapacityShedRetryableClientCode)
@@ -1929,33 +1937,42 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
 		return true
 	}
-	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String()))
-	if code == "" {
-		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
-	}
-	errType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String()))
-	if errType == "" {
-		errType = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
-	}
-	combined := strings.ToLower(strings.TrimSpace(message + " " + code + " " + errType))
+	combined := openAIStreamErrorDescription(payload, message)
 	if combined == "" {
 		return true
 	}
-	nonRetryableMarkers := []string{
-		"invalid_request",
+	if strings.Contains(combined, "invalid_request") {
+		return false
+	}
+	return !openAIStreamErrorDescriptionIsPolicyRejection(combined)
+}
+
+func openAIStreamErrorDescription(payload []byte, message string) string {
+	code := strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String())
+	if code == "" {
+		code = strings.TrimSpace(gjson.GetBytes(payload, "error.code").String())
+	}
+	errType := strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String())
+	if errType == "" {
+		errType = strings.TrimSpace(gjson.GetBytes(payload, "error.type").String())
+	}
+	return strings.ToLower(strings.TrimSpace(message + " " + code + " " + errType))
+}
+
+func openAIStreamErrorDescriptionIsPolicyRejection(description string) bool {
+	for _, marker := range []string{
 		"content_policy",
 		"policy",
 		"safety",
 		"high-risk cyber",
 		"not allowed",
 		"violat",
-	}
-	for _, marker := range nonRetryableMarkers {
-		if strings.Contains(combined, marker) {
-			return false
+	} {
+		if strings.Contains(description, marker) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
@@ -2185,8 +2202,12 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelForSource(
 	classificationHeaders := headers
 	if statusCode == http.StatusTooManyRequests {
 		classificationHeaders = nil
+		if openAIHTTPRecoveryEnabled(ctx, source, account) {
+			classificationHeaders = openAIWSSemantic429Headers(account, canonicalModel, headers)
+		}
 	}
 	failoverErr := s.newOpenAIAccountFailoverErrorForSource(
+		ctx,
 		source,
 		account,
 		statusCode,
@@ -2203,6 +2224,9 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelForSource(
 		failoverErr.StreamFailedFrame = &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message}
 	}
 	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient {
+		return failoverErr
+	}
+	if openAIHTTPRecoveryEnabled(ctx, source, account) && statusCode == http.StatusTooManyRequests {
 		return failoverErr
 	}
 	// Preserve the existing generic envelope for unclassified stream failures;
@@ -2284,11 +2308,7 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailoverForSource(
 		headers = resp.Header
 		upstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 	}
-	shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
-	if terminalType == "error" {
-		shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
-	}
-	if !shouldFailover {
+	if !s.openAIStreamTerminalShouldFailoverForSource(ctx, source, account, terminalType, headers, payload, message) {
 		return nil
 	}
 	return s.newOpenAIStreamFailoverErrorWithModelForSource(ctx, source, c, account, requestMode, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)

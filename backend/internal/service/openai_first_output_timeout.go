@@ -303,6 +303,7 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutErrorForSource(
 		s.rateLimitService.handleStreamTimeoutForSource(ctx, source, account, originalModel)
 	}
 	return &UpstreamFailoverError{
+		ResultSource:             source,
 		StatusCode:               http.StatusGatewayTimeout,
 		ResponseBody:             []byte(`{"error":{"type":"first_output_timeout","message":"Upstream produced no output before the deadline"}}`),
 		ResponseHeaders:          responseHeaders.Clone(),

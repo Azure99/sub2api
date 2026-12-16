@@ -1,5 +1,7 @@
 package service
 
+import "errors"
+
 // parentHealthyForShadow 报告 spark 影子账号的母账号凭据是否可用(影子据此可被调度)。
 //
 // 非影子账号直接返回 true（不受此检查约束）。
@@ -18,6 +20,24 @@ func parentHealthyForShadow(account *Account, lookup func(int64) *Account) bool 
 		return true
 	}
 	parent := lookup(*account.ParentAccountID)
+	return isOpenAIShadowParentCredentialUsable(parent)
+}
+
+func parentHealthyForShadowWithError(account *Account, lookup func(int64) (*Account, error)) (bool, error) {
+	if account == nil || !account.IsShadow() {
+		return true, nil
+	}
+	parent, err := lookup(*account.ParentAccountID)
+	if errors.Is(err, ErrAccountNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return isOpenAIShadowParentCredentialUsable(parent), nil
+}
+
+func isOpenAIShadowParentCredentialUsable(parent *Account) bool {
 	if parent == nil {
 		return false
 	}

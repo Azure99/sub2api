@@ -174,6 +174,15 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+	var httpRecovery openAIHTTPRecovery
+	recoveryFailover := openAIHTTPRecoveryLoopState{
+		FailedAccountIDs:      failedAccountIDs,
+		LastFailure:           &lastFailoverErr,
+		SwitchCount:           &switchCount,
+		MaxSwitches:           maxAccountSwitches,
+		OAuth429FailoverState: &oauth429FailoverState,
+	}
+	c.Request = c.Request.WithContext(httpRecovery.context(c.Request.Context()))
 
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
@@ -191,20 +200,59 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
-			apiKey.GroupID,
-			"",
-			sessionHash,
-			forwardModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportAny,
-			service.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			true,
-			requestPlatform,
-		)
+		recoveryModel := service.OpenAIHTTPRecoveryModel{
+			ClientRequestedModel: clientRequestedModel(c, reqModel),
+			ChannelInputModel:    reqModel,
+			Endpoint:             service.OpenAIHTTPRecoveryChatCompletions,
+		}
+		if !compositePoolAttemptPolicyApplies(c, apiKey) {
+			recoveryModel = recoveryModel.WithChannelMapping(channelMapping)
+		}
+		recoveryRequest := service.OpenAIAccountScheduleRequest{
+			GroupID:            apiKey.GroupID,
+			SessionHash:        sessionHash,
+			StickyAccountID:    httpRecovery.TargetAccountID,
+			RequestedModel:     forwardModel,
+			HTTPRecoveryModel:  recoveryModel,
+			RequiredCapability: service.OpenAIEndpointCapabilityChatCompletions,
+		}
+		selection, scheduleDecision, err := func() (*service.AccountSelectionResult, service.OpenAIAccountScheduleDecision, error) {
+			if httpRecovery.TargetAccountID > 0 {
+				return h.gatewayService.SelectOpenAIHTTPRecoveryAccount(httpRecovery.context(selectionCtx), recoveryRequest)
+			}
+			return h.gatewayService.SelectAccountWithSchedulerForCapability(
+				selectionCtx,
+				apiKey.GroupID,
+				"",
+				sessionHash,
+				forwardModel,
+				failedAccountIDs,
+				service.OpenAIUpstreamTransportAny,
+				service.OpenAIEndpointCapabilityChatCompletions,
+				false,
+				false,
+				true,
+				requestPlatform,
+			)
+		}()
+		if err != nil && httpRecovery.TargetAccountID > 0 && !errors.Is(err, service.ErrNoAvailableAccounts) {
+			reqLog.Warn("openai.http_recovery_selection_failed", zap.Error(err))
+			if !failoverClientGone(c) {
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability", streamStarted)
+			}
+			return
+		}
+		if err != nil && httpRecovery.TargetAccountID > 0 && errors.Is(err, service.ErrNoAvailableAccounts) {
+			if failoverClientGone(c) {
+				return
+			}
+			action := httpRecovery.finishTargetAndAdvanceFailover(h, recoveryFailover)
+			if action == openAIHTTPRecoveryStop {
+				h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+				return
+			}
+			continue
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_chat_completions.account_select_aborted_client_disconnected", zap.Error(err))
@@ -275,8 +323,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		attemptPolicy := compositePoolAttemptPolicy{AttemptCtx: c.Request.Context(), Mapping: channelMapping}
 		isPoolAttempt := false
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
+			var recoveryPolicyRequest *service.OpenAIAccountScheduleRequest
+			if httpRecovery.TargetAccountID > 0 {
+				recoveryPolicyRequest = &recoveryRequest
+			}
 			attemptPolicy = evaluateCompositePoolAttemptPolicy(
-				c.Request.Context(), h.billingCacheService, h.gatewayService, apiKey, subscription, account, reqModel, false)
+				c.Request.Context(), h.billingCacheService, h.gatewayService, apiKey, subscription, account, reqModel, false, recoveryPolicyRequest)
 			isPoolAttempt = true
 			if attemptPolicy.Failure.denied() {
 				releaseCompositePoolSelection(selection)
@@ -298,11 +350,45 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					return
 				}
 				selectionCtx = retryCtx
+				if httpRecovery.TargetAccountID > 0 {
+					action := httpRecovery.finishTargetAndAdvanceFailover(h, recoveryFailover)
+					if action == openAIHTTPRecoveryStop {
+						h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+						return
+					}
+				}
 				continue
 			}
 		}
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		recoveryRequest.SessionHash = sessionHash
+		recoveryRequest.HTTPRecoveryModel = recoveryRequest.HTTPRecoveryModel.WithChannelMapping(attemptPolicy.Mapping)
+		accountReleaseFunc, slotResult, admissionErr := httpRecovery.acquireAccountSlot(
+			c.Request.Context(),
+			h,
+			c,
+			selection,
+			recoveryRequest,
+			reqStream,
+			&streamStarted,
+			reqLog,
+			nil,
+		)
+		if admissionErr != nil {
+			reqLog.Warn("openai.http_recovery_eligibility_check_failed", zap.Error(admissionErr))
+			if !failoverClientGone(c) {
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability", streamStarted)
+			}
+			return
+		}
+		if httpRecovery.TargetAccountID > 0 && (slotResult == openAISlotAcquireRecoveryUnavailable || slotResult == openAISlotAcquireProfitVetoed) {
+			action := httpRecovery.finishTargetAndAdvanceFailover(h, recoveryFailover)
+			if action == openAIHTTPRecoveryStop {
+				h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+				return
+			}
+			continue
+		}
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
@@ -314,6 +400,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if slotResult != openAISlotAcquireOK {
 			return
 		}
+		account = selection.Account
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
@@ -328,6 +415,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			forwardBody = openAIModelMappedBody(poolPolicyBody, attemptPolicy.Mapping.Mapped, attemptPolicy.Mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 		}
 		writerSizeBeforeForward := c.Writer.Size()
+		openAIWriterSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -340,8 +428,24 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
-			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
+			forwardCtx = service.ContextWithSelectionProfitGate(forwardCtx, selection)
+			return h.gatewayService.ForwardAsChatCompletions(httpRecovery.context(forwardCtx), c, account, forwardBody, promptCacheKey, "")
 		}()
+		sourceAction, sourceReadErr := httpRecovery.finishTargetAfterSourceValidationError(h, err, recoveryFailover)
+		if sourceReadErr != nil {
+			reqLog.Warn("openai.http_recovery_source_read_failed", zap.Error(sourceReadErr))
+			if !failoverClientGone(c) {
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Unable to check account availability", streamStarted)
+			}
+			return
+		}
+		if sourceAction == openAIHTTPRecoveryStop {
+			h.handleFailoverExhausted(c, httpRecovery.Failure, streamStarted)
+			return
+		}
+		if sourceAction == openAIHTTPRecoveryFailover {
+			continue
+		}
 		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyChat = body
@@ -363,8 +467,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
-		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
-		// 入账；failover 错误恒定 result=nil，不会重复计费。
+		// #5148：普通错误携带上游已计量的部分 result 时继续入账。
+		// 进入恢复分支的尝试会提前继续或返回，不调用此提交闭包。
 		submitChatUsage := func(res *service.OpenAIForwardResult, forwardErr error) {
 			if res == nil {
 				return
@@ -432,10 +536,17 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						)
 						return
 					}
-					if c.Writer.Size() != writerSizeBeforeForward {
+					forwardMayFailover := c.Writer.Size() == writerSizeBeforeForward
+					if openAIHTTPRecoveryHasDeviceSource(failoverErr.ResultSource) {
+						forwardMayFailover = openAIForwardMayFailover(c, openAIWriterSizeBeforeForward, failoverErr)
+					}
+					if !forwardMayFailover {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
@@ -444,8 +555,26 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					// Pool mode: retry on the same account
-					if failoverErr.RetryableOnSameAccount {
+					recoveryAction, recoveryDelay := httpRecovery.planAndConsumeRetry(account, failoverErr)
+					if recoveryAction == openAIHTTPRecoveryStop {
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					if recoveryAction == openAIHTTPRecoveryRetry {
+						reqLog.Warn("openai_chat_completions.device_http_recovery_wait",
+							zap.Int64("account_id", account.ID),
+							zap.Int("status", failoverErr.StatusCode),
+							zap.Duration("delay", recoveryDelay),
+						)
+						select {
+						case <-c.Request.Context().Done():
+							return
+						case <-time.After(recoveryDelay):
+						}
+						continue
+					}
+					// Other failures retain the official retry budgets.
+					if recoveryAction == openAIHTTPRecoveryOfficial && failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 							sameAccountRetryCount[account.ID]++
@@ -475,7 +604,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						return
 					}
 					switchCount++
-					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+					if h.gatewayService.ShouldStopOpenAIHTTPRecoveryFailover(account, failoverErr, switchCount, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -489,7 +618,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					continue
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
-				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				writerSizeForError := writerSizeBeforeForward
+				if result != nil && openAIHTTPRecoveryHasDeviceSource(result.ResultSource) {
+					writerSizeForError = openAIWriterSizeBeforeForward
+				}
+				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeForError, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
 					wroteFallback = h.ensureOpenAIStreamReadErrorResponse(c, err, streamStarted)

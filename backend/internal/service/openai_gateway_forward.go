@@ -22,6 +22,9 @@ import (
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, account); err != nil {
+		return nil, err
+	}
 	preserveNativeInput := PreserveOpenAINativeDeviceInput(c, account)
 	originalVerbosity := ""
 	if preserveNativeInput {
@@ -471,12 +474,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	isCompactRequest := compactPath
 	requestedModel := reqModel
-	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, requestedModel, isCompactRequest)
-	if isCompactRequest {
-		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
-			upstreamModel = compactModel
-		}
-	}
+	billingModel, upstreamModel := s.resolveOpenAIResponsesInitialMappedModels(account, requestedModel, isCompactRequest)
 	instructionsEmpty := requestView.InstructionsEmpty
 	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses && !preserveNativeInput {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
@@ -1471,7 +1469,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				)
 				continue
 			}
-			if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+			if s.shouldFailoverOpenAIUpstreamResponseForSource(ctx, actualSource, account, resp.StatusCode, resp.Header, upstreamMsg, respBody) {
 				upstreamDetail := ""
 				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 					maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -1496,6 +1494,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				shouldDisable := s.handleFailoverSideEffectsForSource(responseCtx, actualSource, resp, account, respBody, upstreamModel)
 				retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
 				return nil, s.newOpenAIAccountFailoverErrorForSource(
+					ctx,
 					actualSource,
 					account,
 					resp.StatusCode,
@@ -1585,7 +1584,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						_ = resp.Body.Close()
 					}
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if s.shouldFailoverOpenAIUpstreamResponse(account, compactResp.StatusCode, signal.message, compactBody) {
+					if s.shouldFailoverOpenAIUpstreamResponseForSource(ctx, actualSource, account, compactResp.StatusCode, compactResp.Header, signal.message, compactBody) {
 						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 							ProxyID:            opsUpstreamProxyID(account),
 							ProxyName:          opsUpstreamProxyName(account),
@@ -1600,6 +1599,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						shouldDisable := s.handleFailoverSideEffectsForSource(ctx, actualSource, compactResp, account, compactBody, upstreamModel)
 						retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(compactResp.StatusCode) || isOpenAITransientProcessingError(compactResp.StatusCode, signal.message, compactBody))
 						return nil, s.newOpenAIAccountFailoverErrorForSource(
+							ctx,
 							actualSource,
 							account,
 							compactResp.StatusCode,

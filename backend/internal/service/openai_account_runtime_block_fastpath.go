@@ -115,7 +115,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorForSource(ctx con
 	}
 	// Capacity shedding describes this request, not account health. Keep the
 	// account schedulable while the request-local retry budget handles recovery.
-	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
+	capacityShed := account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody)
+	if openAIHTTPRecoveryEnabled(ctx, source, account) {
+		capacityShed = deviceHTTPCapacity(statusCode, headers, responseBody, "")
+	}
+	if capacityShed {
 		// An explicit model-scoped rule overrides the default retry policy without
 		// turning a request-level overload into an account-wide health failure.
 		model := firstRequestedModel(canonicalModel)
@@ -646,6 +650,29 @@ func (s *OpenAIGatewayService) recordOpenAIOAuth429() {
 }
 
 func (s *OpenAIGatewayService) ShouldStopOpenAIOAuth429Failover(account *Account, statusCode int, failedSwitches int, state *OpenAIOAuth429FailoverState) bool {
+	if shouldStopGrokOAuth429Followup(account, statusCode, failedSwitches, state) {
+		return true
+	}
+	if isGrokOAuthAccount(account) {
+		return false
+	}
+	if statusCode != http.StatusTooManyRequests || !isOpenAIOAuthAccount(account) {
+		return false
+	}
+	// Each OpenAI OAuth candidate has already consumed its full same-account
+	// retry window before reaching this switch point. A global storm is useful
+	// telemetry, but must not prevent trying the bounded next-account budget.
+	return failedSwitches >= openAIOAuth429MaxAccountAttempts
+}
+
+func (s *OpenAIGatewayService) ShouldStopOpenAIHTTPRecoveryFailover(account *Account, failure *UpstreamFailoverError, failedSwitches int, state *OpenAIOAuth429FailoverState) bool {
+	if failure.DeviceHTTPCapacity {
+		return shouldStopGrokOAuth429Followup(account, failure.StatusCode, failedSwitches, state)
+	}
+	return s.ShouldStopOpenAIOAuth429Failover(account, failure.StatusCode, failedSwitches, state)
+}
+
+func shouldStopGrokOAuth429Followup(account *Account, statusCode int, failedSwitches int, state *OpenAIOAuth429FailoverState) bool {
 	if failedSwitches < openAIOAuth429StormMaxAccountSwitches {
 		return false
 	}
@@ -666,11 +693,5 @@ func (s *OpenAIGatewayService) ShouldStopOpenAIOAuth429Failover(account *Account
 		}
 		return false
 	}
-	if statusCode != http.StatusTooManyRequests || !isOpenAIOAuthAccount(account) {
-		return false
-	}
-	// Each OpenAI OAuth candidate has already consumed its full same-account
-	// retry window before reaching this switch point. A global storm is useful
-	// telemetry, but must not prevent trying the bounded next-account budget.
-	return failedSwitches >= openAIOAuth429MaxAccountAttempts
+	return false
 }

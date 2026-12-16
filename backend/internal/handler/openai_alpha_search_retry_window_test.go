@@ -179,6 +179,9 @@ data: {"type":"response.completed","response":{"id":"resp_completed_search","sta
 				var failover *service.UpstreamFailoverError
 				require.ErrorAs(t, err, &failover)
 				require.Equal(t, http.StatusTooManyRequests, failover.StatusCode)
+				require.NotNil(t, failover.ResultSource)
+				require.Equal(t, account.ID, failover.ResultSource.Selected.ID)
+				require.Equal(t, account.Credentials["access_token"], failover.ResultSource.Credential.GetOpenAIAccessToken())
 				require.False(t, failover.SameAccountRetryDeadline.IsZero())
 				return failover
 			}
@@ -226,6 +229,8 @@ data: {"type":"response.completed","response":{"id":"resp_completed_search","sta
 				require.Equal(t, model, gjson.GetBytes(request.Body, "model").String())
 				require.Equal(t, "Bearer "+account.GetOpenAIAccessToken(), request.Headers.Get("Authorization"))
 			}
+			require.Equal(t, original.ResultSource.Selected.ID, following.ResultSource.Selected.ID)
+			require.Equal(t, original.ResultSource.Credential.GetOpenAIAccessToken(), following.ResultSource.Credential.GetOpenAIAccessToken())
 			if scenario.searchSucceeds {
 				require.True(t, following.SameAccountRetryDeadline.After(original.SameAccountRetryDeadline), "a successful search must clear the original window")
 			} else {

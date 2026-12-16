@@ -231,7 +231,7 @@ func TestEvaluateCompositePoolAttemptPolicy_QuotaDeniedBlocksBeforeForward(t *te
 	apiKey := &service.APIKey{GroupID: &[]int64{1}[0], Group: &service.Group{ID: 1, Platform: service.PlatformComposite}, User: &service.User{ID: 42}}
 
 	attempt := evaluateCompositePoolAttemptPolicy(
-		base, billing, nil, apiKey, nil, &service.Account{Platform: "openai"}, "gpt-4", false)
+		base, billing, nil, apiKey, nil, &service.Account{Platform: "openai"}, "gpt-4", false, nil)
 
 	require.ErrorIs(t, attempt.Failure.QuotaErr, service.ErrUserPlatformDailyQuotaExhausted)
 	require.True(t, attempt.Failure.denied())
@@ -270,13 +270,13 @@ func TestEvaluateCompositePoolAttemptPolicy_ChannelRestrictionDeniesSelectedPlat
 
 	// openai 账号 + openai 作用域内的模型 → 放行且映射直通。
 	allowed := evaluateCompositePoolAttemptPolicy(
-		base, billing, gateway, apiKey, nil, &service.Account{Platform: service.PlatformOpenAI}, "gpt-4", false)
+		base, billing, gateway, apiKey, nil, &service.Account{Platform: service.PlatformOpenAI}, "gpt-4", false, nil)
 	require.False(t, allowed.Failure.denied())
 
 	// deepseek 账号：gpt-4 不在 deepseek 作用域定价内 → 渠道限制拒绝该平台，
 	// 且不能把 openai 行跨平台扫进来误放行。
 	denied := evaluateCompositePoolAttemptPolicy(
-		base, billing, gateway, apiKey, nil, &service.Account{Platform: service.PlatformDeepseek}, "gpt-4", false)
+		base, billing, gateway, apiKey, nil, &service.Account{Platform: service.PlatformDeepseek}, "gpt-4", false, nil)
 	require.NoError(t, denied.Failure.QuotaErr)
 	require.True(t, denied.Failure.ChannelRestricted)
 	require.False(t, denied.Mapping.Mapped,
@@ -319,4 +319,114 @@ func TestCompositePoolAttemptChannelPolicyIsPureAndLazy(t *testing.T) {
 	require.False(t, mapping.Mapped)
 	require.LessOrEqual(t, repo.listAllCnt, 1,
 		"channel cache must be built lazily once; repeat checks must read the in-process snapshot")
+}
+
+func TestDeviceHTTPRecoveryCompositeAttemptUsesItsActualMessagesPipeline(t *testing.T) {
+	const groupID = int64(4313)
+	const publicModel = "gpt-5.4"
+	const channelModel = "route[1m]"
+	const wireModel = "gpt-5.4-mini"
+	const useCompactMapping = false
+	for _, scenario := range []struct {
+		name          string
+		billingSource string
+		allowedModel  string
+		wantDenied    bool
+	}{
+		{
+			name:          "upstream pricing admits the model after generic Messages parsing",
+			billingSource: service.BillingModelSourceUpstream,
+			allowedModel:  wireModel,
+		},
+		{
+			name:          "upstream pricing rejects the pre-parse account mapping",
+			billingSource: service.BillingModelSourceUpstream,
+			allowedModel:  publicModel,
+			wantDenied:    true,
+		},
+		{
+			name:          "response dispatch pricing keeps the literal channel model",
+			billingSource: service.BillingModelSourceResponse,
+			allowedModel:  channelModel,
+		},
+		{
+			name:          "requested pricing keeps the client public model",
+			billingSource: service.BillingModelSourceRequested,
+			allowedModel:  publicModel,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			channelService := service.NewChannelService(&poolAttemptFakeChannelRepo{
+				channels: []service.Channel{
+					{
+						ID:                 1,
+						Status:             service.StatusActive,
+						GroupIDs:           []int64{groupID},
+						RestrictModels:     true,
+						BillingModelSource: scenario.billingSource,
+						ModelMapping: map[string]map[string]string{
+							service.PlatformOpenAI: {publicModel: channelModel},
+						},
+						ModelPricing: []service.ChannelModelPricing{
+							{
+								Platform: service.PlatformOpenAI,
+								Models:   []string{scenario.allowedModel},
+							},
+						},
+					},
+				},
+				platforms: map[int64]string{groupID: service.PlatformComposite},
+			}, nil, nil, nil, nil)
+			gateway := service.NewOpenAIGatewayService(
+				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+				nil, nil, nil, nil, nil, channelService, nil, nil, nil,
+			)
+			account := &service.Account{
+				Platform: service.PlatformOpenAI,
+				Type:     service.AccountTypeOAuth,
+				Credentials: map[string]any{
+					"model_mapping": map[string]any{
+						publicModel:  publicModel,
+						channelModel: publicModel,
+						"route":      wireModel,
+					},
+				},
+			}
+			groupIdentifier := groupID
+			apiKey := &service.APIKey{
+				GroupID: &groupIdentifier,
+				Group: &service.Group{
+					ID:       groupID,
+					Platform: service.PlatformComposite,
+				},
+			}
+			request := service.OpenAIAccountScheduleRequest{
+				GroupID:        apiKey.GroupID,
+				RequestedModel: publicModel,
+				HTTPRecoveryModel: service.OpenAIHTTPRecoveryModel{
+					ClientRequestedModel: publicModel,
+					ChannelInputModel:    publicModel,
+					Endpoint:             service.OpenAIHTTPRecoveryGenericMessages,
+				},
+			}
+			base := service.WithCompositeCandidatePlatforms(context.Background(), []string{service.PlatformOpenAI, service.PlatformAnthropic})
+			attempt := evaluateCompositePoolAttemptPolicy(
+				base,
+				nil,
+				gateway,
+				apiKey,
+				nil,
+				account,
+				publicModel,
+				useCompactMapping,
+				&request,
+			)
+			require.NoError(t, attempt.Failure.QuotaErr)
+			require.Equal(t, scenario.wantDenied, attempt.Failure.ChannelRestricted)
+			require.Equal(t, scenario.wantDenied, attempt.Failure.AccountChannelRestricted)
+			require.Equal(t, channelModel, attempt.Mapping.MappedModel)
+			_, resolved := service.ResolvedTargetPlatformFromContext(base)
+			require.False(t, resolved)
+		})
+	}
 }

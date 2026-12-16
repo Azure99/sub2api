@@ -78,6 +78,16 @@ func (repo *rateLimitAccountRepoStub) SetOpenAIMissingRefreshTokenErrorIfUnchang
 	return true, repo.SetError(ctx, source.ID, reason)
 }
 
+func (repo *httpRecoveryProviderRepository) SetOpenAIMissingRefreshTokenErrorIfUnchanged(ctx context.Context, source *Account, reason string) (bool, error) {
+	if !sameOpenAIRefreshAuthentication(source, repo.current) {
+		return false, nil
+	}
+	if !reflect.DeepEqual(source.Credentials["expires_at"], repo.current.Credentials["expires_at"]) {
+		return false, nil
+	}
+	return repo.SetOpenAIDeviceRefreshErrorIfUnchanged(ctx, source, reason)
+}
+
 func (r *tokenRefreshAccountRepo) SetOpenAIOAuthRefreshErrorIfUnchanged(ctx context.Context, source *Account, reason string) (bool, error) {
 	current := r.accountsByID[source.ID]
 	if current == nil {

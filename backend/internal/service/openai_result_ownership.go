@@ -177,12 +177,18 @@ func matchOpenAIResultOwnerFact(before, after *Account) bool {
 }
 
 func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selected *Account) (string, *OpenAIResultSource, error) {
+	if err := validateOpenAIHTTPRecoverySelectedAccount(ctx, selected); err != nil {
+		return "", nil, err
+	}
 	if selected.Platform != PlatformOpenAI || selected.GetCodexFingerprintMode() != codexFingerprintDevice || !selected.IsOpenAIOAuth() {
 		token, _, err := s.GetAccessToken(ctx, selected)
 		return token, nil, err
 	}
 	credential, err := resolveCredentialAccount(ctx, s.accountRepo, selected)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := validateOpenAIHTTPRecoveryParsedCredentials(ctx, selected, credential); err != nil {
 		return "", nil, err
 	}
 	if selected.IsShadow() && openAIAttemptCredentials(ctx, selected) == nil {
@@ -206,6 +212,9 @@ func (s *OpenAIGatewayService) getOpenAIResultToken(ctx context.Context, selecte
 	source := &OpenAIResultSource{
 		Selected:   snapshotOAuthRefreshAccount(selected),
 		Credential: snapshotOAuthRefreshAccount(actual),
+	}
+	if err := s.readAndValidateOpenAIHTTPRecoverySource(ctx, source); err != nil {
+		return "", nil, err
 	}
 	return token, source, nil
 }

@@ -32,6 +32,9 @@ func (s *OpenAIGatewayService) prepareCodexAccountIdentitySource(ctx context.Con
 		}
 		source = resolved
 	}
+	if err := validateOpenAIHTTPRecoveryParsedCredentials(ctx, account, source); err != nil {
+		return nil, err
+	}
 	if c != nil {
 		c.Set(codexAccountIdentitySourceContextKey, source)
 	}
