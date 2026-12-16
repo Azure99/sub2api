@@ -274,38 +274,43 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	// would allow sequential duplicate registrations after the first writer
 	// has already persisted a new task.
 	if repo != nil && credAccount.ID > 0 {
-		if refreshed, refreshErr := repo.GetByID(ctx, credAccount.ID); refreshErr == nil && refreshed != nil {
-			if refreshed.IsShadow() {
-				if resolved, resolveErr := resolveCredentialAccount(ctx, repo, refreshed); resolveErr == nil && resolved != nil {
-					refreshed = resolved
-				}
-			}
-			if refreshed.IsOpenAIAgentIdentity() {
-				credAccount = refreshed
-				if !account.IsShadow() {
-					account.Credentials = shallowCopyMap(credAccount.Credentials)
-				}
-			}
+		refreshed, err := repo.GetByID(ctx, credAccount.ID)
+		if err != nil {
+			return fmt.Errorf("read agent identity credentials before task registration: %w", err)
 		}
+		if refreshed == nil || refreshed.IsShadow() || !refreshed.IsOpenAIAgentIdentity() {
+			return errors.New("agent identity credentials changed before task registration")
+		}
+		credAccount = refreshed
 	}
 	currentTaskID = strings.TrimSpace(credAccount.GetCredential("task_id"))
 	if currentTaskID != "" && (expectedTaskID == "" || currentTaskID != expectedTaskID) {
+		if !account.IsShadow() {
+			account.Credentials = shallowCopyMap(credAccount.Credentials)
+		}
 		return nil
 	}
-	newTaskID, err := registerAgentIdentityTask(ctx, credAccount)
+	conditionalRepo, ok := repo.(OpenAIOAuthRefreshSuccessRepository)
+	if !ok {
+		return errors.New("account repository does not support conditional agent identity credential writes")
+	}
+	expected := snapshotOAuthRefreshAccount(credAccount)
+	newTaskID, err := registerAgentIdentityTask(ctx, expected)
 	if err != nil {
 		return err
 	}
-	credentials := make(map[string]any, len(credAccount.Credentials)+1)
-	for key, value := range credAccount.Credentials {
-		credentials[key] = value
-	}
+	credentials := shallowCopyMap(expected.Credentials)
 	credentials["task_id"] = newTaskID
-	if err := persistAccountCredentials(ctx, repo, credAccount, credentials); err != nil {
-		return err
+	applied, err := conditionalRepo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, expected, credentials)
+	if err != nil {
+		return fmt.Errorf("persist agent identity task registration: %w", err)
 	}
+	if !applied {
+		return errors.New("agent identity credentials changed during task registration")
+	}
+	credAccount.Credentials = shallowCopyMap(credentials)
 	if !account.IsShadow() && account != credAccount {
-		account.Credentials = shallowCopyMap(credAccount.Credentials)
+		account.Credentials = shallowCopyMap(credentials)
 	}
 	if wsInvalidator != nil {
 		wsInvalidator.InvalidateAgentIdentityWSConnections(credAccount.ID)

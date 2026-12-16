@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -137,13 +138,13 @@ func TestEnsureAgentIdentityTaskPersistsAndRedactsCredentials(t *testing.T) {
 	openAIAgentIdentityAuthAPIBaseURL = server.URL
 	t.Cleanup(func() { openAIAgentIdentityAuthAPIBaseURL = oldBase })
 
-	repo := &agentIdentityCredentialsRepo{}
 	account := &Account{ID: 7, Type: AccountTypeOAuth, Platform: PlatformOpenAI, Credentials: map[string]any{
 		"auth_mode":          OpenAIAuthModeAgentIdentity,
 		"agent_runtime_id":   key.runtimeID,
 		"agent_private_key":  privateKey,
 		"chatgpt_account_id": "account-test",
 	}}
+	repo := &agentIdentityCredentialsRepo{account: snapshotOAuthRefreshAccount(account)}
 	service := &OpenAIGatewayService{accountRepo: repo}
 	require.NoError(t, service.ensureAgentIdentityTask(context.Background(), account, ""))
 	require.Equal(t, "task-persisted", account.GetCredential("task_id"))
@@ -205,13 +206,16 @@ func cloneAgentIdentityTestAccount(account *Account) *Account {
 
 type agentIdentityCredentialsRepo struct {
 	AccountRepository
+	OpenAIOAuthRefreshSuccessRepository
 	credentials map[string]any
 	account     *Account
 	mu          sync.Mutex
 }
 
 func (r *agentIdentityCredentialsRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
-	return r.account, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshotOAuthRefreshAccount(r.account), nil
 }
 
 func (r *agentIdentityCredentialsRepo) UpdateCredentials(_ context.Context, _ int64, credentials map[string]any) error {
@@ -226,4 +230,15 @@ func mustAgentIdentityJSON(t *testing.T, value any) []byte {
 	encoded, err := json.Marshal(value)
 	require.NoError(t, err)
 	return encoded
+}
+
+func (r *agentIdentityCredentialsRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(_ context.Context, expected *Account, credentials map[string]any) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !reflect.DeepEqual(r.account.Credentials, expected.Credentials) {
+		return false, nil
+	}
+	r.credentials = shallowCopyMap(credentials)
+	r.account.Credentials = shallowCopyMap(credentials)
+	return true, nil
 }

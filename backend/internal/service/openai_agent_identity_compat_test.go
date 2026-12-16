@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -501,6 +502,7 @@ func decodeAgentAssertionTask(t *testing.T, header string) string {
 
 type agentIdentityForwardRepo struct {
 	AccountRepository
+	OpenAIOAuthRefreshSuccessRepository
 	account *Account
 }
 
@@ -514,6 +516,7 @@ func (r *agentIdentityWSInvalidationRecorder) InvalidateAgentIdentityWSConnectio
 
 type accountTestAgentIdentityRepo struct {
 	AccountRepository
+	OpenAIOAuthRefreshSuccessRepository
 	account       *Account
 	setErrorCalls int
 }
@@ -543,4 +546,20 @@ func (r *agentIdentityForwardRepo) GetByID(_ context.Context, _ int64) (*Account
 func (r *agentIdentityForwardRepo) UpdateCredentials(_ context.Context, _ int64, credentials map[string]any) error {
 	r.account.Credentials = credentials
 	return nil
+}
+
+func (r *agentIdentityForwardRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(_ context.Context, expected *Account, credentials map[string]any) (bool, error) {
+	if !reflect.DeepEqual(r.account.Credentials, expected.Credentials) {
+		return false, nil
+	}
+	r.account.Credentials = shallowCopyMap(credentials)
+	return true, nil
+}
+
+func (r *accountTestAgentIdentityRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(_ context.Context, expected *Account, credentials map[string]any) (bool, error) {
+	if !reflect.DeepEqual(r.account.Credentials, expected.Credentials) {
+		return false, nil
+	}
+	r.account.Credentials = shallowCopyMap(credentials)
+	return true, nil
 }

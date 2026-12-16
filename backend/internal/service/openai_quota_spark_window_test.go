@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 // stubQuotaAccountRepo 是多账号 AccountRepository stub，仅实现 GetByID。
 type stubQuotaAccountRepo struct {
 	AccountRepository
+	OpenAIOAuthRefreshSuccessRepository
 	accounts         map[int64]*Account
 	extraUpdates     map[int64]map[string]any
 	extraUpdateCalls int
@@ -788,4 +790,18 @@ func TestQueryUsageShadowResolve_EndToEnd(t *testing.T) {
 	require.NotNil(t, usage)
 	require.Equal(t, "org-e2e-parent", capturedAccountID,
 		"upstream should receive parent's chatgpt-account-id; got: %s", capturedAccountID)
+}
+
+func (r *stubQuotaAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, expected *Account, credentials map[string]any) (bool, error) {
+	current, err := r.GetByID(ctx, expected.ID)
+	if err != nil {
+		return false, err
+	}
+	if !reflect.DeepEqual(current.Credentials, expected.Credentials) {
+		return false, nil
+	}
+	if err := r.UpdateCredentials(ctx, expected.ID, credentials); err != nil {
+		return false, err
+	}
+	return true, nil
 }
