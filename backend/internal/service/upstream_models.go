@@ -1228,7 +1228,16 @@ func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Contex
 	if account.IsOpenAIOAuth() {
 		return s.buildOpenAIOAuthUpstreamModelsRequest(ctx, account)
 	}
-	return buildOpenAIAPIKeyModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+	req, err := buildOpenAIAPIKeyModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+		req = req.WithContext(context.WithValue(req.Context(), openAIModelsResultSourceContextKey{}, source))
+	}
+	return req, nil
 }
 
 // buildOpenAIAPIKeyModelsRequest is shared by admin discovery and public model
@@ -1320,10 +1329,7 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 
-	source := openAIAuxResultSource(account, credentialAccount)
-	if source != nil {
-		req = req.WithContext(context.WithValue(req.Context(), openAIModelsResultSourceContextKey{}, source))
-	}
+	source := openAIResultSourceForAttempt(account, credentialAccount)
 	identity := resolveCodexOutboundIdentity(credentialAccount.GetOpenAIUserAgent())
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Originator", identity.originator)
@@ -1331,10 +1337,16 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	req.Header.Set("Version", identity.version)
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
-	if source != nil {
+	if OpenAIStrictResultSource(source) != nil {
 		enforceCodexIdentityHeadersWithUA(req.Header, "")
 	} else {
 		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	}
+	if source != nil {
+		if !credentialAccount.IsOpenAIAgentIdentity() {
+			source.SentBearer = strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+		}
+		req = req.WithContext(context.WithValue(req.Context(), openAIModelsResultSourceContextKey{}, source))
 	}
 	return req, nil
 }
@@ -1433,7 +1445,8 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 type openAIModelsResultSourceContextKey struct{}
 
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	if source, _ := req.Context().Value(openAIModelsResultSourceContextKey{}).(*OpenAIResultSource); source != nil {
+	source, _ := req.Context().Value(openAIModelsResultSourceContextKey{}).(*OpenAIResultSource)
+	if OpenAIStrictResultSource(source) != nil {
 		return doOpenAIDeviceUpstream(s.httpUpstream, req, proxyURL, account)
 	}
 	if s.tlsFPProfileService == nil {

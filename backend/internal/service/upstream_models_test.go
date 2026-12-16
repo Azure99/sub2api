@@ -63,6 +63,7 @@ func TestFetchModelsDevMetadataAnthropicOAuthAndSetupToken(t *testing.T) {
 
 type upstreamModelMetadataRepoStub struct {
 	AccountRepository
+	OpenAIResultRepository
 	accountID int64
 	updates   map[string]any
 	err       error
@@ -83,6 +84,11 @@ func (r *upstreamModelMetadataRepoStub) UpdateExtra(_ context.Context, id int64,
 	r.accountID = id
 	r.updates = updates
 	return r.err
+}
+
+func (r *upstreamModelMetadataRepoStub) UpdateOpenAIResultUsage(ctx context.Context, source *OpenAIResultSource, updates map[string]any) (OpenAIResultWrite, error) {
+	err := r.UpdateExtra(ctx, source.Selected.ID, updates)
+	return OpenAIResultWrite{Matched: err == nil}, err
 }
 
 func (r *upstreamModelMetadataRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
