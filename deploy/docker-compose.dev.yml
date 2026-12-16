@@ -16,6 +16,7 @@ services:
       args:
         NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}
     container_name: sub2api-dev
+    stop_grace_period: 230s
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

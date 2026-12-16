@@ -282,6 +282,8 @@ The web interface will:
 
 #### Useful Commands
 
+Before planned maintenance, finish backup and restore jobs and ensure the installed unit has `TimeoutStopSec=230s`. Existing customized units need a systemd override and `daemon-reload`; updating only the binary does not update this setting. See [deployment service management](deploy/README.md#service-management) for the commands and the application's total 200-second SIGTERM budget.
+
 ```bash
 # Check status
 sudo systemctl status sub2api
@@ -429,6 +431,8 @@ docker compose -f docker-compose.local.yml up -d
 
 #### Easy Migration (Local Directory Version)
 
+Before stopping or restarting, finish active backup and restore jobs. Normal SIGTERM waits up to 200 seconds in total for HTTP handlers, then runs the existing cleanup. The supplied application container has a 230-second stop grace period; this does not cover every cleanup task or requests that still need more than 200 seconds. Linux runtime Web UI restart uses the same application shutdown path; its separate health wait and the external stop commands are described in [the Codex deployment notes](docs/CODEX_DEVICE_HTTP.md#计划停机与重启).
+
 When using `docker-compose.local.yml`, migrate to a new server easily:
 
 ```bash
@@ -453,7 +457,7 @@ docker compose -f docker-compose.local.yml up -d
 docker compose -f docker-compose.local.yml down
 
 # Restart
-docker compose -f docker-compose.local.yml restart
+docker compose -f docker-compose.local.yml restart --timeout 230 sub2api
 
 # View all logs
 docker compose -f docker-compose.local.yml logs -f

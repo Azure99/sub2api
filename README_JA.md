@@ -276,6 +276,8 @@ Web インターフェースでは以下が可能です:
 
 #### よく使うコマンド
 
+計画メンテナンスの前にバックアップと復元を完了し、インストール済みユニットに `TimeoutStopSec=230s` があることを確認してください。既存のカスタムユニットには systemd override と `daemon-reload` が必要です。バイナリだけの更新ではこの設定は変わりません。通常の SIGTERM に対するアプリケーションの総待機時間は200秒です。具体的なコマンドは[デプロイのサービス管理](deploy/README.md#service-management)を参照してください。
+
 ```bash
 # ステータスを確認
 sudo systemctl status sub2api
@@ -423,6 +425,8 @@ docker compose -f docker-compose.local.yml up -d
 
 #### 簡単な移行（ローカルディレクトリバージョン）
 
+停止・再起動の前に、実行中のバックアップと復元を完了してください。通常の SIGTERM では HTTP handler 全体に最大200秒の待機時間を設け、その後に既存の Cleanup を実行します。付属のアプリケーションコンテナの停止猶予は230秒です。すべての Cleanup や残り200秒を超えるリクエストを完了する保証ではありません。Linux の通常稼働中の Web UI 再起動も同じアプリケーション停止処理を使用します。別途設けたヘルスチェックの待機と外部停止コマンドは[Codex のデプロイ説明](docs/CODEX_DEVICE_HTTP.md#计划停机与重启)を参照してください。
+
 `docker-compose.local.yml` を使用している場合、新しいサーバーへの移行が簡単です:
 
 ```bash
@@ -447,7 +451,7 @@ docker compose -f docker-compose.local.yml up -d
 docker compose -f docker-compose.local.yml down
 
 # 再起動
-docker compose -f docker-compose.local.yml restart
+docker compose -f docker-compose.local.yml restart --timeout 230 sub2api
 
 # すべてのログを表示
 docker compose -f docker-compose.local.yml logs -f

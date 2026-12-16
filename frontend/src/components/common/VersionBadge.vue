@@ -44,7 +44,7 @@
             <button
               @click="refreshVersion(true)"
               class="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-dark-200"
-              :disabled="loading"
+              :disabled="loading || restarting"
               :title="t('version.refresh')"
             >
               <Icon
@@ -182,7 +182,11 @@
                 </div>
 
                 <!-- Restart button with countdown -->
+                <p v-if="restartError" role="alert" class="text-sm text-amber-700 dark:text-amber-300">
+                  {{ restartError }}
+                </p>
                 <button
+                  v-else
                   @click="handleRestart"
                   :disabled="restarting"
                   class="flex w-full items-center justify-center gap-2 rounded-lg bg-green-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-green-600 disabled:cursor-not-allowed disabled:opacity-50"
@@ -654,6 +658,10 @@ import Icon from '@/components/icons/Icon.vue'
 const GITHUB_REPO = 'Wei-Shaw/sub2api'
 // Docker Hub image published by CI (tags carry no "v" prefix, e.g. weishaw/sub2api:0.1.146)
 const DOCKER_IMAGE = 'weishaw/sub2api'
+const RESTART_HEALTH_WAIT_MS = 230_000
+const RESTART_INITIAL_DELAY_SECONDS = 8
+const RESTART_HEALTH_POLL_INTERVAL_MS = 1_000
+const RESTART_HEALTH_REQUEST_TIMEOUT_MS = 5_000
 
 const { t } = useI18n()
 
@@ -684,6 +692,10 @@ const needRestart = ref(false)
 const updateError = ref('')
 const updateSuccess = ref(false)
 const restartCountdown = ref(0)
+const restartError = ref('')
+let restartPollTimer: ReturnType<typeof setTimeout> | undefined
+let restartDeadlineTimer: ReturnType<typeof setTimeout> | undefined
+let restartRequestController: AbortController | undefined
 // Distinguishes the success + restart panel between update and rollback flows
 const successKind = ref<'update' | 'rollback'>('update')
 
@@ -740,7 +752,7 @@ function closeDropdown() {
 }
 
 async function refreshVersion(force = true) {
-  if (!isAdmin.value) return
+  if (!isAdmin.value || restarting.value) return
 
   // Reset update states when refreshing
   updateError.value = ''
@@ -752,9 +764,10 @@ async function refreshVersion(force = true) {
 }
 
 async function handleUpdate() {
-  if (updating.value) return
+  if (updating.value || restarting.value) return
 
   updating.value = true
+  restartError.value = ''
   updateError.value = ''
   updateSuccess.value = false
 
@@ -827,9 +840,10 @@ function formatPublishedAt(publishedAt: string): string {
 
 async function handleRollback() {
   if (!isAdmin.value) return
-  if (rollingBack.value || !selectedRollbackVersion.value) return
+  if (rollingBack.value || restarting.value || !selectedRollbackVersion.value) return
 
   rollingBack.value = true
+  restartError.value = ''
   rollbackError.value = ''
 
   try {
@@ -849,56 +863,81 @@ async function handleRollback() {
 }
 
 async function handleRestart() {
-  if (restarting.value) return
+  if (restarting.value || restartError.value) return
 
   restarting.value = true
-  restartCountdown.value = 8
+  restartCountdown.value = RESTART_INITIAL_DELAY_SECONDS
+  const controller = new AbortController()
+  restartRequestController = controller
+  restartDeadlineTimer = setTimeout(() => {
+    stopRestartWait()
+    restartCountdown.value = 0
+    restartError.value = t('version.restartWaitTimeout')
+  }, RESTART_HEALTH_WAIT_MS)
 
   try {
-    await restartService()
-    // Service will restart, page will reload automatically or show disconnected
+    await restartService({ signal: controller.signal })
   } catch (error) {
-    // Expected - connection will be lost during restart
-    console.log('Service restarting...')
+    if (restartRequestController !== controller) return
+    if (!restarting.value) return
+    const err = error as { status?: number; message?: string }
+    if (err.status !== 0) {
+      stopRestartWait()
+      restartError.value = err.message || t('version.restartFailed')
+      return
+    }
+    // A restart can interrupt the response after the server accepted the request.
   }
 
-  // Start countdown
-  const countdownInterval = setInterval(() => {
-    restartCountdown.value--
-    if (restartCountdown.value <= 0) {
-      clearInterval(countdownInterval)
-      // Try to check if service is back before reload
-      checkServiceAndReload()
-    }
-  }, 1000)
+  if (restartRequestController !== controller) return
+  if (restarting.value) scheduleRestartHealthCheck()
+}
+
+function stopRestartWait() {
+  restarting.value = false
+  if (restartPollTimer !== undefined) clearTimeout(restartPollTimer)
+  if (restartDeadlineTimer !== undefined) clearTimeout(restartDeadlineTimer)
+  restartPollTimer = undefined
+  restartDeadlineTimer = undefined
+  restartRequestController?.abort()
+  restartRequestController = undefined
+}
+
+function scheduleRestartHealthCheck() {
+  restartPollTimer = setTimeout(checkServiceAndReload, RESTART_HEALTH_POLL_INTERVAL_MS)
 }
 
 async function checkServiceAndReload() {
-  const maxRetries = 5
-  const retryDelay = 1000
-
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const response = await fetch('/health', {
-        method: 'GET',
-        cache: 'no-cache'
-      })
-      if (response.ok) {
-        // Service is back, reload page
-        window.location.reload()
-        return
-      }
-    } catch {
-      // Service not ready yet
-    }
-
-    if (i < maxRetries - 1) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
-    }
+  restartPollTimer = undefined
+  if (!restarting.value) return
+  if (restartCountdown.value > 0) restartCountdown.value--
+  if (restartCountdown.value > 0) {
+    scheduleRestartHealthCheck()
+    return
   }
 
-  // After retries, reload anyway
-  window.location.reload()
+  const controller = new AbortController()
+  restartRequestController = controller
+  const requestTimeout = setTimeout(() => controller.abort(), RESTART_HEALTH_REQUEST_TIMEOUT_MS)
+  try {
+    const response = await fetch('/health', {
+      method: 'GET',
+      cache: 'no-cache',
+      signal: controller.signal
+    })
+    if (restartRequestController !== controller) return
+    if (response.ok && restarting.value) {
+      stopRestartWait()
+      window.location.reload()
+      return
+    }
+  } catch {
+    // The service may still be stopping or starting.
+  } finally {
+    clearTimeout(requestTimeout)
+  }
+  if (restartRequestController !== controller) return
+  if (restarting.value) scheduleRestartHealthCheck()
 }
 
 function handleClickOutside(event: MouseEvent) {
@@ -918,6 +957,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopRestartWait()
   document.removeEventListener('click', handleClickOutside)
 })
 </script>

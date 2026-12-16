@@ -12,7 +12,7 @@ vi.mock('../client', () => ({
   },
 }))
 
-import { getRollbackVersions, rollback, type RollbackVersionInfo } from '@/api/admin/system'
+import { getRollbackVersions, restartService, rollback, type RollbackVersionInfo } from '@/api/admin/system'
 
 describe('admin system rollback API', () => {
   beforeEach(() => {
@@ -59,5 +59,15 @@ describe('admin system rollback API', () => {
       undefined,
       { timeout: 15 * 60 * 1000 }
     )
+  })
+
+  it('sends one restart request with the caller abort signal', async () => {
+    const controller = new AbortController()
+    post.mockResolvedValue({ data: { message: 'Service restart initiated' } })
+
+    await restartService({ signal: controller.signal })
+
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith('/admin/system/restart', undefined, { signal: controller.signal })
   })
 })

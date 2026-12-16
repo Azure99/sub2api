@@ -7,6 +7,8 @@ Sub2API is an AI API Gateway Platform for distributing and managing AI product s
 ```bash
 docker run -d \
   --name sub2api \
+  --restart unless-stopped \
+  --stop-timeout 230 \
   -p 8080:8080 \
   -e DATABASE_URL="postgres://user:pass@host:5432/sub2api" \
   -e REDIS_URL="redis://host:6379" \
@@ -21,6 +23,8 @@ version: '3.8'
 services:
   sub2api:
     image: weishaw/sub2api:latest
+    restart: unless-stopped
+    stop_grace_period: 230s
     ports:
       - "8080:8080"
     environment:
@@ -50,6 +54,10 @@ volumes:
 ```
 
 ## Startup and Database Recovery
+
+Before a planned stop or restart, finish active backup and restore jobs. Normal SIGTERM gives HTTP handlers a total 200-second budget, then runs the existing cleanup. Set the application container's stop grace period to 230 seconds as above; for an existing container use `docker stop --timeout 230 sub2api` or `docker restart --timeout 230 sub2api`. Keep PostgreSQL and Redis available until Sub2API exits. This budget does not cover every cleanup task or requests that still need more than 200 seconds. Linux runtime Web UI restart signals the application through the same shutdown path. This internal signal does not start Docker's stop timer; the browser's 230-second health wait is a separate limit and retains a manual refresh message on timeout.
+
+Automatic relaunch after a Web UI restart requires a supervisor or restart policy. The direct-run example uses Docker's `--restart unless-stopped`, matching the Compose application service. Without a restart policy, an internally signaled container exits and stays stopped; the UI cannot start it again.
 
 Sub2API runs database migrations while starting. PostgreSQL may still be
 recovering briefly after a host or Docker daemon restart. The application

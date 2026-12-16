@@ -3,9 +3,13 @@ package admin
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -198,7 +202,8 @@ func (h *SystemHandler) Rollback(c *gin.Context) {
 	})
 }
 
-// RestartService restarts the systemd service
+// RestartService asks the running Linux process to shut down normally.
+// The configured supervisor is responsible for starting the service again.
 // POST /api/v1/admin/system/restart
 func (h *SystemHandler) RestartService(c *gin.Context) {
 	operationID := buildSystemOperationID(c, "restart")
@@ -218,7 +223,18 @@ func (h *SystemHandler) RestartService(c *gin.Context) {
 		go func() {
 			// Wait a moment to ensure the response is sent
 			time.Sleep(500 * time.Millisecond)
-			sysutil.RestartServiceAsync()
+			if runtime.GOOS != "linux" {
+				sysutil.RestartServiceAsync()
+				return
+			}
+			process, err := os.FindProcess(os.Getpid())
+			if err != nil {
+				log.Printf("Failed to find running service for restart: %v", err)
+				return
+			}
+			if err := process.Signal(syscall.SIGTERM); err != nil {
+				log.Printf("Failed to signal running service for restart: %v", err)
+			}
 		}()
 		succeeded = true
 		return gin.H{

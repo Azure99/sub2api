@@ -202,6 +202,8 @@ SELECT
 
 ### Commands
 
+Finish active backup and restore jobs before stopping or restarting. Normal SIGTERM gives all HTTP handlers one total 200-second shutdown budget, followed by the existing cleanup. The application container uses `stop_grace_period: 230s`; direct Docker runs need `--stop-timeout 230`. Existing containers can be stopped with `docker stop --timeout 230 sub2api`. Keep PostgreSQL and Redis running until the application exits. The budget does not cover every cleanup task or a request that still needs more than 200 seconds. Linux runtime Web UI restart also sends SIGTERM to the application. This internal signal does not start Docker's 230-second stop timer; the browser separately waits up to 230 seconds for health and otherwise leaves a manual refresh message. Whole-stack commands below use each service's configured timeout; only application-specific stop/restart commands override it to 230 seconds.
+
 For **local directory version** (docker-compose.local.yml):
 
 ```bash
@@ -215,7 +217,7 @@ docker compose -f docker-compose.local.yml down
 docker compose -f docker-compose.local.yml logs -f sub2api
 
 # Restart Sub2API only
-docker compose -f docker-compose.local.yml restart sub2api
+docker compose -f docker-compose.local.yml restart --timeout 230 sub2api
 
 # Update to latest version
 docker compose -f docker-compose.local.yml pull
@@ -239,7 +241,7 @@ docker compose down
 docker compose logs -f sub2api
 
 # Restart Sub2API only
-docker compose restart sub2api
+docker compose restart --timeout 230 sub2api
 
 # Update to latest version
 docker compose pull
@@ -428,6 +430,8 @@ sudo ./install.sh uninstall
 ```
 
 ### Service Management
+
+Finish backup and restore jobs before planned maintenance. The supplied unit and newly generated installer unit use `TimeoutStopSec=230s` so systemd allows the application's 200-second HTTP shutdown followed by existing cleanup. For an existing customized unit, add `[Service]` / `TimeoutStopSec=230s` with `sudo systemctl edit sub2api`, run `sudo systemctl daemon-reload`, and check `systemctl show sub2api -p TimeoutStopUSec` before stopping or upgrading. Updating only the binary does not update the installed unit. Keep PostgreSQL and Redis available until the application exits; 230 seconds does not cover every cleanup task. Use the external service commands below for normal SIGTERM shutdown.
 
 ```bash
 # Start the service

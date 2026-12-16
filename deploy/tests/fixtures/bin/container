@@ -10,6 +10,7 @@ mkdir -p \
     "${STATE_DIR}/network-subnets" \
     "${STATE_DIR}/volumes" \
     "${STATE_DIR}/create-arguments" \
+    "${STATE_DIR}/stop-arguments" \
     "${STATE_DIR}/env-files" \
     "${STATE_DIR}/unowned/container" \
     "${STATE_DIR}/unowned/network" \
@@ -172,6 +173,7 @@ case "${command}" in
         touch "${STATE_DIR}/running/${1}"
         ;;
     stop)
+        printf '%s\n' "$@" >"${STATE_DIR}/stop-arguments/$(last_argument "$@")"
         for argument in "$@"; do
             case "${argument}" in
                 --time|--signal) skip_next=true ;;

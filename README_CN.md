@@ -308,6 +308,8 @@ sudo systemctl enable sub2api
 
 #### 常用命令
 
+计划维护前先完成备份和恢复，确认已安装的单元设置 `TimeoutStopSec=230s`。已有自定义单元需要设置 systemd override 并执行 `daemon-reload`；只替换二进制不会更新该设置。应用正常 SIGTERM 的总等待预算为200秒，具体命令见[部署服务管理](deploy/README.md#service-management)。
+
 ```bash
 # 查看状态
 sudo systemctl status sub2api
@@ -467,6 +469,8 @@ docker compose -f docker-compose.local.yml up -d
 
 #### 轻松迁移（本地目录版）
 
+停止或重启前，先完成正在进行的备份和恢复。正常 SIGTERM 为所有 HTTP handler 提供总计最多200秒的等待，然后执行既有 Cleanup；所附应用容器的停止宽限为230秒，不覆盖所有 Cleanup 或仍需超过200秒的请求。Linux 运行态 Web UI 重启也进入同一应用停机流程，其独立的健康等待和外部停止命令见[Codex 部署说明](docs/CODEX_DEVICE_HTTP.md#计划停机与重启)。
+
 使用 `docker-compose.local.yml` 时，可以轻松迁移到新服务器：
 
 ```bash
@@ -491,7 +495,7 @@ docker compose -f docker-compose.local.yml up -d
 docker compose -f docker-compose.local.yml down
 
 # 重启
-docker compose -f docker-compose.local.yml restart
+docker compose -f docker-compose.local.yml restart --timeout 230 sub2api
 
 # 查看所有日志
 docker compose -f docker-compose.local.yml logs -f

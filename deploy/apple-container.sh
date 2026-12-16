@@ -620,8 +620,12 @@ stop_container_if_running() {
     fi
     assert_resource_owned container "${container_name}"
     if container_is_running "${container_name}"; then
+        local stop_timeout_seconds=30
+        if [[ "${container_name}" == "${APP_CONTAINER}" ]]; then
+            stop_timeout_seconds=230
+        fi
         info "Stopping ${container_name}..."
-        container stop --time 30 "${container_name}" >/dev/null
+        container stop --time "${stop_timeout_seconds}" "${container_name}" >/dev/null
     fi
 }
 
@@ -632,9 +636,7 @@ delete_container_if_present() {
         return
     fi
     assert_resource_owned container "${container_name}"
-    if container_is_running "${container_name}"; then
-        container stop --time 30 "${container_name}" >/dev/null
-    fi
+    stop_container_if_running "${container_name}"
     info "Deleting ${container_name}..."
     container delete "${container_name}" >/dev/null
 }

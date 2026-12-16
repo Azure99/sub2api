@@ -130,9 +130,29 @@ Codex session 导入更新已有账号也遵守部分换据校验：新 token �
 
 插件主动取得 device PAT 身份时，返回的 bearer、身份头和代理来自同一凭据快照；已经观察到来源变化时会返回错误。PAT 不会自动 refresh，此路径也不自动重试业务请求。
 
+## 计划停机与重启
+
+计划停机前，先完成正在进行的管理备份和恢复，再停止接收新业务和管理请求。正常收到 `SIGTERM` 后，应用用一个总计200秒的 `Server.Shutdown` 预算等待所有 HTTP handler，随后按原顺序执行 `Cleanup`；空闲时会立即结束等待。200秒从本次收到停止信号开始计算，不是每条请求各有200秒。管理并发槽归零不足以确认晚到的用量已经记账，应用退出前应保持 PostgreSQL 和 Redis 可用。
+
+仓库提供的四份 Compose 模板都为 `sub2api` 设置 `stop_grace_period: 230s`。修改现有部署文件后需要重建应用容器才能更新其停止设置；仅 `restart` 不会应用 Compose 配置变化。正式停止和重启命令也显式使用230秒，避免现有容器的较短默认值截断应用等待：
+
+```bash
+docker compose stop --timeout 230 sub2api
+docker compose restart --timeout 230 sub2api
+```
+
+直接运行 Docker 时创建应用容器应带 `--stop-timeout 230`；现有容器使用 `docker stop --timeout 230 sub2api` 或 `docker restart --timeout 230 sub2api`。systemd 的所附模板和新安装生成单元设置 `TimeoutStopSec=230s`；已有自定义单元需要先用 `sudo systemctl edit sub2api` 添加 `[Service]` 下的 `TimeoutStopSec=230s`，执行 `sudo systemctl daemon-reload`，再通过 `systemctl show sub2api -p TimeoutStopUSec` 核对。Apple container 脚本为应用停止设置230秒，PostgreSQL/Redis 保留原30秒。
+
+230秒不是全部 `Cleanup` 的完成保证。仍在执行的备份/恢复停止逻辑可能超过此宽限，因此必须在维护前先完成；从 `SIGTERM` 起仍需超过200秒的业务（例如尚有315秒等待的请求）也可能被截断。
+
+Linux 正常运行态的管理“重启”也向自身发送 `SIGTERM`，进入同一应用等待与清理流程；初次安装 setup 的重启仍沿原有退出流程。内部自发信号不会启动 Docker 的230秒强制停止计时。管理页组件发起一次重启操作，不因健康探测失败或超时重发；保留初始8秒等待后检查 `/health`，在点击起总计230秒的浏览器等待预算内仅在健康检查成功时自动刷新，单次健康请求最多等5秒。明确的 HTTP 拒绝会直接显示原错误，不把原进程健康当作重启成功；等待超时则保留页面、提示手动检查和刷新。既有鉴权401刷新后的请求重放规则不变。此浏览器预算不替代容器停止宽限或备份/恢复前置条件。
+
+进程退出后的自动拉起依赖已有监督：所附 Compose 的 `restart: unless-stopped`、systemd 的 `Restart=always` 或 Apple container 脚本的 supervisor。直接 `docker run` 使用完整管理功能时应同时设置 `--restart unless-stopped`；没有重启策略的容器收到内部信号后只会退出，页面不能替它启动容器。
+
 ## 自动兑换的管理状态
 
 管理页的“自动兑换已登记”对应已有 `resetting` 状态。系统在发送兑换请求前保存该状态；如果随后关闭触发窗口，本次请求可能没有发出，该状态仍保留已登记的尝试事实。它不作取消、已扣卡或兑换成功的判定。已经记录的成功或失败结果可在自动兑换审计日志中核对。
+
 
 ## Spark 影子账号的代理还原
 

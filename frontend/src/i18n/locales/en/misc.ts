@@ -38,6 +38,8 @@ export default {
     restartRequired: 'Please restart the service to apply the update',
     restartNow: 'Restart Now',
     restarting: 'Restarting...',
+    restartFailed: 'The restart request failed. Refresh the page before trying again.',
+    restartWaitTimeout: 'The service has not become healthy within 230 seconds. Refresh this page manually after checking the service.',
     retry: 'Retry',
     rollback: 'Version Rollback',
     rollbackSelectVersion: 'Select a version to roll back to (last 3 versions)',

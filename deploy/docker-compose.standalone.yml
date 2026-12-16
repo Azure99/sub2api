@@ -14,6 +14,7 @@ services:
   sub2api:
     image: weishaw/sub2api:latest
     container_name: sub2api
+    stop_grace_period: 230s
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

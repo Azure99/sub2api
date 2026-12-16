@@ -27,6 +27,15 @@ assert_missing() {
     [[ ! -e "$1" ]] || fail "Expected path to be absent: $1"
 }
 
+assert_stop_timeout() {
+    local container_name=$1
+    local expected_seconds=$2
+    local expected_arguments
+    expected_arguments=$(printf '%s\n' --time "${expected_seconds}" "${container_name}")
+    [[ "$(cat "${STATE_DIR}/stop-arguments/${container_name}")" == "${expected_arguments}" ]] || \
+        fail "${container_name} did not receive the expected ${expected_seconds}-second stop timeout"
+}
+
 export FAKE_CONTAINER_STATE="${STATE_DIR}"
 export PATH="${TEST_DIR}/fixtures/bin:${PATH}"
 export SUB2API_ENV_FILE="${ENV_FILE}"
@@ -64,10 +73,16 @@ grep -q '^APPLE_CONTAINER_SUB2API_IMAGE_ID=fake-image-id$' "${STATE_DIR}/env-fil
 
 "${SCRIPT}" up --recreate
 assert_exists "${STATE_DIR}/running/sub2api-apple"
+assert_stop_timeout sub2api-apple 230
+assert_stop_timeout sub2api-apple-redis 30
+assert_stop_timeout sub2api-apple-postgres 30
 "${SCRIPT}" down
 assert_missing "${STATE_DIR}/running/sub2api-apple"
 assert_missing "${STATE_DIR}/running/sub2api-apple-postgres"
 assert_missing "${STATE_DIR}/running/sub2api-apple-redis"
+assert_stop_timeout sub2api-apple 230
+assert_stop_timeout sub2api-apple-redis 30
+assert_stop_timeout sub2api-apple-postgres 30
 
 "${SCRIPT}" destroy --yes
 assert_missing "${STATE_DIR}/containers/sub2api-apple"

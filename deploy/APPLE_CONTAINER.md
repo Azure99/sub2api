@@ -156,6 +156,8 @@ All three services attach only to the private `sub2api-apple` network. Only the 
 
 The application container is intentionally recreated by every `up` and `restart` operation because dependency VM addresses can change after they stop. Application data remains in `sub2api-apple-data`.
 
+Before `up`, `restart`, `down`, or `destroy`, finish active backup and restore jobs. The script gives the application container 230 seconds to stop, while the existing dependency containers retain their 30-second limits. Its supervisor forwards SIGTERM and waits for the application, whose normal HTTP shutdown has one total 200-second budget before existing cleanup. Keep the dependencies available until the application exits. This does not cover every cleanup task or requests that still need more than 200 seconds. Runtime Web UI restart signals the Linux child, and the existing supervisor relaunches it after exit; that internal signal does not invoke the container stop timer. The browser's separate 230-second health wait leaves a manual refresh message on timeout.
+
 The script checks the published `/health` endpoint from macOS before reporting success. Approve the Local Network prompt on first startup. If the internal probe succeeds but the host-port probe fails with a connection reset, enable Local Network access for `container-runtime-linux`, run `container system stop` followed by `container system start`, and then run `up` again. Runtime upgrades may prompt for permission again.
 
 ## Web UI Updates
