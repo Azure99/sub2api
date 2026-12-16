@@ -38,6 +38,7 @@ describe('UseKeyModal', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     saveAsMock.mockClear()
+    copyToClipboardMock.mockClear()
   })
 
   it('shows only Claude Code for Claude Code-only groups', async () => {
@@ -466,11 +467,40 @@ describe('UseKeyModal', () => {
     expect(claudeConfig).toContain('ANTHROPIC_BASE_URL="https://example.com"')
   })
 
-  it('defaults to API Key Mode with native image generation in OpenAI Codex config', async () => {
+  it.each([
+    {
+      platform: 'macOS / Linux',
+      apiKey: 'sk-test',
+      terminal: 'Terminal',
+      command: "export SUB2API_API_KEY='sk-test'",
+      configPath: '~/.codex/config.toml'
+    },
+    {
+      platform: 'Windows',
+      apiKey: 'sk-test',
+      terminal: 'PowerShell',
+      command: "$env:SUB2API_API_KEY='sk-test'",
+      configPath: '%userprofile%\\.codex\\config.toml'
+    },
+    {
+      platform: 'macOS / Linux',
+      apiKey: "sk-prefix'\"$HOME`id`$(echo expanded)\\key",
+      terminal: 'Terminal',
+      command: "export SUB2API_API_KEY='sk-prefix'\\''\"$HOME`id`$(echo expanded)\\key'",
+      configPath: '~/.codex/config.toml'
+    },
+    {
+      platform: 'Windows',
+      apiKey: "sk-prefix'\"$HOME`id`$(echo expanded)\\key",
+      terminal: 'PowerShell',
+      command: "$env:SUB2API_API_KEY='sk-prefix''\"$HOME`id`$(echo expanded)\\key'",
+      configPath: '%userprofile%\\.codex\\config.toml'
+    }
+  ])('exports the recommended HTTP API key configuration for $platform', async (setup) => {
     const wrapper = mount(UseKeyModal, {
       props: {
         show: true,
-        apiKey: 'sk-test',
+        apiKey: setup.apiKey,
         baseUrl: 'https://example.com/v1',
         platform: 'openai'
       },
@@ -486,37 +516,127 @@ describe('UseKeyModal', () => {
       }
     })
 
+    const platformTab = wrapper.findAll('button').find((button) => button.text().trim() === setup.platform)
+    expect(platformTab).toBeDefined()
+    await platformTab!.trigger('click')
     const apiKeyMode = wrapper.get('[data-testid="codex-auth-mode-api-key"]')
     await nextTick()
 
     const codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
+    expect(codeBlocks).toHaveLength(2)
+    expect(codeBlocks[0]).toBe(setup.command)
+    expect(wrapper.text()).toContain(setup.terminal)
+    expect(wrapper.text()).toContain(setup.configPath)
+    const copyCommandButton = wrapper.findAll('button').find((button) =>
+      button.text().trim() === 'keys.useKeyModal.copy'
+    )
+    expect(copyCommandButton).toBeDefined()
+    await copyCommandButton!.trigger('click')
+    await flushPromises()
+    expect(copyToClipboardMock).toHaveBeenCalledWith(setup.command, 'keys.copied')
     const configToml = codeBlocks.find((content) => content.includes('model_provider = "OpenAI"'))
 
     expect(apiKeyMode.attributes('aria-checked')).toBe('true')
     expect(configToml).toBeDefined()
     expect(configToml).toContain('requires_openai_auth = false')
-    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "live"')
-    expect(configToml).toContain('experimental_bearer_token = "sk-test"')
-    expect(configToml).toContain('http_headers = { "x-openai-actor-authorization" = "local-image-extension" }')
+    expect(configToml?.split('[model_providers.')[0]).toContain('web_search = "cached"')
+    expect(configToml).toContain('env_key = "SUB2API_API_KEY"')
+    expect(configToml).toContain('supports_websockets = false')
+    expect(configToml).toContain('supports_standalone_web_search = true')
+    expect(configToml).toContain(
+      '[model_providers.OpenAI.capabilities]\nremote_compaction = "v2"\ncyber_access_programs = true'
+    )
+    expect(configToml).not.toMatch(/^cyber_access_program =/m)
+    expect(configToml).not.toContain('api_key_cyber_access_programs')
     expect(configToml).toContain('model_catalog_url = "https://example.com/v1/models"')
+    expect(configToml).toContain('check_for_update_on_startup = false')
+    expect(configToml).toContain('[analytics]\nenabled = false')
+    expect(configToml).toContain('[features.async_compaction]\nenabled = false')
+    expect(configToml).toContain('image_generation = false')
+    expect(configToml).toContain('runtime_agent_instances = false')
     expect(configToml).not.toContain('model_catalog_json')
-    expect(configToml).not.toContain('env_key')
-    expect(configToml?.split('[features]\n')[1]).toContain('image_generation = true')
+    expect(configToml).not.toContain(setup.apiKey)
+    expect(configToml).not.toContain('experimental_bearer_token')
+    expect(configToml).not.toContain('x-openai-actor-authorization')
+    expect(configToml).not.toContain('[otel]')
+    expect(configToml).not.toContain('otlp')
+    expect(configToml).not.toContain('plugins = false')
+    expect(configToml).not.toContain('code_mode')
+    expect(configToml).not.toContain('request_max_retries')
     expect(codeBlocks).not.toContain('{\n  "OPENAI_API_KEY": "sk-test"\n}')
-    expect(wrapper.text()).not.toContain('auth.json')
 
     const restartNotice = wrapper.get('[data-testid="codex-api-key-restart-notice"]')
     expect(restartNotice.text()).toContain(
-      'keys.useKeyModal.openai.authModeApiKeyRestartNotice'
+      'keys.useKeyModal.openai.httpApiKeyNotice'
     )
 
     await wrapper.get('[data-testid="codex-auth-mode-legacy"]').trigger('click')
     await nextTick()
 
     expect(wrapper.find('[data-testid="codex-api-key-restart-notice"]').exists()).toBe(false)
-    expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).not.toContain(
-      'x-openai-actor-authorization'
-    )
+    const legacyConfigs = wrapper.findAll('pre code').map((code) => code.text()).join('\n')
+    expect(legacyConfigs).not.toContain('x-openai-actor-authorization')
+    expect(legacyConfigs).not.toContain('cyber_access_programs')
+  })
+
+  it.each([
+    {
+      catalogModel: 'gpt-6.1-sol',
+      catalogDefault: 'medium',
+      supportedEfforts: ['low', 'medium', 'high'],
+      expectedEffort: 'medium'
+    },
+    {
+      catalogModel: 'gpt-5.5',
+      catalogDefault: 'none',
+      supportedEfforts: ['none'],
+      expectedEffort: null
+    }
+  ])('uses the fetched $catalogModel catalog model and its supported reasoning effort', async (catalog) => {
+    const manifest = {
+      models: [
+        {
+          slug: catalog.catalogModel,
+          default_reasoning_level: catalog.catalogDefault,
+          supported_reasoning_levels: catalog.supportedEfforts.map((effort) => ({ effort }))
+        }
+      ]
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(manifest)
+    }))
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'sk-catalog-test',
+        baseUrl: 'https://example.com/v1',
+        platform: 'openai'
+      },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' }
+        }
+      }
+    })
+
+    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
+    await flushPromises()
+
+    const configToml = wrapper.findAll('pre code')
+      .map((code) => code.text())
+      .find((content) => content.includes('model_provider = "OpenAI"'))!
+    expect(configToml).toContain(`model = "${catalog.catalogModel}"`)
+    expect(configToml).toContain(`review_model = "${catalog.catalogModel}"`)
+    if (catalog.expectedEffort) {
+      expect(configToml).toContain(`model_reasoning_effort = "${catalog.expectedEffort}"`)
+    } else {
+      expect(configToml).not.toContain('model_reasoning_effort')
+    }
+    expect(configToml).toContain('env_key = "SUB2API_API_KEY"')
+    expect(configToml).not.toContain('sk-catalog-test')
   })
 
   it('keeps legacy OpenAI Codex WebSocket config available when selected', async () => {
@@ -564,6 +684,7 @@ describe('UseKeyModal', () => {
     expect(configToml).not.toContain('x-openai-actor-authorization')
     expect(configToml).not.toContain('env_key')
     expect(configToml).not.toContain('image_generation')
+    expect(configToml).not.toContain('cyber_access_programs')
     expect(configToml).toContain('supports_websockets = true')
     const features = configToml?.split('[features]\n')[1]?.split('\n[')[0]
     expect(features).toContain('responses_websockets_v2 = true')
@@ -657,7 +778,7 @@ describe('UseKeyModal', () => {
     await nextTick()
 
     expect(wrapper.get('[data-testid="codex-auth-mode-api-key"]').attributes('aria-checked')).toBe('true')
-    expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).toContain('x-openai-actor-authorization')
+    expect(wrapper.findAll('pre code').map((code) => code.text()).join('\n')).toContain('env_key = "SUB2API_API_KEY"')
   })
 
   it('renders GPT-5.4 mini entry in OpenCode config', async () => {
@@ -912,6 +1033,7 @@ describe('UseKeyModal', () => {
       .find((content) => content.includes('[model_providers.sub2api]'))
     expect(unixConfig).toContain('[model_providers.sub2api]\nname = "Sub2API Composite"\nbase_url = "https://example.com/v1"\nmodel_catalog_url = "https://example.com/v1/models"')
     expect(unixConfig).not.toContain('model_catalog_json')
+    expect(unixConfig).not.toContain('cyber_access_programs')
     expect(unixConfig).toContain('env_key = "SUB2API_API_KEY"')
     expect(fetchMock).not.toHaveBeenCalled()
 
@@ -999,6 +1121,7 @@ describe('UseKeyModal', () => {
       expect(config).not.toContain('model_catalog_json')
       expect(config).toContain('base_url = "https://example.com/v1"')
       expect(config).toContain('wire_api = "responses"')
+      expect(config).not.toContain('cyber_access_programs')
     }
   )
 
@@ -1083,6 +1206,11 @@ describe('UseKeyModal', () => {
         expect(configToml).not.toContain('model_catalog_json')
         expect(configToml).toContain('requires_openai_auth = false')
         expect(configToml).not.toContain('client_version')
+        if (transport === 'keys.useKeyModal.cliTabs.codexCli') {
+          expect(configToml).toContain('cyber_access_programs = true')
+        } else {
+          expect(configToml).not.toContain('cyber_access_programs')
+        }
         expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(true)
 
         await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')
@@ -1091,6 +1219,11 @@ describe('UseKeyModal', () => {
           .find((content) => content.includes('model_provider = "OpenAI"'))!
         expect(fileConfig).toContain('model_catalog_json = "~/.codex/codex-models.json"')
         expect(fileConfig).not.toContain('model_catalog_url')
+        if (transport === 'keys.useKeyModal.cliTabs.codexCli') {
+          expect(fileConfig).toContain('cyber_access_programs = true')
+        } else {
+          expect(fileConfig).not.toContain('cyber_access_programs')
+        }
         expect(fileConfig.indexOf('model_catalog_json')).toBeLessThan(fileConfig.indexOf('[model_providers.OpenAI]'))
         await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('remote')
       }

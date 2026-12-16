@@ -1,5 +1,62 @@
 # Codex 0.177.4 普通 HTTP 推荐配置
 
+本说明对应「API 密钥 → 使用密钥 → Codex CLI → API Key 模式」生成的配置。下游使用 Sub2API API Key 和自定义 `OpenAI` provider，经普通 HTTP 调用网关。上游 ChatGPT OAuth 账号需要由管理员配置为 device、关闭透传和 WebSocket；客户端配置本身不会修改这些账号设置。
+
+使用 Spark 影子账号时，母账号也须配置为 device。
+
+## 从页面取得配置
+
+1. 打开 OpenAI 分组中这条 API Key 的「使用密钥」，保留默认 Codex CLI 和 API Key 模式。
+2. 点击「获取目录」。页面沿已有目录选择逻辑，优先使用目录中存在的 `gpt-6.1-sol`，否则选第一个可用模型；`model` 和 `review_model` 使用同一模型。推理强度采用该模型目录中的有效默认值，缺少有效默认值时取其支持的第一个非 `none` 值；没有可用推理强度时不写该项。尚未获取目录时，页面仍显示默认模型示例，因此应先获取目录再复制。
+3. 在准备启动 Codex 的终端中执行页面的 Terminal 或 PowerShell 命令，设置 `SUB2API_API_KEY`。从同一窗口启动 Codex，使它继承环境变量。终端命令包含密钥，复制时应妥善保管。
+4. 把页面的 TOML 保存到用户配置文件 `~/.codex/config.toml`，Windows 默认位置为 `%USERPROFILE%\.codex\config.toml`。若已设置 `CODEX_HOME`，则保存到 `$CODEX_HOME/config.toml`。合并已有配置时，各顶层字段应放在表声明之前，不要把整份示例追加到某个已有表的末尾。
+
+主推荐配置通过 `env_key = "SUB2API_API_KEY"` 读取密钥，TOML 不包含密钥，不生成 `auth.json`，也不注入图片 actor header。provider 的键和显示名称都是大写 `OpenAI`，这是自定义 provider，不能改为内置的小写 `openai`。它明确设置 `requires_openai_auth = false`、`supports_websockets = false`、`supports_standalone_web_search = true`，并在 `[model_providers.OpenAI.capabilities]` 中设置 `remote_compaction = "v2"` 和 `cyber_access_programs = true`。
+
+推荐配置使用 `web_search = "cached"`，关闭 analytics、启动更新检查、runtime agent instances、async compaction 和内置 image generation。插件保留，配置不添加 OTLP exporter。`cached` 搜索在 Codex 具有完整网络权限时可能被客户端提升为 `live`；这是 Codex 的原生权限行为。`[sandbox_workspace_write] network_access = true` 保留当前客户端支持的形式。
+
+## 远程目录与本地文件
+
+管理员应在这条 API Key 所属 OpenAI 分组的编辑页，在「固定账号获取模型列表」区域打开「保留上游隐藏的 Codex 自动模式」（`keep_hidden_auto_modes = true`），保存后重新打开分组核对。这个现有开关独立于「使用特定账号获取模型列表」，也适用于调度器取得的目录；本方案推荐显式打开，系统默认仍为关闭。它保留上游实际提供且已隐藏的 `codex-auto-*` 条目（如 `codex-auto-review`）及原始元数据，继续遵守账号 mapping 和分组 allowlist，不生成上游没有的模型，也不改变普通 `/v1/models` 列表。
+
+默认远程模式导出同源 `model_catalog_url`，客户端使用 provider 的认证读取和刷新目录。URL 不固定 `client_version`，由 Codex 自己发送版本。目录中的未知字段随下载件保留。
+
+选择本地文件后，点击「下载目录」，把 `codex-models.json` 保存到页面标出的路径。TOML 使用 `model_catalog_json = "~/.codex/codex-models.json"`，Windows 同样使用 `~/`。这里的 `~` 是运行 Codex 的当前用户的实际 home；单独设置 `CODEX_HOME` 不会改变这个文件的位置。Windows 对应 `%USERPROFILE%\.codex\codex-models.json`。本地目录在客户端启动时加载，更新文件后需重启 Codex。
+
+完整目录超过 1 MiB 时，页面沿已有行为切换到本地文件模式。下载文件是模型元数据快照，不含 API Key；它不会自动跟随网关的目录缓存更新。
+
+修改分组目录配置后，应重新获取目录；使用本地文件时重新下载并替换目录文件，再重启 Codex 读取。
+
+普通 HTTP device 请求只有在客户端的 reviewer 角色元数据、会话引用和最终 `codex-auto-review` 模型一致时，才采用 Guardian reviewer 请求规则：发送 reviewer 标记、不发送 routing hint，并移除 `service_tier`，包括管理员强制的档位。用量仍按最终请求及实际响应计价，其他模型和管理限制保持。缺失或冲突的信息不会自动补全；原生父响应和 credits 字段只保留客户端实际提供的值。
+
+## Access program
+
+`cyber_access_programs = true` 声明自定义 provider 支持选择和转发 access program，不赋予账号资格，也不保证 CLI 缺省请求会自动选择 `standard`。Codex 0.177.4 的 API-key access program 功能默认开启，无需再添加 feature 开关。Daybreak 是否可用仍由上游账号资格和实际目录决定。
+
+客户端读取的真实目录中，所选模型的 `available_access_programs.cyber` 包含 `standard` 时，可使用现有 CLI 参数显式选择：
+
+```bash
+codex exec --cyber-access-program standard "你的任务"
+```
+
+app-server 调用方若要显式选择 `standard`，需要在 `turn/start` 参数中传入 `cyberAccessProgram: "standard"`。省略该参数仍是合法缺省（`None`），与显式 `standard` 不同；网关保留这个区别，不替调用方补默认值。
+
+## 选择 gpt-6.3-astra
+
+先按上面的页面流程获取目录和完整配置，确认这条 API Key 实际取得的目录包含 `gpt-6.3-astra`。保留页面生成的 API Key 环境变量、自定义 `OpenAI` provider、普通 HTTP、目录来源和其他开关；随后在同一份 `config.toml` 最前面的顶层字段中，把以下三项改为：
+
+```toml
+model = "gpt-6.3-astra"
+review_model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+```
+
+这三项需要替换页面已有的同名顶层项，不要重复追加到 provider 或 features 表内。页面仍按现有规则优先选择 `gpt-6.1-sol`，因此复制页面配置之后需要明确完成这一步。`medium` 是 Astra 的推荐默认强度；目录应同时保留该模型的完整元数据。
+
+保存后从已经设置 `SUB2API_API_KEY` 的终端重新启动 Codex，再新建会话使用该默认值。已有会话不会因修改配置文件自动切换模型或推理强度；自定义 provider 下会话中的 `/model` 选择也不会把这些默认值持久写回用户配置。
+
+已设置 `CODEX_HOME` 时，用户配置保存在 `$CODEX_HOME/config.toml`；本地目录模式中页面给出的 `~/.codex/codex-models.json` 仍相对实际用户 home 展开，与 `CODEX_HOME` 分别处理。使用远程目录模式时，保留页面给出的同源 `model_catalog_url` 及 `api_key_model_discovery`；使用本地模式时，保留实际下载的完整目录文件。
+
 Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disabled"`，后续会话也可以通过 `configuration_update` 发送这个值。用量记录保留实际的 `disabled` 字符串，页面显示为 `Disabled`；它表示原生 Persistent 的 wire 值，与 `none` 不同。该值沿用现有默认的 1x 推理强度倍率，费用仍按实际 token、缓存、服务档位和其他既有计价规则计算；分组上限和可配置推理强度倍率的档位集合不因此增加。
 
 ## HTTP 视频工具输入
@@ -7,6 +64,10 @@ Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disable
 普通 HTTP Responses 保留 `video_metadata_call`、`video_metadata_call_output`、`video_read_call`、`video_read_call_output` 的原 `id`、`call_id` 及同次 `input` 中可识别的引用关系，不把视频项改写为普通 function 项。普通孤立 function output 的既有校验和清理规则保持。
 
 固定 Codex 0.177.4 未提供这条视频输入与工具回执链。真实 OAuth 账号的视频资格与完整三轮上游交互仍未验证；这项网关字段修订不改变客户端能力，也不表示 Astra 或上游不支持视频。
+
+## 其他配置入口
+
+「兼容模式」和「Codex CLI (WebSocket)」保留各自现有配置，需按所选模式单独使用。「导入到 CCS」是另一条供应商配置流程：链接携带该 API Key，由 CC Switch 管理供应商，保留 CC Switch 的已有全局设置，目录由 CC Switch 或客户端另行决定。它不会继承本页的完整推荐配置、模型目录选择或终端环境变量设置。
 
 ## 明确拒绝与用量记录
 
@@ -20,11 +81,11 @@ Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disable
 
 管理员应在系统设置中显式保存出站 Codex 版本 `0.177.4`（`openai_codex_client_version`）、关闭自动同步（`openai_codex_version_auto_sync_enabled = false`）、最低版本 `0.177.4`（`min_codex_version`），最高版本留空（`max_codex_version`）。清空旧的自定义 Codex User-Agent 后缀（`openai_codex_user_agent`），使用规范出站身份；手动版本优先于历史自动同步值。已有数据库中的显式设置需要实际更新，更换镜像不会自动改写旧设置。保存后重新打开设置页核对这些值，并检查目录版本和出站 User-Agent 的版本均为 `0.177.4`。原生 device 的普通 Responses（含同端点的原生压缩）及独立搜索请求使用统一出站身份的 `Version: 0.177.4`，不采用下游自报版本；独立搜索使用 `Accept: */*`。其他端点沿各自的请求头规则。
 
-普通 HTTP device 请求只有在客户端的 reviewer 角色元数据、会话引用和最终 `codex-auto-review` 模型一致时，才采用 Guardian reviewer 请求规则：发送 reviewer 标记、不发送 routing hint，并移除 `service_tier`，包括管理员强制的档位。用量仍按最终请求及实际响应计价，其他模型和管理限制保持。缺失或冲突的信息不会自动补全；原生父响应和 credits 字段只保留客户端实际提供的值。
-
 本节仅覆盖单向升级。升级前备份数据库和配置，并核对所用版本的升级说明、镜像摘要及归档 SHA256。沿用原数据库、账号行、API Key、JWT 配置和设备 seed，由应用执行官方数据库迁移，不手工改持久格式。
 
 供本推荐路径使用的 OpenAI OAuth 账号启用「仅官方客户端」（`codex_cli_only`）。需要使用真实 app-server 时，可通过现有全局 `codex_cli_only_allow_app_server_clients` 或该账号的 `codex_cli_only_allow_app_server` 开关放行；任一开关允许即可。关闭「仅官方客户端」只跳过客户端家族检查，独立最低版本检查仍按其适用范围执行。
+
+为这些 API Key 配置的分组还应在「OpenAI Live」中关闭「允许访问 Live」（`allow_live = false`），保存后重新打开分组核对。该分组开关控制独立的 Live 语音入口；客户端 provider 的 `supports_websockets = false` 只控制 Codex 的连接方式，不能代替分组设置。更换镜像不会自动关闭已有分组的 Live 权限。
 
 ## 更新账号认证
 

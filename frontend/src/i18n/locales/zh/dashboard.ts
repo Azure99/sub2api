@@ -166,6 +166,12 @@ export default {
       noGroupDescription:
         '此 API 密钥尚未分配分组，请先在密钥列表中点击分组列进行分配，然后才能查看使用配置。',
       openai: {
+        httpDescription: '以下推荐配置适用于 Codex 0.177.4，通过 API Key 和自定义 OpenAI provider 使用普通 HTTP。先获取模型目录，再复制终端命令和 config.toml。',
+        httpAuthModeDescription: '推荐 API Key 模式：使用环境变量保存密钥，采用 cached 搜索并关闭内置图片生成。兼容模式改为通过 auth.json 提供密钥。',
+        httpApiKeyNotice: '在同一个终端中设置 SUB2API_API_KEY 后启动 Codex。终端命令含 API Key，请妥善保管；config.toml 不含密钥。保存配置后新建会话，尚未加载时重启 Codex。',
+        httpEnvHint: '在启动 Codex 的终端中执行；环境变量仅在当前终端会话及其子进程中生效。',
+        httpNote: '默认配置目录是 ~/.codex，可用 mkdir -p ~/.codex 创建。若设置了 CODEX_HOME，请把 config.toml 保存到该目录。本地模型目录中的 ~ 始终指当前用户的 home；CODEX_HOME 不会改变 ~/.codex/codex-models.json 的位置。更新本地目录文件后需重启 Codex。',
+        httpNoteWindows: '在 PowerShell 中设置 $env:SUB2API_API_KEY，再从同一窗口启动 Codex。默认配置目录是 %USERPROFILE%\\.codex；若设置了 CODEX_HOME，请把 config.toml 保存到该目录。本地模型目录中的 ~ 指当前用户的 home，文件仍放在 %USERPROFILE%\\.codex\\codex-models.json，更新后需重启 Codex。',
         description: '将以下配置文件添加到 Codex CLI 配置目录中。',
         authModeTitle: 'Codex 认证模式',
         authModeDescription: '配置默认启用实时联网搜索；API Key 模式支持 Codex 原生生图，旧版客户端可选择兼容模式。',

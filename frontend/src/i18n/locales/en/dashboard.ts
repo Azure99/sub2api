@@ -166,6 +166,12 @@ export default {
       noGroupTitle: 'Please assign a group first',
       noGroupDescription: 'This API key has not been assigned to a group. Please click the group column in the key list to assign one before viewing the configuration.',
       openai: {
+        httpDescription: 'This recommended configuration uses Codex 0.177.4 with an API key, a custom OpenAI provider, and ordinary HTTP. Fetch the model catalog before copying the terminal command and config.toml.',
+        httpAuthModeDescription: 'API Key mode is recommended: it reads the key from an environment variable, uses cached search, and disables built-in image generation. Compatibility mode supplies the key through auth.json.',
+        httpApiKeyNotice: 'Set SUB2API_API_KEY and launch Codex from the same terminal. The terminal command contains your API key; keep it private. config.toml contains no key. Start a new conversation after saving; restart Codex if it has not loaded the configuration.',
+        httpEnvHint: 'Run in the terminal that will launch Codex. The variable applies to this terminal session and its child processes.',
+        httpNote: 'The default configuration directory is ~/.codex; create it with mkdir -p ~/.codex. If CODEX_HOME is set, save config.toml there. In the local catalog path, ~ always means the current user’s home: CODEX_HOME does not relocate ~/.codex/codex-models.json. Restart Codex after updating the local catalog file.',
+        httpNoteWindows: 'Set $env:SUB2API_API_KEY in PowerShell, then launch Codex from the same window. The default configuration directory is %USERPROFILE%\\.codex; if CODEX_HOME is set, save config.toml there. The ~ in the local catalog path means the current user’s home: save the file at %USERPROFILE%\\.codex\\codex-models.json and restart Codex after updating it.',
         description: 'Add the following configuration files to your Codex CLI config directory.',
         authModeTitle: 'Codex authentication mode',
         authModeDescription: 'The configuration enables live web search. API Key mode supports native Codex image generation by default. Choose compatibility mode for older clients.',

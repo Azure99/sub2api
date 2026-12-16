@@ -61,7 +61,9 @@
               {{ t('keys.useKeyModal.openai.authModeTitle') }}
             </p>
             <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('keys.useKeyModal.openai.authModeDescription') }}
+              {{ activeClientTab === 'codex'
+                ? t('keys.useKeyModal.openai.httpAuthModeDescription')
+                : t('keys.useKeyModal.openai.authModeDescription') }}
             </p>
           </div>
           <div
@@ -106,7 +108,9 @@
             class="mt-3 flex items-start gap-2 border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800 dark:border-amber-500 dark:bg-amber-950/30 dark:text-amber-200"
           >
             <Icon name="exclamationCircle" size="sm" class="mt-0.5 flex-shrink-0" />
-            <p>{{ t('keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
+            <p>{{ isRecommendedCodexHttp
+              ? t('keys.useKeyModal.openai.httpApiKeyNotice')
+              : t('keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
           </div>
         </div>
 
@@ -540,6 +544,12 @@ const showCodexAuthMode = computed(() =>
   (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
 )
 
+const isRecommendedCodexHttp = computed(() =>
+  props.platform === 'openai' &&
+  activeClientTab.value === 'codex' &&
+  codexAuthMode.value === 'api-key'
+)
+
 const currentTabs = computed(() => {
   if (!showShellTabs.value) return []
   if (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws' || activeClientTab.value === 'grok') {
@@ -549,6 +559,9 @@ const currentTabs = computed(() => {
 })
 
 const platformDescription = computed(() => {
+  if (isRecommendedCodexHttp.value) {
+    return t('keys.useKeyModal.openai.httpDescription')
+  }
   if (activeClientTab.value === 'codex' &&
     props.platform !== 'openai' &&
     props.platform !== 'grok' &&
@@ -595,6 +608,11 @@ const platformDescription = computed(() => {
 })
 
 const platformNote = computed(() => {
+  if (isRecommendedCodexHttp.value) {
+    return activeTab.value === 'windows'
+      ? t('keys.useKeyModal.openai.httpNoteWindows')
+      : t('keys.useKeyModal.openai.httpNote')
+  }
   if (activeClientTab.value === 'codex' &&
     props.platform !== 'openai' &&
     props.platform !== 'grok' &&
@@ -1036,6 +1054,60 @@ function generateOpenAIFiles(baseUrl: string, apiKey: string): FileConfig[] {
   const model = selectCodexCatalogModel('gpt-6.1-sol')
   const reasoningEffortLine = codexReasoningEffortTomlLine(model)
 
+  if (codexAuthMode.value === 'api-key') {
+    const escapedApiKey = isWindows
+      ? apiKey.replace(/'/g, "''")
+      : apiKey.replace(/'/g, "'\\''")
+    const envContent = isWindows
+      ? `$env:SUB2API_API_KEY='${escapedApiKey}'`
+      : `export SUB2API_API_KEY='${escapedApiKey}'`
+    const configContent = `model_provider = "OpenAI"
+model = "${escapeTomlBasicString(model)}"
+review_model = "${escapeTomlBasicString(model)}"
+web_search = "cached"
+check_for_update_on_startup = false
+${reasoningEffortLine}${codexLocalCatalogToml.value}
+[sandbox_workspace_write]
+network_access = true
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "${escapeTomlBasicString(baseUrl)}"
+${codexModelCatalogMode.value === 'remote' ? `model_catalog_url = "${escapeTomlBasicString(buildCodexModelCatalogUrl(baseUrl))}"\n` : ''}wire_api = "responses"
+env_key = "SUB2API_API_KEY"
+requires_openai_auth = false
+supports_websockets = false
+supports_standalone_web_search = true
+
+[model_providers.OpenAI.capabilities]
+remote_compaction = "v2"
+cyber_access_programs = true
+
+[analytics]
+enabled = false
+
+[features]
+${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}image_generation = false
+runtime_agent_instances = false
+goals = true
+
+[features.async_compaction]
+enabled = false`
+
+    return [
+      {
+        path: isWindows ? 'PowerShell' : 'Terminal',
+        content: envContent,
+        hint: t('keys.useKeyModal.openai.httpEnvHint')
+      },
+      {
+        path: joinConfigPath(configDir, 'config.toml', isWindows),
+        content: configContent,
+        hint: t('keys.useKeyModal.openai.configTomlHint')
+      }
+    ]
+  }
+
   // config.toml content
   const configContent = `model_provider = "OpenAI"
 model = "${model}"
@@ -1049,10 +1121,10 @@ network_access = true
 name = "OpenAI"
 base_url = "${baseUrl}"
 ${codexModelCatalogMode.value === 'remote' ? `model_catalog_url = "${escapeTomlBasicString(buildCodexModelCatalogUrl(baseUrl))}"\n` : ''}wire_api = "responses"
-${generateCodexProviderAuthConfig(apiKey)}
+requires_openai_auth = true
 
 [features]
-${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}${codexAuthMode.value === 'api-key' ? 'image_generation = true\n' : ''}goals = true`
+${codexModelCatalogMode.value === 'remote' ? 'api_key_model_discovery = true\n' : ''}goals = true`
 
   return buildOpenAICodexFileConfigs(configDir, configContent, apiKey)
 }
