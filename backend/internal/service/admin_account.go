@@ -1766,7 +1766,10 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return PrivacyModeFailed
 	}
 
-	source := openAIAuxResultSource(account, account)
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = token
+	}
 	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
@@ -1808,7 +1811,10 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return PrivacyModeFailed
 	}
 
-	source := openAIAuxResultSource(account, account)
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = token
+	}
 	mode := disableOpenAITraining(WithOpenAIHTTPAccount(ctx, account.ID), s.privacyClientFactory, token, proxyURL)
 	if mode == "" {
 		return ""

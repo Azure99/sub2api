@@ -43,6 +43,81 @@ func putLegacyAuxTargetMode(repository *accountRepository, account *service.Acco
 	return nil
 }
 
+func TestOpenAILegacyPrivacyResultUsesSentSource(t *testing.T) {
+	for _, entry := range []string{"ensure", "force"} {
+		for _, targetMode := range []string{"off", "device"} {
+			t.Run(entry+"/"+targetMode, func(t *testing.T) {
+				ctx := context.Background()
+				repository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+				account := createPartialCredentialAccount(t, repository, "off")
+				delete(account.Extra, "privacy_mode")
+				require.NoError(t, repository.client.Account.UpdateOneID(account.ID).SetExtra(account.Extra).Exec(ctx))
+				calls := 0
+				upstream := &accountHTTPTestUpstream{roundTrip: func(request *http.Request) (*http.Response, error) {
+					calls++
+					if request.Method != http.MethodPatch || request.Header.Get("Authorization") != "Bearer "+account.GetOpenAIAccessToken() {
+						return nil, fmt.Errorf("unexpected privacy attempt: %s %s", request.Method, request.URL.Path)
+					}
+					if err := putLegacyAuxTargetMode(repository, account, targetMode); err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+						Request:    request,
+					}, nil
+				}}
+				admin := service.NewAdminService(
+					nil, // config
+					nil, // users
+					nil, // groups
+					repository,
+					nil, // proxies
+					nil, // API keys
+					nil, // redeem codes
+					nil, // user group rates
+					nil, // RPM cache
+					nil, // billing cache
+					nil, // proxy prober
+					nil, // proxy latency cache
+					nil, // auth cache invalidator
+					repository.client,
+					nil, // settings
+					nil, // default subscriptions
+					nil, // user subscriptions
+					NewOpenAIPrivacyClientFactory(upstream),
+					nil, // runtime blocker
+					nil, // affiliates
+					nil, // composite routes
+					nil, // composite resolver
+					nil, // channel cache
+					nil, // billing
+					nil, // platform quota
+				)
+				var mode string
+				if entry == "ensure" {
+					mode = admin.EnsureOpenAIPrivacy(ctx, account)
+				} else {
+					mode = admin.ForceOpenAIPrivacy(ctx, account)
+				}
+				require.Equal(t, 1, calls)
+				stored, err := repository.GetByID(ctx, account.ID)
+				require.NoError(t, err)
+				require.Equal(t, targetMode, stored.Extra["codex_fingerprint_mode"])
+				require.Equal(t, account.GetOpenAIAccessToken(), stored.GetOpenAIAccessToken(), "the mode change deliberately keeps the same bearer")
+				if targetMode == "device" {
+					require.Equal(t, service.PrivacyModeFailed, mode)
+					require.NotContains(t, stored.Extra, "privacy_mode")
+				} else {
+					require.Equal(t, service.PrivacyModeTrainingOff, mode)
+					require.Equal(t, service.PrivacyModeTrainingOff, stored.Extra["privacy_mode"])
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAILegacyModelMetadataResultUsesSentSource(t *testing.T) {
 	for _, scenario := range []struct {
 		accountType string
