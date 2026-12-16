@@ -35,7 +35,7 @@
             d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
           />
         </svg>
-        {{ t('admin.accounts.openaiQuotaReset.count') }}<span v-if="data"> {{ availableResetCount }}</span>
+        {{ t('admin.accounts.openaiQuotaReset.count') }}<span v-if="resetCredits"> {{ availableResetCount }}</span>
       </button>
 
       <button
@@ -156,16 +156,11 @@
       {{ truncatedError }}
     </div>
     <div
-      v-else-if="resetWarning"
-      class="text-[10px] text-amber-600 dark:text-amber-400"
+      v-else-if="feedback"
+      class="text-[10px]"
+      :class="feedback.kind === 'reset-success' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'"
     >
-      {{ resetWarning }}
-    </div>
-    <div
-      v-else-if="resetMessage"
-      class="text-[10px] text-emerald-600 dark:text-emerald-400"
-    >
-      {{ resetMessage }}
+      {{ feedbackMessage }}
     </div>
 
     <ConfirmDialog
@@ -182,13 +177,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, shallowRef, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
 import {
   refreshOpenAIQuota,
   resetOpenAIQuota,
   type OpenAIQuotaUsage,
+  type OpenAIRateLimitResetCredits,
   type OpenAIQuotaResetResult
 } from '@/api/admin/accounts'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -207,13 +203,48 @@ const { t } = useI18n()
 // Visible only for OpenAI OAuth accounts.
 const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 
-const loading = ref(false)
-const resetting = ref(false)
+type PendingQuotaRequest = Pick<Account, 'id' | 'updated_at'> & { invalidated: boolean }
+const pendingQueryRequest = shallowRef<PendingQuotaRequest | null>(null)
+const pendingResetRequest = shallowRef<PendingQuotaRequest | null>(null)
+const loading = computed(() => pendingQueryRequest.value !== null)
+const resetting = computed(() => pendingResetRequest.value !== null)
 const error = ref<string | null>(null)
-const data = ref<OpenAIQuotaUsage | null>(null)
-const cachedData = ref<OpenAIQuotaUsage | null>(null)
-const resetMessage = ref<string | null>(null)
-const resetWarning = ref<string | null>(null)
+const resetCredits = ref<OpenAIRateLimitResetCredits | null>(null)
+type QuotaFeedback =
+  | { kind: 'query-warning' }
+  | { kind: 'reset-warning'; code: NonNullable<OpenAIQuotaResetResult['warning_code']> }
+  | { kind: 'reset-success'; windowsReset: number }
+const feedback = ref<QuotaFeedback | null>(null)
+const resetWarningMessageKeys: Record<NonNullable<OpenAIQuotaResetResult['warning_code']>, string> = {
+  reset_credit_cache_refresh_failed: 'admin.accounts.openaiQuotaReset.resetCacheRefreshFailed',
+  account_state_recovery_failed: 'admin.accounts.openaiQuotaReset.resetAccountRecoveryFailed',
+  account_state_refresh_failed: 'admin.accounts.openaiQuotaReset.resetAccountRefreshFailed'
+}
+const feedbackMessage = computed(() => {
+  const currentFeedback = feedback.value
+  if (!currentFeedback) return ''
+  if (currentFeedback.kind === 'query-warning') {
+    return t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+  }
+  if (currentFeedback.kind === 'reset-success') {
+    return t('admin.accounts.openaiQuotaReset.resetSuccess', { windows: currentFeedback.windowsReset })
+  }
+  return t(resetWarningMessageKeys[currentFeedback.code])
+})
+
+type PublishedAccountSource = {
+  id: number
+  updatedAt: string
+  resetCreditSnapshot: string | undefined
+  creditsSnapshot: string | undefined
+}
+const readAccountSource = (account: Account): PublishedAccountSource => ({
+  id: account.id,
+  updatedAt: account.updated_at,
+  resetCreditSnapshot: JSON.stringify(account.extra?.codex_reset_credit_snapshot),
+  creditsSnapshot: JSON.stringify(account.extra?.codex_credits_snapshot)
+})
+let publishedAccountSource: PublishedAccountSource | null = null
 const showResetConfirm = ref(false)
 const showResetCreditDetails = ref(false)
 const creditsCacheWarning = ref(false)
@@ -290,7 +321,7 @@ const autoResetStateClass = computed(() => {
 // freshness signal, so an unfiltered read would offer to consume credits that no
 // longer exist. A snapshot claiming credits with no usable expiration left is
 // treated as absent, which keeps the reset button gated on a live query.
-const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
+const readCachedResetCredits = (account: Account): OpenAIRateLimitResetCredits | null => {
   const cached = account.extra?.codex_reset_credit_snapshot
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null
 
@@ -319,27 +350,20 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
   // report "unknown" so the operator re-queries instead of trusting it.
   if (count > 0 && availableCount <= 0) return null
   return {
-    fetched_at: 0,
-    rate_limit_reset_credits: {
-      available_count: availableCount,
-      credits
-    }
+    available_count: availableCount,
+    credits
   }
 }
 
-cachedData.value = readCachedResetCredits(props.account)
-data.value = cachedData.value
+resetCredits.value = readCachedResetCredits(props.account)
 
 // 影子账号的额度查询会 resolve 到母账号,但影子本身不支持重置(后端返回 409);
 // 重置必须在母账号上进行。前端据此禁用影子的重置入口(外审 F6)。
 const isShadow = computed(() => props.account.parent_account_id != null)
 
-const availableResetCount = computed(() => data.value?.rate_limit_reset_credits?.available_count ?? 0)
-// Prefer the live payload and fall back to the persisted snapshot only when the
-// live state is unknown, so the count and the expirations never come from two
-// different generations of the same data.
+const availableResetCount = computed(() => resetCredits.value?.available_count ?? 0)
 const resetCreditExpirations = computed(() =>
-  ((data.value ?? cachedData.value)?.rate_limit_reset_credits?.credits ?? [])
+  (resetCredits.value?.credits ?? [])
     .map((credit) => credit.expires_at?.trim() ?? '')
     .filter((expiresAt) => expiresAt.length > 0)
     .sort(compareResetCreditExpiry)
@@ -363,15 +387,15 @@ const resetCreditDetailsToggleLabel = computed(() => {
 
 const resetButtonTitle = computed(() => {
   if (isShadow.value) return t('admin.accounts.openaiQuotaReset.resetTooltipShadow')
-  if (!data.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNeedQuery')
+  if (!resetCredits.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNeedQuery')
   if (!canReset.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNoCredits')
   return t('admin.accounts.openaiQuotaReset.resetTooltipReady')
 })
 
 // "次数" button doubles as the upstream-query trigger and the count display.
-// Tooltip differs between "click to load" (no data yet) and "click to refresh".
+// Tooltip differs between "click to load" (unknown credits) and "click to refresh".
 const countButtonTitle = computed(() => {
-  if (!data.value) return t('admin.accounts.openaiQuotaReset.countTooltipLoad')
+  if (!resetCredits.value) return t('admin.accounts.openaiQuotaReset.countTooltipLoad')
   return t('admin.accounts.openaiQuotaReset.countTooltipRefresh')
 })
 
@@ -433,34 +457,53 @@ const toggleResetCreditDetails = () => {
   showResetCreditDetails.value = !showResetCreditDetails.value
 }
 
+const isCurrentAccountRequest = (request: PendingQuotaRequest) => {
+  if (request.invalidated) return false
+  return props.account.id === request.id && props.account.updated_at === request.updated_at
+}
+
+const hasNewerPersistedAccount = (account: Account) => {
+  if (account.id !== props.account.id) return false
+  const responseUpdatedAt = Date.parse(account.updated_at)
+  const currentUpdatedAt = Date.parse(props.account.updated_at)
+  if (responseUpdatedAt !== currentUpdatedAt) return responseUpdatedAt > currentUpdatedAt
+
+  // Database timestamps can distinguish updates within one millisecond, which
+  // Date.parse truncates. Compare the fractional seconds at equal precision.
+  const responseFraction = account.updated_at.match(/\.(\d+)/)?.[1] ?? ''
+  const currentFraction = props.account.updated_at.match(/\.(\d+)/)?.[1] ?? ''
+  const fractionDigits = Math.max(responseFraction.length, currentFraction.length)
+  return responseFraction.padEnd(fractionDigits, '0') > currentFraction.padEnd(fractionDigits, '0')
+}
+
 const handleQuery = async () => {
   if (loading.value || resetting.value) return
-  const accountID = props.account.id
-  loading.value = true
+  const accountAtStart: PendingQuotaRequest = {
+    id: props.account.id,
+    updated_at: props.account.updated_at,
+    invalidated: false
+  }
+  pendingQueryRequest.value = accountAtStart
+  publishedAccountSource = null
   creditsCacheWarning.value = false
   error.value = null
-  resetMessage.value = null
-  resetWarning.value = null
+  feedback.value = null
   showResetCreditDetails.value = false
   try {
-    const result = await refreshOpenAIQuota(accountID)
-    if (props.account.id !== accountID) return
+    const result = await refreshOpenAIQuota(accountAtStart.id)
+    if (pendingQueryRequest.value !== accountAtStart) return
+    if (!isCurrentAccountRequest(accountAtStart)) return
     updateCredits(result)
     creditsCacheWarning.value = result.credits_cache_persisted === false
-    // The upstream read succeeded even when the snapshot write was rejected, so
-    // the live count is always adopted. Only the persisted view is left alone,
-    // which keeps the displayed expirations consistent with what is stored.
-    data.value = result
-    if (result.cache_persisted) {
-      cachedData.value = result
-    } else {
-      resetWarning.value = t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
-    }
+    // A successful read remains usable even when its snapshot could not be saved.
+    resetCredits.value = result.rate_limit_reset_credits ?? null
+    if (!result.cache_persisted) feedback.value = { kind: 'query-warning' }
   } catch (e) {
-    if (props.account.id !== accountID) return
+    if (pendingQueryRequest.value !== accountAtStart) return
+    if (!isCurrentAccountRequest(accountAtStart)) return
     error.value = extractErrorMessage(e)
   } finally {
-    if (props.account.id === accountID) loading.value = false
+    if (pendingQueryRequest.value === accountAtStart) pendingQueryRequest.value = null
   }
 }
 
@@ -475,67 +518,124 @@ const openResetConfirm = () => {
 
 const confirmReset = async () => {
   showResetConfirm.value = false
-  if (resetting.value) return
+  if (resetting.value || loading.value) return
   if (!canReset.value) {
     error.value = t('admin.accounts.openaiQuotaReset.noCreditsAvailable')
     return
   }
-  resetting.value = true
-  const accountID = props.account.id
+  const accountAtStart: PendingQuotaRequest = {
+    id: props.account.id,
+    updated_at: props.account.updated_at,
+    invalidated: false
+  }
+  const resetCreditsAtStart = resetCredits.value
+  const sourceAtStart = readAccountSource(props.account)
+  pendingResetRequest.value = accountAtStart
+  publishedAccountSource = null
   creditsCacheWarning.value = false
   error.value = null
-  resetMessage.value = null
-  resetWarning.value = null
+  feedback.value = null
   try {
-    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountID)
-    if (props.account.id !== accountID) return
-    updateCredits(result.quota ?? null)
-    showResetCreditDetails.value = false
-    if (result.cache_refreshed && result.quota) {
-      data.value = result.quota
-      cachedData.value = result.quota
-    } else {
-      // A credit was consumed but the post-reset count could not be read back.
-      // Whatever we still hold is one generation stale, so report the count as
-      // unknown instead of letting a second consumption start from stale data.
-      data.value = null
+    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountAtStart.id)
+    if (pendingResetRequest.value !== accountAtStart) return
+    if (props.account.id !== accountAtStart.id) return
+    const matchesRequestVersion = isCurrentAccountRequest(accountAtStart)
+    let accountToPublish: Account | null = null
+    if (result.account?.id === props.account.id) {
+      if (matchesRequestVersion || hasNewerPersistedAccount(result.account)) {
+        accountToPublish = result.account
+      }
     }
-    if (result.account) emit('account-updated', result.account)
+    const returnedSource = accountToPublish ? readAccountSource(accountToPublish) : null
+    const returnedResetSnapshotChanged = returnedSource !== null &&
+      returnedSource.resetCreditSnapshot !== sourceAtStart.resetCreditSnapshot
+    const returnedCreditsSnapshotChanged = returnedSource !== null &&
+      returnedSource.creditsSnapshot !== sourceAtStart.creditsSnapshot
+    const hasIndependentResetObservation = resetCredits.value !== resetCreditsAtStart
 
-    if (result.warning_code === 'reset_credit_cache_refresh_failed') {
-      resetWarning.value = t('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
-    } else if (result.warning_code === 'account_state_recovery_failed') {
-      resetWarning.value = t('admin.accounts.openaiQuotaReset.resetAccountRecoveryFailed')
-    } else if (result.warning_code === 'account_state_refresh_failed') {
-      resetWarning.value = t('admin.accounts.openaiQuotaReset.resetAccountRefreshFailed')
-    } else {
-      resetMessage.value = t('admin.accounts.openaiQuotaReset.resetSuccess', {
-        windows: result.windows_reset
-      })
+    // The final account read and the earlier quota read are distinct observations.
+    // An unchanged snapshot in a newer row cannot restore consumed credits.
+    if (accountToPublish && returnedResetSnapshotChanged) {
+      resetCredits.value = readCachedResetCredits(accountToPublish)
+    } else if (matchesRequestVersion && result.cache_refreshed && result.quota) {
+      resetCredits.value = result.quota.rate_limit_reset_credits ?? null
+    } else if (!hasIndependentResetObservation && result.windows_reset > 0) {
+      resetCredits.value = null
+    }
+    if (accountToPublish && returnedCreditsSnapshotChanged) {
+      creditsData.value = readCachedCredits(accountToPublish)
+    } else if (matchesRequestVersion && result.quota) {
+      updateCredits(result.quota)
+    }
+    showResetCreditDetails.value = false
+
+    if (result.warning_code) {
+      feedback.value = { kind: 'reset-warning', code: result.warning_code }
+    } else if (matchesRequestVersion || returnedResetSnapshotChanged) {
+      feedback.value = { kind: 'reset-success', windowsReset: result.windows_reset }
+    } else if (!hasIndependentResetObservation && result.windows_reset > 0) {
+      feedback.value = { kind: 'reset-success', windowsReset: result.windows_reset }
+    }
+
+    if (accountToPublish) {
+      publishedAccountSource = returnedSource
+      emit('account-updated', accountToPublish)
     }
   } catch (e) {
-    if (props.account.id !== accountID) return
+    if (pendingResetRequest.value !== accountAtStart) return
+    if (!isCurrentAccountRequest(accountAtStart)) return
     error.value = extractErrorMessage(e)
   } finally {
-    if (props.account.id === accountID) resetting.value = false
+    if (pendingResetRequest.value === accountAtStart) pendingResetRequest.value = null
   }
 }
 
 watch(
-  () => props.account.id,
-  () => {
-    // Account row may be reused across paginated lists; reset local state.
-    cachedData.value = readCachedResetCredits(props.account)
-    data.value = cachedData.value
-    creditsData.value = readCachedCredits(props.account)
-    creditsCacheWarning.value = false
-    error.value = null
-    resetMessage.value = null
-    resetWarning.value = null
-    loading.value = false
-    resetting.value = false
-    showResetConfirm.value = false
-    showResetCreditDetails.value = false
+  () => readAccountSource(props.account),
+  (account, previousAccount) => {
+    const accountChanged = account.id !== previousAccount.id
+    const versionChanged = accountChanged || account.updatedAt !== previousAccount.updatedAt
+    const resetSnapshotChanged = accountChanged || account.resetCreditSnapshot !== previousAccount.resetCreditSnapshot
+    const creditsSnapshotChanged = accountChanged || account.creditsSnapshot !== previousAccount.creditsSnapshot
+    // Parents copy emitted DTOs. Each snapshot was already considered before
+    // emission; match them separately so independent field updates still load.
+    const matchesPublishedAccount = publishedAccountSource?.id === account.id &&
+      publishedAccountSource.updatedAt === account.updatedAt
+    const matchesPublishedResetSnapshot = matchesPublishedAccount &&
+      publishedAccountSource?.resetCreditSnapshot === account.resetCreditSnapshot
+    const matchesPublishedCreditsSnapshot = matchesPublishedAccount &&
+      publishedAccountSource?.creditsSnapshot === account.creditsSnapshot
+
+    // An unrelated row update can carry the same persisted snapshots after a
+    // successful query failed to save them. Keep that local result until the
+    // corresponding persisted snapshot actually changes.
+    if (resetSnapshotChanged && !matchesPublishedResetSnapshot) {
+      resetCredits.value = readCachedResetCredits(props.account)
+      if (feedback.value?.kind === 'query-warning') feedback.value = null
+    }
+    if (creditsSnapshotChanged && !matchesPublishedCreditsSnapshot) {
+      creditsData.value = readCachedCredits(props.account)
+      creditsCacheWarning.value = false
+    }
+    if (versionChanged || resetSnapshotChanged || creditsSnapshotChanged) {
+      // Once invalidated, a pending result stays stale even if a later list
+      // refresh happens to restore the same timestamp or snapshot values.
+      if (pendingQueryRequest.value) pendingQueryRequest.value.invalidated = true
+      if (pendingResetRequest.value) pendingResetRequest.value.invalidated = true
+      // Confirmation was based on an older row. Require the operator to inspect
+      // the current state before consuming a reset credit.
+      showResetConfirm.value = false
+      showResetCreditDetails.value = false
+    }
+    if (accountChanged) {
+      error.value = null
+      feedback.value = null
+      publishedAccountSource = null
+      pendingQueryRequest.value = null
+      pendingResetRequest.value = null
+    }
+    // Same-account requests stay busy until they settle, even if their result
+    // belongs to an older version. A row refresh must not enable a second reset.
   }
 )
 

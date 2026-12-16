@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h, shallowRef } from 'vue'
 import OpenAIQuotaResetCell from '../OpenAIQuotaResetCell.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import type { Account } from '@/types'
-import { refreshOpenAIQuota, resetOpenAIQuota, type OpenAIQuotaRefreshResult } from '@/api/admin/accounts'
+import { refreshOpenAIQuota, resetOpenAIQuota, type OpenAIQuotaRefreshResult, type OpenAIQuotaResetResult } from '@/api/admin/accounts'
 
 vi.mock('@/api/admin/accounts', () => ({
   refreshOpenAIQuota: vi.fn(),
@@ -392,9 +393,9 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     await flushPromises()
 
     expect(refreshOpenAIQuota).not.toHaveBeenCalled()
-    // 次数未知(隐藏)但仍展示已持久化的到期明细,重置入口保持禁用直到重新查询。
+    // 次数未知时撤下旧明细，重置入口保持禁用直到取得新观察。
     expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count1')
-    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.expiresAt:')
     expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.emitted('account-updated')).toEqual([[recoveredAccount]])
@@ -429,6 +430,94 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.emitted('account-updated')).toBeUndefined()
     wrapper.unmount()
+  })
+
+  it('waits for a query started after confirmation opens before allowing a reset', async () => {
+    let completeQuery!: (result: OpenAIQuotaRefreshResult) => void
+    const pendingQuery = new Promise<OpenAIQuotaRefreshResult>((resolve) => {
+      completeQuery = resolve
+    })
+    vi.mocked(refreshOpenAIQuota).mockReturnValue(pendingQuery)
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({
+      code: 'success',
+      windows_reset: 1,
+      cache_refreshed: false,
+      account_state_recovered: false,
+      warning_code: 'account_state_recovery_failed',
+    })
+    const account = makeAccount({
+      extra: {
+        codex_reset_credit_snapshot: {
+          available_count: 1,
+          credits: [{ expires_at: FUTURE_EXPIRY_EARLY }],
+        },
+      },
+    })
+    const wrapper = mount(OpenAIQuotaResetCell, {
+      props: { account },
+      attachTo: document.body,
+      global: { stubs: { teleport: true } },
+    })
+
+    try {
+      const rowResetButton = wrapper.findAll('button').find((button) =>
+        button.text() === 'admin.accounts.openaiQuotaReset.reset'
+      )
+      expect(rowResetButton).toBeDefined()
+      await rowResetButton!.trigger('click')
+      const confirmation = wrapper.get('[role="dialog"]')
+      const confirmButton = confirmation.findAll('button').find((button) =>
+        button.text() === 'admin.accounts.openaiQuotaReset.reset'
+      )
+      expect(confirmButton).toBeDefined()
+
+      const queryButton = wrapper.get<HTMLButtonElement>('[data-testid="codex-credits"]')
+      queryButton.element.focus()
+      expect(document.activeElement).toBe(queryButton.element)
+      await queryButton.trigger('click')
+      expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+      expect(confirmation.exists()).toBe(true)
+      await confirmButton!.trigger('click')
+      await flushPromises()
+
+      expect(resetOpenAIQuota).not.toHaveBeenCalled()
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(queryButton.element.disabled).toBe(true)
+      completeQuery({
+        rate_limit_reset_credits: {
+          available_count: 2,
+          credits: [
+            { expires_at: FUTURE_EXPIRY_EARLY },
+            { expires_at: FUTURE_EXPIRY_LATE },
+          ],
+        },
+        fetched_at: 1770000000,
+        cache_persisted: true,
+      })
+      await flushPromises()
+
+      expect(queryButton.element.disabled).toBe(false)
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+      expect(rowResetButton!.attributes('disabled')).toBeUndefined()
+      await rowResetButton!.trigger('click')
+      const refreshedConfirmation = wrapper.get('[role="dialog"]')
+      expect(refreshedConfirmation.text()).toContain('admin.accounts.openaiQuotaReset.confirmMessage:2')
+      const refreshedConfirmButton = refreshedConfirmation.findAll('button').find((button) =>
+        button.text() === 'admin.accounts.openaiQuotaReset.reset'
+      )
+      expect(refreshedConfirmButton).toBeDefined()
+      await refreshedConfirmButton!.trigger('click')
+      await flushPromises()
+
+      expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+      expect(resetOpenAIQuota).toHaveBeenCalledWith(account.id)
+      expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetAccountRecoveryFailed')
+      expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count2')
+      expect(rowResetButton!.attributes('disabled')).toBeDefined()
+    } finally {
+      wrapper.unmount()
+    }
   })
 })
 
@@ -470,6 +559,772 @@ describe('OpenAIQuotaResetCell 自动用卡运行态', () => {
     })
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
     expect(wrapper.find('[data-testid="auto-reset-credit-state"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+
+describe('OpenAIQuotaResetCell account row updates', () => {
+  const initialUpdate = '2026-12-13T00:00:00Z'
+  const nextUpdate = '2026-12-13T00:01:00Z'
+  const initialBalance = '125.5'
+  const liveBalance = '250.75'
+  const staleBalance = '999.99'
+
+  function accountWithCredits(): Account {
+    return makeAccount({
+      updated_at: initialUpdate,
+      extra: {
+        auto_reset_credit_enabled: true,
+        codex_auto_reset_credit_state: { status: 'available' },
+        codex_reset_credit_snapshot: {
+          available_count: 1,
+          credits: [{ expires_at: FUTURE_EXPIRY_EARLY }],
+        },
+        codex_credits_snapshot: {
+          credits: {
+            has_credits: true,
+            unlimited: false,
+            balance: initialBalance,
+          },
+          fetched_at: 1797120000,
+        },
+      },
+    })
+  }
+
+  function controlledPromise<Result>() {
+    let resolve!: (result: Result) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<Result>((complete, fail) => {
+      resolve = complete
+      reject = fail
+    })
+    return { promise, resolve, reject }
+  }
+
+  function liveQuota(): OpenAIQuotaRefreshResult {
+    return {
+      fetched_at: 1797120060,
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        balance: liveBalance,
+      },
+      rate_limit_reset_credits: { available_count: 2 },
+      cache_persisted: false,
+      credits_cache_persisted: false,
+    }
+  }
+
+  it.each(['zero', 'removed'] as const)('rehydrates changed snapshots for the same account: %s', async (snapshotChange) => {
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    const nextAccount = structuredClone(account)
+    nextAccount.updated_at = nextUpdate
+    nextAccount.extra!.codex_auto_reset_credit_state = { status: 'success' }
+    if (snapshotChange === 'zero') {
+      nextAccount.extra!.codex_reset_credit_snapshot = {
+        available_count: 0,
+        credits: [],
+      }
+      nextAccount.extra!.codex_credits_snapshot = {
+        credits: {
+          has_credits: false,
+          unlimited: false,
+          balance: '0',
+        },
+        fetched_at: 1797120060,
+      }
+    } else {
+      delete nextAccount.extra!.codex_reset_credit_snapshot
+      delete nextAccount.extra!.codex_credits_snapshot
+    }
+
+    await resetButton(wrapper).trigger('click')
+    expect(wrapper.findComponent(ConfirmDialog).props('show')).toBe(true)
+    await wrapper.setProps({ account: nextAccount })
+
+    const expectedPoints = snapshotChange === 'zero' ? '0' : '—'
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toBe(`admin.accounts.openaiQuotaReset.points ${expectedPoints}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count1')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+    expect(wrapper.get('[data-testid="auto-reset-credit-state"]').text()).toContain('autoStatus.success')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.findComponent(ConfirmDialog).props('show')).toBe(false)
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps a successful unpersisted query when the same snapshots arrive with a newer row version', async () => {
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue(liveQuota())
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+    await flushPromises()
+    await resetButton(wrapper).trigger('click')
+    expect(wrapper.findComponent(ConfirmDialog).props('show')).toBe(true)
+
+    const nextAccount = structuredClone(account)
+    nextAccount.updated_at = nextUpdate
+    nextAccount.notes = 'updated note'
+    await wrapper.setProps({ account: nextAccount })
+
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.pointsCachePersistFailed')
+    expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(wrapper.findComponent(ConfirmDialog).props('show')).toBe(false)
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['reset credits', 'points'] as const)('only replaces the changed %s snapshot after an unpersisted live query', async (changedSnapshot) => {
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue(liveQuota())
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+    await flushPromises()
+
+    const nextAccount = structuredClone(account)
+    nextAccount.updated_at = nextUpdate
+    if (changedSnapshot === 'reset credits') {
+      nextAccount.extra!.codex_reset_credit_snapshot = {
+        available_count: 0,
+        credits: [],
+      }
+    } else {
+      nextAccount.extra!.codex_credits_snapshot = {
+        credits: {
+          has_credits: false,
+          unlimited: false,
+          balance: '0',
+        },
+        fetched_at: 1797120060,
+      }
+    }
+    await wrapper.setProps({ account: nextAccount })
+
+    if (changedSnapshot === 'reset credits') {
+      expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.pointsCachePersistFailed')
+      expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+      expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    } else {
+      expect(wrapper.get('[data-testid="codex-credits"]').text()).toBe('admin.accounts.openaiQuotaReset.points 0')
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+      expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.pointsCachePersistFailed')
+      expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    }
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'failure'] as const)('discards a late query %s after the same account advances', async (outcome) => {
+    const pendingQuery = controlledPromise<OpenAIQuotaRefreshResult>()
+    vi.mocked(refreshOpenAIQuota).mockReturnValue(pendingQuery.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+
+    const nextAccount = structuredClone(account)
+    nextAccount.updated_at = nextUpdate
+    nextAccount.extra!.codex_reset_credit_snapshot = {
+      available_count: 0,
+      credits: [],
+    }
+    await wrapper.setProps({ account: nextAccount })
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    if (outcome === 'success') {
+      pendingQuery.resolve({
+        ...liveQuota(),
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          balance: staleBalance,
+        },
+      })
+    } else {
+      pendingQuery.reject(new Error('stale query failed'))
+    }
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(initialBalance)
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain(staleBalance)
+    expect(wrapper.text()).not.toContain('stale query failed')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count2')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      description: 'same timestamp snapshot update',
+      replaceSnapshots: true,
+      rowVersions: [],
+      expectedBalance: '0',
+    },
+    {
+      description: 'version changes away and back',
+      replaceSnapshots: false,
+      rowVersions: [nextUpdate, initialUpdate],
+      expectedBalance: initialBalance,
+    },
+  ] as const)('keeps a pending query invalidated after $description', async ({ replaceSnapshots, rowVersions, expectedBalance }) => {
+    const pendingQuery = controlledPromise<OpenAIQuotaRefreshResult>()
+    vi.mocked(refreshOpenAIQuota).mockReturnValue(pendingQuery.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+    if (replaceSnapshots) {
+      const nextAccount = structuredClone(account)
+      nextAccount.extra!.codex_reset_credit_snapshot = {
+        available_count: 0,
+        credits: [],
+      }
+      nextAccount.extra!.codex_credits_snapshot = {
+        credits: {
+          has_credits: false,
+          unlimited: false,
+          balance: '0',
+        },
+        fetched_at: 1797120060,
+      }
+      await wrapper.setProps({ account: nextAccount })
+    }
+    for (const version of rowVersions) {
+      const nextAccount = structuredClone(account)
+      nextAccount.updated_at = version
+      await wrapper.setProps({ account: nextAccount })
+    }
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+    pendingQuery.resolve(liveQuota())
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toBe(`admin.accounts.openaiQuotaReset.points ${expectedBalance}`)
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count2')
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'failure'] as const)('does not let an older query %s release a newer request after the row changes away and back', async (outcome) => {
+    const oldQuery = controlledPromise<OpenAIQuotaRefreshResult>()
+    const currentQuery = controlledPromise<OpenAIQuotaRefreshResult>()
+    vi.mocked(refreshOpenAIQuota)
+      .mockReturnValueOnce(oldQuery.promise)
+      .mockReturnValueOnce(currentQuery.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+    await wrapper.setProps({ account: makeAccount({ id: 2 }) })
+    await wrapper.setProps({ account })
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+
+    if (outcome === 'success') {
+      oldQuery.resolve(liveQuota())
+    } else {
+      oldQuery.reject(new Error('Old query failed'))
+    }
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Old query failed')
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(initialBalance)
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+
+    currentQuery.resolve(liveQuota())
+    await flushPromises()
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeUndefined()
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('keeps reset success feedback when the parent installs the returned account row', async () => {
+    const account = accountWithCredits()
+    const nextAccount = structuredClone(account)
+    nextAccount.updated_at = nextUpdate
+    nextAccount.extra!.codex_reset_credit_snapshot = {
+      available_count: 0,
+      credits: [],
+    }
+    nextAccount.extra!.codex_credits_snapshot = {
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        balance: liveBalance,
+      },
+      fetched_at: 1797120060,
+    }
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({
+      code: 'success',
+      windows_reset: 1,
+      cache_refreshed: true,
+      account_state_recovered: true,
+      quota: {
+        ...liveQuota(),
+        rate_limit_reset_credits: {
+          available_count: 0,
+          credits: [],
+        },
+      },
+      account: nextAccount,
+    })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await resetButton(wrapper).trigger('click')
+    wrapper.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+    expect(wrapper.emitted('account-updated')).toEqual([[nextAccount]])
+    await wrapper.setProps({ account: nextAccount })
+
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetSuccess')
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      label: 'later minute',
+      currentVersion: nextUpdate,
+      responseVersion: '2026-12-13T00:02:00Z',
+    },
+    {
+      label: 'later microsecond',
+      currentVersion: '2026-12-13T00:01:00.123456Z',
+      responseVersion: '2026-12-13T00:01:00.123457Z',
+    },
+  ])('publishes a newer persisted account independently of the reset request version: $label', async ({ currentVersion, responseVersion }) => {
+    const pendingReset = controlledPromise<OpenAIQuotaResetResult>()
+    vi.mocked(resetOpenAIQuota).mockReturnValue(pendingReset.promise)
+    const account = accountWithCredits()
+    const parentAccount = shallowRef(account)
+    const parentUpdates: Account[] = []
+    const Parent = defineComponent({
+      setup() {
+        return () => h(OpenAIQuotaResetCell, {
+          account: parentAccount.value,
+          'onAccount-updated': (updatedAccount: Account) => {
+            parentUpdates.push(updatedAccount)
+            parentAccount.value = { ...updatedAccount }
+          },
+        })
+      },
+    })
+    const wrapper = mount(Parent)
+    const cell = wrapper.getComponent(OpenAIQuotaResetCell)
+    await resetButton(cell).trigger('click')
+    cell.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+
+    const intermediateAccount = structuredClone(account)
+    intermediateAccount.updated_at = currentVersion
+    intermediateAccount.notes = 'An unrelated edit before the reset completed'
+    parentAccount.value = intermediateAccount
+    await flushPromises()
+
+    const persistedAccount = structuredClone(intermediateAccount)
+    persistedAccount.updated_at = responseVersion
+    persistedAccount.extra!.codex_reset_credit_snapshot = {
+      available_count: 0,
+      credits: [],
+    }
+    persistedAccount.extra!.codex_credits_snapshot = {
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        balance: liveBalance,
+      },
+      fetched_at: 1797120120,
+    }
+    pendingReset.resolve({
+      code: 'success',
+      windows_reset: 1,
+      cache_refreshed: true,
+      account_state_recovered: true,
+      account: persistedAccount,
+      quota: {
+        ...liveQuota(),
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          balance: staleBalance,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(parentUpdates).toEqual([persistedAccount])
+    expect(parentAccount.value).toEqual(persistedAccount)
+    expect(cell.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    expect(cell.text()).not.toContain(staleBalance)
+    expect(cell.text()).not.toContain('admin.accounts.openaiQuotaReset.count2')
+    expect(resetButton(cell).attributes('disabled')).toBeDefined()
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      description: 'unchanged row',
+      advanceRow: false,
+      replaceResetSnapshot: false,
+      responseCode: 'success',
+      wantResetAvailable: false,
+    },
+    {
+      description: 'notes update',
+      advanceRow: true,
+      replaceResetSnapshot: false,
+      responseCode: 'ok',
+      wantResetAvailable: false,
+    },
+    {
+      description: 'new snapshot',
+      advanceRow: true,
+      replaceResetSnapshot: true,
+      responseCode: 'success',
+      wantResetAvailable: true,
+    },
+  ] as const)('keeps consumed-credit state safe after failed recovery with $description', async ({ advanceRow, replaceResetSnapshot, responseCode, wantResetAvailable }) => {
+    const pendingReset = controlledPromise<OpenAIQuotaResetResult>()
+    vi.mocked(resetOpenAIQuota).mockReturnValue(pendingReset.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await resetButton(wrapper).trigger('click')
+    wrapper.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+
+    if (advanceRow) {
+      const nextAccount = structuredClone(account)
+      nextAccount.updated_at = nextUpdate
+      nextAccount.notes = 'An edit while the reset is pending'
+      if (replaceResetSnapshot) {
+        nextAccount.extra!.codex_reset_credit_snapshot = {
+          available_count: 2,
+          credits: [
+            { expires_at: FUTURE_EXPIRY_EARLY },
+            { expires_at: FUTURE_EXPIRY_LATE },
+          ],
+        }
+      }
+      await wrapper.setProps({ account: nextAccount })
+    }
+    pendingReset.resolve({
+      code: responseCode,
+      windows_reset: 1,
+      cache_refreshed: false,
+      account_state_recovered: false,
+      warning_code: 'account_state_recovery_failed',
+    })
+    await flushPromises()
+
+    if (wantResetAvailable) {
+      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+      expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    } else {
+      expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count1')
+      expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+      expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    }
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetAccountRecoveryFailed')
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(initialBalance)
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      description: 'missing reset credits',
+      resetCredits: undefined,
+      expectedCount: null,
+    },
+    {
+      description: 'explicitly unknown reset credits',
+      resetCredits: null,
+      expectedCount: null,
+    },
+    {
+      description: 'known zero reset credits',
+      resetCredits: {
+        available_count: 0,
+        credits: [],
+      },
+      expectedCount: 0,
+    },
+  ])('keeps count and expirations consistent for $description', async ({ resetCredits, expectedCount }) => {
+    const account = accountWithCredits()
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue({
+      ...liveQuota(),
+      rate_limit_reset_credits: resetCredits,
+      cache_persisted: true,
+      credits_cache_persisted: true,
+    })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get('[data-testid="codex-credits"]').trigger('click')
+    await flushPromises()
+
+    const countLabel = 'admin.accounts.openaiQuotaReset.count'
+    const countText = wrapper.get(`button[title^="${countLabel}Tooltip"]`).text().replace(/\s/g, '')
+    expect(countText).toBe(expectedCount === null ? countLabel : `${countLabel}${expectedCount}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      description: 'unchanged old snapshot',
+      independentSnapshot: false,
+      returnedZero: false,
+    },
+    {
+      description: 'independent snapshot followed by the old snapshot',
+      independentSnapshot: true,
+      returnedZero: false,
+    },
+    {
+      description: 'new zero snapshot with an operation warning',
+      independentSnapshot: false,
+      returnedZero: true,
+    },
+  ])('keeps the chosen quota and warning through copied parent returns: $description', async ({ independentSnapshot, returnedZero }) => {
+    const pendingReset = controlledPromise<OpenAIQuotaResetResult>()
+    vi.mocked(resetOpenAIQuota).mockReturnValue(pendingReset.promise)
+    const initialAccount = accountWithCredits()
+    const parentAccount = shallowRef(initialAccount)
+    const parentUpdates: Account[] = []
+    const Parent = defineComponent({
+      setup() {
+        return () => h(OpenAIQuotaResetCell, {
+          account: parentAccount.value,
+          'onAccount-updated': (updatedAccount: Account) => {
+            parentUpdates.push(updatedAccount)
+            parentAccount.value = { ...updatedAccount }
+          },
+        })
+      },
+    })
+    const wrapper = mount(Parent)
+    const cell = wrapper.getComponent(OpenAIQuotaResetCell)
+    await resetButton(cell).trigger('click')
+    cell.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+
+    const intermediateAccount = structuredClone(initialAccount)
+    intermediateAccount.updated_at = nextUpdate
+    intermediateAccount.notes = 'An edit while reset post-processing is pending'
+    if (independentSnapshot) {
+      intermediateAccount.extra!.codex_reset_credit_snapshot = {
+        available_count: 2,
+        credits: [
+          { expires_at: FUTURE_EXPIRY_EARLY },
+          { expires_at: FUTURE_EXPIRY_LATE },
+        ],
+      }
+      intermediateAccount.extra!.codex_credits_snapshot = {
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          balance: liveBalance,
+        },
+        fetched_at: 1797120060,
+      }
+    }
+    parentAccount.value = intermediateAccount
+    await flushPromises()
+    expect(cell.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+
+    const returnedAccount = structuredClone(initialAccount)
+    returnedAccount.updated_at = '2026-12-13T00:02:00Z'
+    returnedAccount.status = 'active'
+    if (returnedZero) {
+      returnedAccount.extra!.codex_reset_credit_snapshot = {
+        available_count: 0,
+        credits: [],
+      }
+    }
+    pendingReset.resolve({
+      code: 'ok',
+      windows_reset: 1,
+      cache_refreshed: false,
+      account_state_recovered: true,
+      warning_code: 'reset_credit_cache_refresh_failed',
+      account: returnedAccount,
+    })
+    await flushPromises()
+
+    expect(parentUpdates).toEqual([returnedAccount])
+    expect(parentAccount.value).not.toBe(returnedAccount)
+    expect(parentAccount.value.updated_at).toBe(returnedAccount.updated_at)
+    expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    expect(cell.text()).not.toContain('admin.accounts.openaiQuotaReset.count1')
+    if (independentSnapshot) {
+      expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+      expect(cell.text()).toContain('+1')
+      expect(resetButton(cell).attributes('disabled')).toBeUndefined()
+      expect(cell.get('[data-testid="codex-credits"]').text()).toContain(liveBalance)
+    } else {
+      const countLabel = 'admin.accounts.openaiQuotaReset.count'
+      const countText = cell.get(`button[title^="${countLabel}Tooltip"]`).text().replace(/\s/g, '')
+      expect(countText).toBe(returnedZero ? `${countLabel}0` : countLabel)
+      expect(cell.text()).not.toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+      expect(resetButton(cell).attributes('disabled')).toBeDefined()
+      expect(cell.get('[data-testid="codex-credits"]').text()).toContain(initialBalance)
+    }
+
+    // A points-only update at the published row version must not rehydrate its
+    // old reset snapshot or erase the reset operation's warning.
+    const pointsUpdatedAccount = structuredClone(returnedAccount)
+    pointsUpdatedAccount.extra!.codex_credits_snapshot = {
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        balance: '300.125',
+      },
+      fetched_at: 1797120180,
+    }
+    parentAccount.value = pointsUpdatedAccount
+    await flushPromises()
+    expect(cell.get('[data-testid="codex-credits"]').text()).toContain('300.125')
+    expect(cell.text()).not.toContain('admin.accounts.openaiQuotaReset.count1')
+    expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    if (independentSnapshot) {
+      expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.count2')
+    }
+
+    const laterAccount = structuredClone(pointsUpdatedAccount)
+    laterAccount.updated_at = '2026-12-13T00:03:00Z'
+    laterAccount.extra!.codex_reset_credit_snapshot = {
+      available_count: 1,
+      credits: [{ expires_at: FUTURE_EXPIRY_LATE }],
+    }
+    parentAccount.value = laterAccount
+    await flushPromises()
+    expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.count1')
+    expect(cell.text()).toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue({
+      ...liveQuota(),
+      cache_persisted: true,
+      credits_cache_persisted: true,
+    })
+    await cell.get('[data-testid="codex-credits"]').trigger('click')
+    await flushPromises()
+    expect(cell.text()).not.toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+    expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'failure'] as const)('does not let an older reset %s change a newer request after an ID switch', async (outcome) => {
+    const oldReset = controlledPromise<OpenAIQuotaResetResult>()
+    const currentReset = controlledPromise<OpenAIQuotaResetResult>()
+    vi.mocked(resetOpenAIQuota)
+      .mockReturnValueOnce(oldReset.promise)
+      .mockReturnValueOnce(currentReset.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await resetButton(wrapper).trigger('click')
+    wrapper.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+    await wrapper.setProps({ account: makeAccount({ id: 2 }) })
+    await wrapper.setProps({ account })
+    await resetButton(wrapper).trigger('click')
+    wrapper.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+
+    if (outcome === 'success') {
+      oldReset.resolve({
+        code: 'success',
+        windows_reset: 1,
+        cache_refreshed: false,
+        account_state_recovered: false,
+        warning_code: 'account_state_recovery_failed',
+        account: { ...account, updated_at: nextUpdate },
+      })
+    } else {
+      oldReset.reject(new Error('Old reset failed'))
+    }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count1')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.resetAccountRecoveryFailed')
+    expect(wrapper.text()).not.toContain('Old reset failed')
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+
+    currentReset.resolve({
+      code: 'success',
+      windows_reset: 1,
+      cache_refreshed: true,
+      account_state_recovered: true,
+      quota: {
+        ...liveQuota(),
+        rate_limit_reset_credits: {
+          available_count: 0,
+          credits: [],
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.count0')
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetSuccess')
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each(['new timestamp', 'same timestamp'] as const)('discards a late reset result and older account event after a %s snapshot update', async (timestampChange) => {
+    const pendingReset = controlledPromise<OpenAIQuotaResetResult>()
+    vi.mocked(resetOpenAIQuota).mockReturnValue(pendingReset.promise)
+    const account = accountWithCredits()
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await resetButton(wrapper).trigger('click')
+    wrapper.findComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+
+    const nextAccount = structuredClone(account)
+    if (timestampChange === 'new timestamp') {
+      nextAccount.updated_at = nextUpdate
+    }
+    nextAccount.extra!.codex_reset_credit_snapshot = {
+      available_count: 0,
+      credits: [],
+    }
+    await wrapper.setProps({ account: nextAccount })
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeDefined()
+    pendingReset.resolve({
+      code: 'success',
+      windows_reset: 1,
+      cache_refreshed: true,
+      account_state_recovered: true,
+      quota: liveQuota(),
+      account,
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="codex-credits"]').text()).toContain(initialBalance)
+    expect(wrapper.get('[data-testid="codex-credits"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.count2')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.resetSuccess')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })
