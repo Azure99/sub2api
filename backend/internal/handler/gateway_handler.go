@@ -1125,7 +1125,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if delegated {
 				h.recordDelegatedCyberPolicyIfMarked(
 					c, currentAPIKey, account, currentSubscription, reqModel,
-					err != nil, delegatedResult, attemptBody,
+					err, delegatedResult, attemptBody,
 					clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""),
 				)
 			}
@@ -1140,6 +1140,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 					h.submitDelegatedOpenAIUsage(c, delegatedOpenAIUsage{
 						Result:             delegatedResult,
+						ForwardError:       err,
 						APIKey:             currentAPIKey,
 						Account:            account,
 						Subscription:       currentSubscription,

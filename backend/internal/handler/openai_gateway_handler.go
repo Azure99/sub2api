@@ -1017,7 +1017,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if service.GetOpsCyberPolicy(c) != nil {
 			h.recordCyberPolicyIfMarked(
 				c, apiKey, account, subscription, reqModel,
-				err != nil, result, sessionHashBody,
+				err, result, sessionHashBody,
 				clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""),
 				getRequestPayloadHash(),
 			)
@@ -1034,7 +1034,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
-		submitResponsesUsage := func(res *service.OpenAIForwardResult) {
+		submitResponsesUsage := func(res *service.OpenAIForwardResult, forwardErr error) {
 			if res == nil {
 				return
 			}
@@ -1056,6 +1056,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
+					ForwardError:       forwardErr,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,
@@ -1090,7 +1091,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Error(err),
 				)
-				submitResponsesUsage(result)
+				submitResponsesUsage(result, err)
 				return
 			}
 			if failoverClientGone(c) {
@@ -1098,10 +1099,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Error(err),
 				)
-				submitResponsesUsage(result)
+				submitResponsesUsage(result, err)
 				return
 			}
-			if result != nil && result.ImageCount > 0 {
+			var requestRejectionErr *service.OpenAIRequestRejectionError
+			requestRejected := errors.As(err, &requestRejectionErr)
+			if result != nil && result.ImageCount > 0 && !requestRejected {
 				reqLog.Warn("openai.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
 					zap.Int("image_count", result.ImageCount),
@@ -1205,7 +1208,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				}
-				submitResponsesUsage(result)
+				submitResponsesUsage(result, err)
 				if shouldLogOpenAIForwardFailureAsWarn(c, wroteFallback) {
 					reqLog.Warn("openai.forward_failed", fields...)
 					return
@@ -1229,7 +1232,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
-		submitResponsesUsage(result)
+		submitResponsesUsage(result, err)
 		reqLog.Debug("openai.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -1692,7 +1695,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		h.recordCyberPolicyIfMarked(
 			c, apiKey, account, subscription, reqModel,
-			err != nil, result, cyberBlockBodyMsg,
+			err, result, cyberBlockBodyMsg,
 			clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""),
 			service.HashUsageRequestPayload(body),
 		)
@@ -1709,7 +1712,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// Forward 与错误一起返回的部分结果：流中断/客户端断开排水前上游已计量的
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
 		// 网关同名修复）。failover 错误恒定 result=nil，不会重复计费。
-		submitMessagesUsage := func(res *service.OpenAIForwardResult) {
+		submitMessagesUsage := func(res *service.OpenAIForwardResult, forwardErr error) {
 			if res == nil {
 				return
 			}
@@ -1731,6 +1734,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
+					ForwardError:       forwardErr,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,
@@ -1759,7 +1763,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			})
 		}
 		if err != nil {
-			if result != nil && result.ImageCount > 0 {
+			var requestRejectionErr *service.OpenAIRequestRejectionError
+			requestRejected := errors.As(err, &requestRejectionErr)
+			if result != nil && result.ImageCount > 0 && !requestRejected {
 				reqLog.Warn("openai_messages.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
 					zap.Int("image_count", result.ImageCount),
@@ -1843,7 +1849,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					)
 					// 断开排水期间上游已计量的 usage 必须入账（此前直接 return 丢弃，
 					// payg 上游照常计费而平台漏记）。
-					submitMessagesUsage(result)
+					submitMessagesUsage(result, err)
 					return
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
@@ -1853,7 +1859,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					zap.Bool("fallback_error_response_written", wroteFallback),
 					zap.Error(err),
 				)
-				submitMessagesUsage(result)
+				submitMessagesUsage(result, err)
 				return
 			}
 		}
@@ -1863,7 +1869,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(nil, account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), service.OpenAIAccountScheduleSucceeded, nil)
 		}
 
-		submitMessagesUsage(result)
+		submitMessagesUsage(result, err)
 		reqLog.Debug("openai_messages.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -3775,7 +3781,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				cyberMarked := service.GetOpsCyberPolicy(c) != nil
 				h.recordCyberPolicyIfMarked(
 					c, apiKey, account, subscription, turnRequestedModel,
-					turnErr != nil, nil, cyberBlockBody, turnUsageFields, requestPayloadHash,
+					turnErr, nil, cyberBlockBody, turnUsageFields, requestPayloadHash,
 				)
 				cyberBlockedThisConn, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
 					cyberBlockedThisConn,
@@ -3787,7 +3793,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					if result == nil || result.ImageCount <= 0 {
 						return
 					}
-					// cyber 命中时该 turn 的用量已由 recordCyberPolicyIfMarked(forwardErrored=true)
+					// cyber 命中时该 turn 的用量已由 recordCyberPolicyIfMarked(turnErr)
 					// 按真实 token 记录，这里不再走下方 RecordUsage，避免对同一 turn 双写/双扣费。
 					if service.GetOpsCyberPolicy(c) != nil {
 						return
@@ -5103,14 +5109,15 @@ func (h *OpenAIGatewayHandler) enqueueCyberSessionBlockedOpsEntry(c *gin.Context
 // recordCyberPolicyIfMarked records risk-control events after Forward. A result
 // owned by the normal usage path, including a partial result returned with an
 // error, keeps its complete usage there. Only failed requests without such a
-// result use the cyber fallback's observed input/output tokens.
+// result use the cyber fallback's observed input/output tokens, except explicit
+// HTTP request rejections, whose reader returns a result only for a usage object.
 func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(
 	c *gin.Context,
 	apiKey *service.APIKey,
 	account *service.Account,
 	subscription *service.UserSubscription,
 	model string,
-	forwardErrored bool,
+	forwardErr error,
 	normalUsageResult *service.OpenAIForwardResult,
 	cyberBlockBody []byte,
 	channelFields service.ChannelUsageFields,
@@ -5201,6 +5208,11 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(
 		CreatedAt:       time.Now(),
 	}
 	cyberLogOnly := h.cyberPolicyLogOnly(c, apiKey)
+	recordFallbackUsage := forwardErr != nil && normalUsageResult == nil
+	var requestRejectionErr *service.OpenAIRequestRejectionError
+	if errors.As(forwardErr, &requestRejectionErr) {
+		recordFallbackUsage = false
+	}
 	if gwSvc != nil && apiKey != nil && !cyberLogOnly {
 		block := buildCyberSessionBlock(apiKey.ID, c, cyberBlockBody)
 		if len(block.Keys) > 0 {
@@ -5231,7 +5243,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(
 				UpstreamOutTok:  mark.UpstreamOutTok,
 			})
 		}
-		if forwardErrored && normalUsageResult == nil && gwSvc != nil {
+		if recordFallbackUsage && gwSvc != nil {
 			gwSvc.RecordCyberPolicyUsageLog(ctx, service.CyberPolicyUsageInput{
 				ResultSource:       mark.ResultSource,
 				APIKey:             apiKey,

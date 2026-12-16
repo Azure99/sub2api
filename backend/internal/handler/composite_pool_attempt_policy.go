@@ -424,6 +424,7 @@ func adaptOpenAIForwardResultToForwardResult(src *service.OpenAIForwardResult) *
 // delegatedOpenAIUsage 是池委派结果入账所需的请求级信息（handler 在请求 ctx 内算定）。
 type delegatedOpenAIUsage struct {
 	Result             *service.OpenAIForwardResult
+	ForwardError       error
 	APIKey             *service.APIKey
 	Account            *service.Account
 	Subscription       *service.UserSubscription
@@ -453,7 +454,7 @@ func (h *GatewayHandler) recordDelegatedCyberPolicyIfMarked(
 	account *service.Account,
 	subscription *service.UserSubscription,
 	model string,
-	forwardErrored bool,
+	forwardErr error,
 	normalUsageResult *service.OpenAIForwardResult,
 	body []byte,
 	channelFields service.ChannelUsageFields,
@@ -463,7 +464,7 @@ func (h *GatewayHandler) recordDelegatedCyberPolicyIfMarked(
 	}
 	h.openAIHandler.recordCyberPolicyIfMarked(
 		c, apiKey, account, subscription, model,
-		forwardErrored, normalUsageResult, body, channelFields, service.HashUsageRequestPayload(body),
+		forwardErr, normalUsageResult, body, channelFields, service.HashUsageRequestPayload(body),
 	)
 }
 
@@ -489,6 +490,7 @@ func (h *GatewayHandler) submitDelegatedOpenAIUsage(c *gin.Context, in delegated
 	stampOpenAIRequestedReasoningEffort(res, c)
 	input := &service.OpenAIRecordUsageInput{
 		Result:             res,
+		ForwardError:       in.ForwardError,
 		APIKey:             in.APIKey,
 		User:               in.APIKey.User,
 		Account:            in.Account,

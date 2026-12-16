@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,58 @@ import (
 
 type openAI403CounterResetStub struct {
 	resetCalls []int64
+}
+
+func TestOpenAIGatewayServiceRecordUsage_RejectionDoesNotResetOpenAI403Counter(t *testing.T) {
+	rejectionCause := errors.New("upstream request rejected")
+	rejectionErr := &OpenAIRequestRejectionError{cause: rejectionCause}
+	require.ErrorIs(t, rejectionErr, rejectionCause)
+	require.Equal(t, rejectionCause.Error(), rejectionErr.Error())
+	for _, test := range []struct {
+		name           string
+		forwardError   error
+		expectedResets int
+	}{
+		{
+			name:         "explicit request rejection",
+			forwardError: rejectionErr,
+		},
+		{
+			name:           "other partial forwarding error retains the existing reset",
+			forwardError:   errors.New("upstream stream interrupted"),
+			expectedResets: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			counter := &openAI403CounterResetStub{}
+			rateLimits := NewRateLimitService(nil, nil, nil, nil, nil)
+			rateLimits.SetOpenAI403CounterCache(counter)
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+			svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+			svc.rateLimitService = rateLimits
+			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					RequestID: "resp_rejected_usage_reset_403",
+					Model:     "gpt-5.1",
+				},
+				ForwardError: test.forwardError,
+				APIKey: &APIKey{
+					ID:    1001,
+					Group: &Group{RateMultiplier: 1},
+				},
+				User: &User{ID: 2001},
+				Account: &Account{
+					ID:       777,
+					Platform: PlatformOpenAI,
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, counter.resetCalls, test.expectedResets)
+			require.Equal(t, 1, usageRepo.calls)
+			require.Equal(t, 1, billingRepo.calls)
+		})
+	}
 }
 
 func (s *openAI403CounterResetStub) IncrementOpenAI403Count(context.Context, int64, int) (int64, error) {

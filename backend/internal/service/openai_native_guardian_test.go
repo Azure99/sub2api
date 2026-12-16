@@ -804,6 +804,54 @@ func assertNativeGuardianRecordedPrice(t *testing.T, account *Account, result *O
 	require.InDelta(t, wantCost*recording.cfg.Default.RateMultiplier, usageRepository.lastLog.ActualCost, 1e-10)
 }
 
+func TestNativeHTTPGuardianRefusalUsageKeepsFinalTier(t *testing.T) {
+	body, headers := nativeGuardianReviewerRequest(t)
+	body, err := sjson.SetBytes(body, "service_tier", "priority")
+	require.NoError(t, err)
+	requestContext, recorder := nativeHTTPContext(body)
+	for name, values := range headers {
+		requestContext.Request.Header[name] = values
+	}
+	const refusalResponse = `{
+	  "id": "resp_guardian_refused",
+	  "model": "codex-auto-review",
+	  "service_tier": "priority",
+	  "error": {
+	    "code": "inference_hook_denied",
+	    "type": "invalid_request_error",
+	    "message": "Request refused"
+	  },
+	  "usage": {
+	    "input_tokens": 100,
+	    "output_tokens": 50
+	  }
+	}`
+	upstream := &nativeHTTPRecordingUpstream{
+		t: t,
+		reply: func(int) *http.Response {
+			return nativeHTTPJSONResponse(http.StatusForbidden, refusalResponse)
+		},
+	}
+	gateway := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := openAITokenSourceAccount()
+
+	CaptureOpenAICodexGuardianReviewerEvidence(requestContext, body)
+	result, err := gateway.Forward(context.Background(), requestContext, account, body)
+
+	require.Error(t, err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
+	require.NotNil(t, result)
+	require.Equal(t, 100, result.Usage.InputTokens)
+	require.Equal(t, 50, result.Usage.OutputTokens)
+	require.False(t, gjson.GetBytes(upstream.requests[0].body, "service_tier").Exists())
+	require.Equal(t, []string{"reviewer"}, upstream.requests[0].headers.Values("x-codex-guardian"))
+	require.Empty(t, upstream.requests[0].headers.Values(openAICodexRoutingHintHeader))
+	require.Nil(t, result.ServiceTier)
+	require.Equal(t, "priority", result.UpstreamResponseServiceTier)
+	assertNativeGuardianRecordedPrice(t, account, result, "")
+}
+
 func TestNativeHTTPMemgenHeaderPreservesOnlyExplicitInput(t *testing.T) {
 	for _, scenario := range []struct {
 		name         string

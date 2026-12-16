@@ -150,6 +150,34 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 4. Handle error responses
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if account.Platform == PlatformOpenAI {
+			if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+				usage, usageObserved := extractOpenAIUsageFromJSONBytes(respBody)
+				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+					observer.ObserveOpenAI(respBody, "")
+				}
+				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, nil, account, resp, respBody, rejection, &usage, writeAnthropicError)
+				if !usageObserved {
+					return nil, forwardErr
+				}
+				return &OpenAIForwardResult{
+					RequestID:                     resp.Header.Get("x-request-id"),
+					UpstreamHeaders:               resp.Header,
+					Usage:                         usage,
+					Model:                         originalModel,
+					BillingModel:                  billingModel,
+					UpstreamModel:                 upstreamModel,
+					UpstreamResponseModel:         observedUpstreamResponseModel(c),
+					UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+					UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+					ReasoningEffort:               reasoningEffort,
+					ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+					Stream:                        clientStream,
+					Duration:                      time.Since(startTime),
+					UpstreamEndpoint:              "/v1/chat/completions",
+				}, forwardErr
+			}
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -177,10 +205,36 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
+	buffered, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
 	if err != nil {
 		return nil, err
 	}
+	usage := buffered.Usage
+	resultWithUsage := func() *OpenAIForwardResult {
+		return &OpenAIForwardResult{
+			RequestID:                     requestID,
+			UpstreamHeaders:               resp.Header,
+			Usage:                         usage,
+			Model:                         originalModel,
+			BillingModel:                  billingModel,
+			UpstreamModel:                 upstreamModel,
+			ReasoningEffort:               reasoningEffort,
+			UpstreamResponseModel:         observedUpstreamResponseModel(c),
+			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+			ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+			Stream:                        false,
+			Duration:                      time.Since(startTime),
+		}
+	}
+	if buffered.RequestRejection != nil {
+		err := s.writeOpenAICompatRequestRejection(c, nil, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &buffered.Usage, writeAnthropicError)
+		if !buffered.UsageObserved {
+			return nil, err
+		}
+		return resultWithUsage(), err
+	}
+	ccResp := buffered.Response
 	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, compositeClientModel(c.Request.Context(), originalModel))
 
 	if s.responseHeaderFilter != nil {
@@ -188,21 +242,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	}
 	c.JSON(http.StatusOK, anthropicResp)
 
-	return &OpenAIForwardResult{
-		RequestID:                     requestID,
-		UpstreamHeaders:               resp.Header,
-		Usage:                         usage,
-		Model:                         originalModel,
-		BillingModel:                  billingModel,
-		UpstreamModel:                 upstreamModel,
-		ReasoningEffort:               reasoningEffort,
-		UpstreamResponseModel:         observedUpstreamResponseModel(c),
-		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
-		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
-		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
-		Stream:                        false,
-		Duration:                      time.Since(startTime),
-	}, nil
+	return resultWithUsage(), nil
 }
 
 func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
@@ -249,10 +289,19 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai messages chat fallback", requestID, startTime, emitChunk)
 	usage := scan.Usage
 
-	if scan.Err != nil {
-		// Broken upstream read: skip finalization so no synthetic message_stop
-		// masks the truncation, and surface the error to flag usage incomplete
-		// (mirrors forwardResponsesViaRawChatCompletions).
+	streamErr := scan.Err
+	if scan.RequestRejection != nil {
+		streamErr = s.writeOpenAICompatRequestRejection(c, nil, account, resp, scan.TerminalPayload, *scan.RequestRejection, &scan.Usage, writeAnthropicError)
+		if !scan.UsageObserved {
+			return nil, streamErr
+		}
+	} else if streamErr != nil {
+		streamErr = fmt.Errorf("stream usage incomplete: %w", streamErr)
+	}
+
+	if streamErr != nil {
+		// A rejected request or a broken upstream read cannot synthesize a
+		// successful message_stop during conversion finalization.
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
@@ -269,7 +318,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
 			ClientDisconnect:              clientDisconnected,
-		}, fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}, streamErr
 	}
 
 	// Finalize: close open blocks + emit message_delta/message_stop.

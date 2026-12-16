@@ -527,6 +527,40 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if account.Platform == PlatformOpenAI {
+			if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+				usage, usageObserved := extractOpenAIUsageFromJSONBytes(respBody)
+				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+					observer.ObserveOpenAI(respBody, "")
+				}
+				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, respBody, rejection, &usage, writeAnthropicError)
+				if !usageObserved {
+					return nil, forwardErr
+				}
+				result := &OpenAIForwardResult{
+					ResultSource:                  source,
+					RequestID:                     resp.Header.Get("x-request-id"),
+					UpstreamHeaders:               resp.Header,
+					ResponseID:                    extractOpenAIResponseIDFromJSONBytes(respBody),
+					Usage:                         usage,
+					Model:                         originalModel,
+					BillingModel:                  billingModel,
+					UpstreamModel:                 upstreamModel,
+					UpstreamResponseModel:         observedUpstreamResponseModel(c),
+					UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+					UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+					ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)),
+					Stream:                        clientStream,
+					Duration:                      time.Since(startTime),
+				}
+				if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+					reasoningEffort := responsesReq.Reasoning.Effort
+					result.ReasoningEffort = &reasoningEffort
+				}
+				stampOpenAIResponsesUpstreamEndpoint(c, result)
+				return result, forwardErr
+			}
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -700,6 +734,41 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseForSource
 	finalResponse := buffered.Response
 	usage := buffered.Usage
 	acc := buffered.Accumulator
+	resultWithUsage := func() *OpenAIForwardResult {
+		responseID := extractOpenAIResponseIDFromJSONBytes(buffered.TerminalPayload)
+		if finalResponse != nil {
+			responseID = finalResponse.ID
+		}
+		return &OpenAIForwardResult{
+			ResultSource:                  source,
+			RequestID:                     requestID,
+			UpstreamHeaders:               resp.Header,
+			ResponseID:                    responseID,
+			Usage:                         usage,
+			Model:                         originalModel,
+			BillingModel:                  billingModel,
+			UpstreamModel:                 upstreamModel,
+			UpstreamResponseModel:         observedUpstreamResponseModel(c),
+			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+			Stream:                        false,
+			Duration:                      time.Since(startTime),
+		}
+	}
+
+	if buffered.RequestRejection != nil {
+		observer := upstreamResponseModelObserverFromContext(c)
+		if observer == nil {
+			observer = beginUpstreamResponseModelObservation(c)
+		}
+		buffered.PriorModels.apply(observer)
+		observer.ObserveOpenAI(buffered.TerminalPayload, buffered.TerminalEventType)
+		forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &usage, writeAnthropicError)
+		if !buffered.UsageObserved {
+			return nil, forwardErr
+		}
+		return resultWithUsage(), forwardErr
+	}
 
 	if finalResponse == nil {
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
@@ -768,21 +837,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseForSource
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusOK, anthropicResp)
 
-	result := &OpenAIForwardResult{
-		ResultSource:                  source,
-		RequestID:                     requestID,
-		UpstreamHeaders:               resp.Header,
-		ResponseID:                    finalResponse.ID,
-		Usage:                         usage,
-		Model:                         originalModel,
-		BillingModel:                  billingModel,
-		UpstreamModel:                 upstreamModel,
-		UpstreamResponseModel:         observedUpstreamResponseModel(c),
-		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
-		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
-		Stream:                        false,
-		Duration:                      time.Since(startTime),
-	}
+	result := resultWithUsage()
 	// Grok /v1/messages uses Responses upstream; count native search for surcharge.
 	if account != nil && account.IsGrok() && finalResponse != nil {
 		if body, err := json.Marshal(finalResponse); err == nil {
@@ -803,9 +858,9 @@ func isOpenAICompatResponsesTerminalEvent(eventType string) bool {
 	}
 }
 
-func (s *OpenAIGatewayService) parseOpenAICompatSSEUsageBytes(data []byte, eventType string, usage *OpenAIUsage) {
+func (s *OpenAIGatewayService) parseOpenAICompatSSEUsageBytes(data []byte, eventType string, usage *OpenAIUsage) bool {
 	if usage == nil {
-		return
+		return false
 	}
 	if isOpenAICompatResponsesTerminalEvent(eventType) {
 		response := gjson.GetBytes(data, "response")
@@ -816,10 +871,10 @@ func (s *OpenAIGatewayService) parseOpenAICompatSSEUsageBytes(data []byte, event
 			if present {
 				mergeOpenAISSEUsageForEvent(usage, parsedUsage, eventType)
 			}
-			return
+			return present
 		}
 	}
-	s.parseSSEUsageBytesWithType(data, eventType, usage)
+	return s.parseSSEUsageBytesWithType(data, eventType, usage)
 }
 
 func (s *OpenAIGatewayService) recordOpenAIMessagesStreamUpstreamError(c *gin.Context, account *Account, upstreamRequestID, kind, message string) {
@@ -928,10 +983,14 @@ func (a openAICompatPriorModelAudit) apply(observer *upstreamResponseModelObserv
 }
 
 type openAICompatBufferedTerminalResult struct {
-	Response    *apicompat.ResponsesResponse
-	Usage       OpenAIUsage
-	Accumulator *apicompat.BufferedResponseAccumulator
-	PriorModels openAICompatPriorModelAudit
+	Response          *apicompat.ResponsesResponse
+	Usage             OpenAIUsage
+	UsageObserved     bool
+	Accumulator       *apicompat.BufferedResponseAccumulator
+	PriorModels       openAICompatPriorModelAudit
+	TerminalPayload   []byte
+	TerminalEventType string
+	RequestRejection  *openAIRequestRejection
 }
 
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
@@ -1023,6 +1082,68 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}()
 	defer close(done)
 
+	consumeFrame := func(frame openAICompatSSEFrame) bool {
+		terminal := false
+		consumePayload := func(originalPayload []byte) {
+			if terminal {
+				return
+			}
+			resolvedEventType := effectiveOpenAISSEEventType(originalPayload, frame.EventType)
+			if account.Platform == PlatformOpenAI {
+				resolvedEventType = resolveOpenAIHTTPEventType(originalPayload, frame.EventType)
+				if rejection, rejected := parseOpenAIRequestRejection(originalPayload, resolvedEventType, resp.StatusCode); rejected {
+					if s.parseOpenAICompatSSEUsageBytes(originalPayload, resolvedEventType, &result.Usage) {
+						result.UsageObserved = true
+					}
+					result.RequestRejection = &rejection
+					result.TerminalPayload = originalPayload
+					result.TerminalEventType = resolvedEventType
+					terminal = true
+					return
+				}
+			}
+			payload := restoreCodexToolNamesFromContext(c, []byte(openAICompatPayloadWithEventType(string(originalPayload), frame.EventType)))
+			outputSlots.Observe(payload)
+			var event apicompat.ResponsesStreamEvent
+			if err := json.Unmarshal(payload, &event); err != nil {
+				if account.Platform == PlatformOpenAI {
+					if _, present := extractOpenAIUsageFromJSONBytes(originalPayload); present {
+						result.UsageObserved = true
+					}
+				}
+				logger.L().Warn(logPrefix+": failed to parse event", zap.Error(err), zap.String("request_id", requestID))
+				return
+			}
+			if account.Platform == PlatformOpenAI {
+				event.Type = resolvedEventType
+			} else if strings.TrimSpace(event.Type) == "" {
+				event.Type = frame.EventType
+			}
+			if s.parseOpenAICompatSSEUsageBytes(payload, event.Type, &result.Usage) {
+				result.UsageObserved = true
+			}
+			acc.ProcessEvent(&event)
+			recordPrior(&event)
+			response := openAICompatTerminalResponse(&event, payload)
+			if !isOpenAICompatResponsesTerminalEvent(event.Type) || response == nil {
+				return
+			}
+			if response.Usage == nil {
+				response.Usage = event.Usage
+			}
+			outputSlots.fillTerminalOutput(event.Type, response)
+			result.Response = response
+			result.TerminalPayload = originalPayload
+			result.TerminalEventType = event.Type
+			terminal = true
+		}
+		if account.Platform == PlatformOpenAI {
+			emitOpenAISSEDataPayloads(strings.Split(frame.Data, "\n"), consumePayload)
+		} else {
+			consumePayload([]byte(frame.Data))
+		}
+		return terminal
+	}
 	var parser openAICompatSSEFrameParser
 	for {
 		select {
@@ -1031,24 +1152,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
-				if frame, ok := parser.Finish(); ok {
-					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-					outputSlots.Observe([]byte(payload))
-					var event apicompat.ResponsesStreamEvent
-					if err := json.Unmarshal([]byte(payload), &event); err == nil {
-						s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &result.Usage)
-						acc.ProcessEvent(&event)
-						recordPrior(&event)
-						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-							if response.Usage == nil {
-								response.Usage = event.Usage
-							}
-							outputSlots.fillTerminalOutput(event.Type, response)
-							result.Response = response
-							return result, nil
-						}
-					}
+				if frame, complete := parser.Finish(); complete {
+					consumeFrame(frame)
 				}
 				return result, nil
 			}
@@ -1070,29 +1175,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			if !ok {
 				continue
 			}
-			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-			outputSlots.Observe([]byte(payload))
-
-			var event apicompat.ResponsesStreamEvent
-			if err := json.Unmarshal([]byte(payload), &event); err != nil {
-				logger.L().Warn(logPrefix+": failed to parse event",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &result.Usage)
-
-			acc.ProcessEvent(&event)
-			recordPrior(&event)
-
-			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-				if response.Usage == nil {
-					response.Usage = event.Usage
-				}
-				outputSlots.fillTerminalOutput(event.Type, response)
-				result.Response = response
+			if consumeFrame(frame) {
 				return result, nil
 			}
 
@@ -1137,6 +1220,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 	clientOutputStarted := false
 	var streamFailoverErr error
 	var streamNonFailoverErr error
+	usageObserved := false
 	terminalEventType := ""
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
@@ -1217,7 +1301,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 	}
 
 	// processDataLine handles a single "data: ..." SSE line from upstream.
-	processDataLine := func(payload string) bool {
+	processDataLine := func(payload string, declaredEventType string) bool {
+		originalPayload := []byte(payload)
+		payload = openAICompatPayloadWithEventType(payload, declaredEventType)
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 		if firstChunk {
 			firstChunk = false
@@ -1229,16 +1315,54 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 			searchCount = grokSearchCountWithTerminalUsage(searchCount, []byte(payload))
 		}
 
+		resolvedEventType := effectiveOpenAISSEEventType(originalPayload, declaredEventType)
+		if account.Platform == PlatformOpenAI {
+			resolvedEventType = resolveOpenAIHTTPEventType(originalPayload, declaredEventType)
+			if rejection, rejected := parseOpenAIRequestRejection(originalPayload, resolvedEventType, resp.StatusCode); rejected {
+				observer.ObserveOpenAI(originalPayload, resolvedEventType)
+				if s.parseOpenAICompatSSEUsageBytes(originalPayload, resolvedEventType, &usage) {
+					usageObserved = true
+				}
+				terminalEventType = resolvedEventType
+				if id := extractOpenAIResponseIDFromJSONBytes(originalPayload); id != "" {
+					responseID = id
+				}
+				writeError := writeAnthropicError
+				if strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy") {
+					writeError = func(c *gin.Context, status int, errType, message string) {
+						if !clientDisconnected && emit(buildAnthropicStreamErrorSSE(errType, message), true) == nil {
+							c.Writer.Flush()
+						}
+					}
+				}
+				streamNonFailoverErr = s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, originalPayload, rejection, &usage, writeError)
+				clientOutputStarted = true
+				return true
+			}
+		}
+
 		var event apicompat.ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			if account.Platform == PlatformOpenAI {
+				if _, present := extractOpenAIUsageFromJSONBytes(originalPayload); present {
+					usageObserved = true
+				}
+			}
 			logger.L().Warn("openai messages stream: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 			return false
 		}
+		if account.Platform == PlatformOpenAI {
+			event.Type = resolvedEventType
+		} else if strings.TrimSpace(event.Type) == "" {
+			event.Type = declaredEventType
+		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
-		s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &usage)
+		if s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &usage) {
+			usageObserved = true
+		}
 
 		eventType := strings.TrimSpace(event.Type)
 		isBareErrorEvent := eventType == "error"
@@ -1349,6 +1473,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 			return resultWithUsage(), streamFailoverErr
 		}
 		if streamNonFailoverErr != nil {
+			var rejectionErr *OpenAIRequestRejectionError
+			if errors.As(streamNonFailoverErr, &rejectionErr) && !usageObserved {
+				return nil, streamNonFailoverErr
+			}
 			return resultWithUsage(), streamNonFailoverErr
 		}
 		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
@@ -1397,8 +1525,16 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponseForSource(
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
-		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-		return processDataLine(payload)
+		if account.Platform != PlatformOpenAI {
+			return processDataLine(frame.Data, frame.EventType)
+		}
+		stopped := false
+		emitOpenAISSEDataPayloads(strings.Split(frame.Data, "\n"), func(payload []byte) {
+			if !stopped {
+				stopped = processDataLine(string(payload), frame.EventType)
+			}
+		})
+		return stopped
 	}
 
 	// ── Determine keepalive interval ──

@@ -466,6 +466,41 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if account.Platform == PlatformOpenAI {
+			if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+				usage, usageObserved := extractOpenAIUsageFromJSONBytes(respBody)
+				if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+					observer.ObserveOpenAI(respBody, "")
+				}
+				forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, respBody, rejection, &usage, writeChatCompletionsError)
+				if !usageObserved {
+					return nil, forwardErr
+				}
+				result := &OpenAIForwardResult{
+					ResultSource:                  source,
+					RequestID:                     resp.Header.Get("x-request-id"),
+					UpstreamHeaders:               resp.Header,
+					Usage:                         usage,
+					Model:                         originalModel,
+					BillingModel:                  billingModel,
+					UpstreamModel:                 upstreamModel,
+					UpstreamResponseModel:         observedUpstreamResponseModel(c),
+					UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+					UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+					ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)),
+					Stream:                        clientStream,
+					Duration:                      time.Since(startTime),
+				}
+				if isResponsesShape {
+					result.ReasoningEffort = extractOpenAIReasoningEffortFromView(newOpenAIRequestView(responsesBody), upstreamModel, billingModel, originalModel)
+				} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+					reasoningEffort := responsesReq.Reasoning.Effort
+					result.ReasoningEffort = &reasoningEffort
+				}
+				stampOpenAIResponsesUpstreamEndpoint(c, result)
+				return result, forwardErr
+			}
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -793,6 +828,36 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponseForSource(
 	finalResponse := buffered.Response
 	usage := buffered.Usage
 	acc := buffered.Accumulator
+	resultWithUsage := func() *OpenAIForwardResult {
+		return &OpenAIForwardResult{
+			ResultSource:                  source,
+			RequestID:                     requestID,
+			UpstreamHeaders:               resp.Header,
+			Usage:                         usage,
+			Model:                         originalModel,
+			BillingModel:                  billingModel,
+			UpstreamModel:                 upstreamModel,
+			UpstreamResponseModel:         observedUpstreamResponseModel(c),
+			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+			Stream:                        false,
+			Duration:                      time.Since(startTime),
+		}
+	}
+
+	if buffered.RequestRejection != nil {
+		observer := upstreamResponseModelObserverFromContext(c)
+		if observer == nil {
+			observer = beginUpstreamResponseModelObservation(c)
+		}
+		buffered.PriorModels.apply(observer)
+		observer.ObserveOpenAI(buffered.TerminalPayload, buffered.TerminalEventType)
+		forwardErr := s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, buffered.TerminalPayload, *buffered.RequestRejection, &usage, writeChatCompletionsError)
+		if !buffered.UsageObserved {
+			return nil, forwardErr
+		}
+		return resultWithUsage(), forwardErr
+	}
 
 	if finalResponse == nil {
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
@@ -871,20 +936,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponseForSource(
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusOK, chatResp)
 
-	result := &OpenAIForwardResult{
-		ResultSource:                  source,
-		RequestID:                     requestID,
-		UpstreamHeaders:               resp.Header,
-		Usage:                         usage,
-		Model:                         originalModel,
-		BillingModel:                  billingModel,
-		UpstreamModel:                 upstreamModel,
-		UpstreamResponseModel:         observedUpstreamResponseModel(c),
-		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
-		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
-		Stream:                        false,
-		Duration:                      time.Since(startTime),
-	}
+	result := resultWithUsage()
 	// Grok chat bridge: bill native search tools found in the terminal Responses body.
 	if account != nil && account.IsGrok() && finalResponse != nil {
 		if body, err := json.Marshal(finalResponse); err == nil {
@@ -985,6 +1037,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var streamFailoverErr *UpstreamFailoverError
 	var streamNonFailoverErr error
+	usageObserved := false
 	terminalEventType := ""
 	// Grok chat bridge reuses Responses SSE; count native search tools for surcharge.
 	searchCount := 0
@@ -1033,7 +1086,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 		return out
 	}
 
-	processDataLine := func(payload string) bool {
+	processDataLine := func(payload string, eventType string) bool {
+		originalPayload := []byte(payload)
+		payload = openAICompatPayloadWithEventType(payload, eventType)
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 		if firstChunk {
 			firstChunk = false
@@ -1045,17 +1100,57 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 			searchCount = grokSearchCountWithTerminalUsage(searchCount, []byte(payload))
 		}
 
+		resolvedEventType := effectiveOpenAISSEEventType(originalPayload, eventType)
+		if account.Platform == PlatformOpenAI {
+			resolvedEventType = resolveOpenAIHTTPEventType(originalPayload, eventType)
+			if rejection, rejected := parseOpenAIRequestRejection(originalPayload, resolvedEventType, resp.StatusCode); rejected {
+				observer.ObserveOpenAI(originalPayload, resolvedEventType)
+				if s.parseOpenAICompatSSEUsageBytes(originalPayload, resolvedEventType, &usage) {
+					usageObserved = true
+				}
+				terminalEventType = resolvedEventType
+				writeError := writeChatCompletionsError
+				if strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy") {
+					writeError = func(c *gin.Context, status int, errType, message string) {
+						if clientDisconnected {
+							return
+						}
+						writeStreamHeaders()
+						if _, err := fmt.Fprint(c.Writer, buildChatStreamErrorSSE("cyber_policy", message)); err == nil {
+							_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
+							c.Writer.Flush()
+						}
+					}
+				}
+				streamNonFailoverErr = s.writeOpenAICompatRequestRejectionWithRule(c, source, account, resp, originalPayload, rejection, &usage, writeError)
+				clientOutputStarted = true
+				return true
+			}
+		}
+
 		var event apicompat.ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			if account.Platform == PlatformOpenAI {
+				if _, present := extractOpenAIUsageFromJSONBytes(originalPayload); present {
+					usageObserved = true
+				}
+			}
 			logger.L().Warn("openai chat_completions stream: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 			return false
 		}
+		if account.Platform == PlatformOpenAI {
+			event.Type = resolvedEventType
+		} else if strings.TrimSpace(event.Type) == "" {
+			event.Type = eventType
+		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
 		refusalDetector.ObservePayload([]byte(payload))
-		s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &usage)
+		if s.parseOpenAICompatSSEUsageBytes([]byte(payload), event.Type, &usage) {
+			usageObserved = true
+		}
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
@@ -1198,6 +1293,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 			return resultWithUsage(), streamFailoverErr
 		}
 		if streamNonFailoverErr != nil {
+			var rejectionErr *OpenAIRequestRejectionError
+			if errors.As(streamNonFailoverErr, &rejectionErr) && !usageObserved {
+				return nil, streamNonFailoverErr
+			}
 			return resultWithUsage(), streamNonFailoverErr
 		}
 		if finalChunks := apicompat.FinalizeResponsesChatStream(state); len(finalChunks) > 0 && !clientDisconnected {
@@ -1286,11 +1385,16 @@ func (s *OpenAIGatewayService) handleChatStreamingResponseForSource(
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
-		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-		if strings.TrimSpace(payload) == "[DONE]" {
-			return false
+		if account.Platform != PlatformOpenAI {
+			return processDataLine(frame.Data, frame.EventType)
 		}
-		return processDataLine(payload)
+		stopped := false
+		emitOpenAISSEDataPayloads(strings.Split(frame.Data, "\n"), func(payload []byte) {
+			if !stopped {
+				stopped = processDataLine(string(payload), frame.EventType)
+			}
+		})
+		return stopped
 	}
 
 	// Determine keepalive interval

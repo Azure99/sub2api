@@ -484,7 +484,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if delegated {
 			h.recordDelegatedCyberPolicyIfMarked(
 				c, apiKey, account, subscription, reqModel,
-				err != nil, delegatedResult, body,
+				err, delegatedResult, body,
 				clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""),
 			)
 		}
@@ -497,6 +497,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 			h.submitDelegatedOpenAIUsage(c, delegatedOpenAIUsage{
 				Result:             delegatedResult,
+				ForwardError:       err,
 				APIKey:             apiKey,
 				Account:            account,
 				Subscription:       subscription,

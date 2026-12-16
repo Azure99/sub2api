@@ -49,7 +49,7 @@ func compatCyberUpstreamRecorder() *httpUpstreamRecorder {
 	}}
 }
 
-// Buffered Chat 拒绝沿错误格式返回，用量由捕获的 cyber 标记交给 handler 记录。
+// Buffered Chat 拒绝仍交回错误，缺少 usage 对象时不产生账务结果。
 func TestForwardAsChatCompletions_BufferedCyberPolicyNoFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -62,7 +62,7 @@ func TestForwardAsChatCompletions_BufferedCyberPolicyNoFailover(t *testing.T) {
 
 	result, err := svc.ForwardAsChatCompletions(context.Background(), c, compatCyberOAuthAccount(), body, "", "gpt-5.5")
 	require.Error(t, err)
-	require.Nil(t, result, "buffered refusal leaves accounting to the captured cyber mark")
+	require.Nil(t, result, "a rejection without a usage object has no accounting result")
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(err, &failoverErr), "cyber must NOT trigger failover")
 	mark := GetOpsCyberPolicy(c)
@@ -71,8 +71,8 @@ func TestForwardAsChatCompletions_BufferedCyberPolicyNoFailover(t *testing.T) {
 	require.True(t, c.Writer.Written(), "cyber error must be written to client (passthrough)")
 }
 
-// 流式 Chat 拒绝保留已有的零用量结果，同时返回错误并正常结束流。
-func TestForwardAsChatCompletions_StreamCyberPolicyPreservesResult(t *testing.T) {
+// 流式 Chat 拒绝缺少 usage 对象时不产生账务结果，仍正常交回错误。
+func TestForwardAsChatCompletions_StreamCyberPolicyWithoutUsageSkipsAccountingResult(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -84,18 +84,14 @@ func TestForwardAsChatCompletions_StreamCyberPolicyPreservesResult(t *testing.T)
 
 	result, err := svc.ForwardAsChatCompletions(context.Background(), c, compatCyberOAuthAccount(), body, "", "gpt-5.5")
 	require.Error(t, err)
-	require.NotNil(t, result)
-	require.Zero(t, result.Usage)
-	require.True(t, result.Stream)
-	require.Equal(t, "gpt-5.5", result.Model)
-	require.Equal(t, "/v1/responses", result.UpstreamEndpoint)
+	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(err, &failoverErr), "cyber must NOT trigger failover")
 	require.NotNil(t, GetOpsCyberPolicy(c), "cyber mark must be set")
 	require.Contains(t, rec.Body.String(), "data: [DONE]", "stream must terminate with [DONE]")
 }
 
-// Buffered Anthropic 拒绝沿错误格式返回，用量由捕获的 cyber 标记交给 handler 记录。
+// Buffered Anthropic 拒绝仍交回错误，缺少 usage 对象时不产生账务结果。
 func TestForwardAsAnthropic_BufferedCyberPolicyNoFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -108,7 +104,7 @@ func TestForwardAsAnthropic_BufferedCyberPolicyNoFailover(t *testing.T) {
 
 	result, err := svc.ForwardAsAnthropic(context.Background(), c, compatCyberOAuthAccount(), body, "", "gpt-5.5")
 	require.Error(t, err)
-	require.Nil(t, result, "buffered refusal leaves accounting to the captured cyber mark")
+	require.Nil(t, result, "a rejection without a usage object has no accounting result")
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(err, &failoverErr), "cyber must NOT trigger failover")
 	mark := GetOpsCyberPolicy(c)
@@ -118,8 +114,8 @@ func TestForwardAsAnthropic_BufferedCyberPolicyNoFailover(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `"type":"error"`, "must use anthropic error envelope")
 }
 
-// 流式 Anthropic 拒绝保留已有的零用量结果，并下发 SSE error 事件。
-func TestForwardAsAnthropic_StreamCyberPolicyPreservesResult(t *testing.T) {
+// 流式 Anthropic 拒绝缺少 usage 对象时不产生账务结果，仍下发 SSE error 事件。
+func TestForwardAsAnthropic_StreamCyberPolicyWithoutUsageSkipsAccountingResult(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -131,12 +127,7 @@ func TestForwardAsAnthropic_StreamCyberPolicyPreservesResult(t *testing.T) {
 
 	result, err := svc.ForwardAsAnthropic(context.Background(), c, compatCyberOAuthAccount(), body, "", "gpt-5.5")
 	require.Error(t, err)
-	require.NotNil(t, result)
-	require.False(t, result.ClientDisconnect)
-	require.Zero(t, result.Usage)
-	require.True(t, result.Stream)
-	require.Equal(t, "gpt-5.5", result.Model)
-	require.Equal(t, "/v1/responses", result.UpstreamEndpoint)
+	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(err, &failoverErr), "cyber must NOT trigger failover")
 	require.NotNil(t, GetOpsCyberPolicy(c), "cyber mark must be set")

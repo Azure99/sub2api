@@ -1252,7 +1252,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	finishHTTPInvalidEncryptedContent := func(resp *http.Response, signal *openAIInvalidEncryptedContentSignal) (*OpenAIForwardResult, error) {
 		errorResp, _ := openAIStreamErrorResponse(resp, signal.payload)
-		return s.handleErrorResponseForSource(ctx, actualSource, errorResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+		return s.handleErrorResponseForSource(ctx, actualSource, errorResp, c, account, body, nil, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 	}
 	fieldRetryPolicy := openAIResponsesRepairCompatibilityFields
 	if preserveNativeInput {
@@ -1392,6 +1392,36 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			upstreamCode := extractUpstreamErrorCode(respBody)
+			if account.Platform == PlatformOpenAI {
+				if rejection, ok := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); ok {
+					usage, usageObserved := extractOpenAIUsageFromJSONBytes(respBody)
+					if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+						observer.ObserveOpenAI(respBody, "")
+					}
+					_, forwardErr := s.handleErrorResponseForSource(ctx, actualSource, resp, c, account, body, &rejection, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+					if !usageObserved {
+						return nil, forwardErr
+					}
+					return &OpenAIForwardResult{
+						ResultSource:                  actualSource,
+						RequestID:                     resp.Header.Get("x-request-id"),
+						UpstreamHeaders:               resp.Header,
+						ResponseID:                    extractOpenAIResponseIDFromJSONBytes(respBody),
+						Usage:                         usage,
+						Model:                         originalModel,
+						BillingModel:                  billingModel,
+						UpstreamModel:                 upstreamModel,
+						UpstreamResponseModel:         observedUpstreamResponseModel(c),
+						UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+						UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+						ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, normalizeOpenAIServiceTier(requestView.ServiceTier)),
+						ReasoningEffort:               reasoningEffort,
+						Stream:                        reqStream,
+						Duration:                      time.Since(startTime),
+						UpstreamEndpoint:              openAIResponsesUpstreamEndpoint,
+					}, forwardErr
+				}
+			}
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
@@ -1479,7 +1509,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					},
 				)
 			}
-			return s.handleErrorResponseForSource(responseCtx, actualSource, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+			return s.handleErrorResponseForSource(responseCtx, actualSource, resp, c, account, body, nil, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
 		defer func() { _ = resp.Body.Close() }()
 
@@ -1502,6 +1532,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageCount := 0
 		searchCount := 0
 		var imageOutputSizes []string
+		var responseErr error
+		upstreamSSE := reqStream
 		if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoningForSource(responseCtx, actualSource, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
@@ -1581,9 +1613,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 							},
 						)
 					}
-					return s.handleErrorResponseForSource(ctx, actualSource, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+					return s.handleErrorResponseForSource(ctx, actualSource, compactResp, c, account, body, nil, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
-				return nil, err
+				var rejectionErr *OpenAIRequestRejectionError
+				if !errors.As(err, &rejectionErr) || streamResult == nil {
+					return nil, err
+				}
+				responseErr = err
 			}
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
@@ -1626,24 +1662,34 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						continue
 					}
 				}
-				return nil, err
+				if nonStreamResult == nil {
+					return nil, err
+				}
+				responseErr = err
 			}
 			usage = nonStreamResult.usage
+			upstreamSSE = nonStreamResult.upstreamSSE
 			responseID = strings.TrimSpace(nonStreamResult.responseID)
 			imageCount = nonStreamResult.imageCount
 			imageOutputSizes = nonStreamResult.imageOutputSizes
 			searchCount = nonStreamResult.searchCount
 		}
-		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		if responseErr == nil {
+			s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
-		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
-			if quotaSnapshot != nil {
-				s.updateCodexUsageSnapshotForSource(ctx, actualSource, account.ID, quotaSnapshot)
+		// Failed SSE results carry accounting usage without publishing quota headers.
+		// JSON partial results and successful responses retain their publication path.
+		if responseErr == nil || !upstreamSSE {
+			if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
+				if quotaSnapshot != nil {
+					s.updateCodexUsageSnapshotForSource(ctx, actualSource, account.ID, quotaSnapshot)
+				}
+			} else if account.IsShadow() && account.ParentAccountID != nil {
+				notifyOpenAIAutoReset(*account.ParentAccountID)
 			}
-		} else if account.IsShadow() && account.ParentAccountID != nil {
-			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
 
 		if usage == nil {
@@ -1683,7 +1729,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			forwardResult.SearchCount = searchCount
 		}
 		stampOpenAIResponsesUpstreamEndpoint(c, forwardResult)
-		return forwardResult, nil
+		return forwardResult, responseErr
 	}
 }
 

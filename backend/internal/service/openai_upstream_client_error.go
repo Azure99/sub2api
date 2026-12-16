@@ -2,13 +2,74 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+func projectOpenAIResponsesRequestRejection(payload []byte, eventType string, rejection openAIRequestRejection, publicMessage string) ([]byte, error) {
+	fields := openAIRequestRejectionClientFields(rejection, openAIUpstreamClientErrorFallbackType, publicMessage)
+	errorPath := ""
+	if eventType == "response.failed" && gjson.GetBytes(payload, "response").IsObject() {
+		errorPath = "response.error"
+	} else if gjson.GetBytes(payload, "error").IsObject() {
+		errorPath = "error"
+	}
+	if errorPath == "" {
+		errorFields := gin.H{}
+		for field, value := range fields {
+			errorFields[field] = value
+		}
+		if explicit := rejection.ExplicitStatus; explicit.Field != "" {
+			errorFields[explicit.Field] = json.RawMessage(explicit.Value.Raw)
+		}
+		return marshalOpenAIUpstreamJSON(gin.H{"type": eventType, "error": errorFields})
+	}
+	// Native failed frames already carry their public error fields, including
+	// numeric status. Clean the selected object without narrowing that terminal.
+	errorBody := []byte(rejection.Error.Raw)
+	var err error
+	if explicit := rejection.ExplicitStatus; explicit.Field != "" {
+		errorBody, err = sjson.SetRawBytes(errorBody, explicit.Field, []byte(explicit.Value.Raw))
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, field := range []string{"type", "message"} {
+		errorBody, err = sjson.SetBytes(errorBody, field, fields[field])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if rejection.Error.Get("param").Type != gjson.String {
+		errorBody, err = sjson.DeleteBytes(errorBody, "param")
+		if err != nil {
+			return nil, err
+		}
+	}
+	errorBody, err = sjson.DeleteBytes(errorBody, "misalignment")
+	if err != nil {
+		return nil, err
+	}
+	updated, err := sjson.SetRawBytes(payload, errorPath, errorBody)
+	if err != nil {
+		return nil, err
+	}
+	updated, err = sjson.SetBytes(updated, "type", eventType)
+	if err != nil {
+		return nil, err
+	}
+	if eventType == "response.failed" {
+		return stripOpenAIResponseFailedShellForClient(updated)
+	}
+	return updated, nil
+}
 
 func (s *OpenAIGatewayService) recordOpenAIRequestRejection(
 	ctx context.Context,
@@ -82,6 +143,64 @@ func (s *OpenAIGatewayService) recordOpenAIRequestRejection(
 	return publicError, message
 }
 
+func (s *OpenAIGatewayService) writeOpenAIResponsesRequestRejection(
+	ctx context.Context,
+	source *OpenAIResultSource,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	payload []byte,
+	eventType string,
+	rejection openAIRequestRejection,
+) error {
+	publicError, message := s.recordOpenAIRequestRejection(
+		ctx, source, resp, c, account, payload, rejection, nil, "http_error",
+	)
+	cyber := strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy")
+	if !cyber {
+		ruleBody := s.redactAgentIdentitySensitiveBody(ctx, account, payload)
+		if eventType != "" || resp.StatusCode < http.StatusBadRequest {
+			var err error
+			ruleBody, err = marshalOpenAIUpstreamJSON(gin.H{"error": json.RawMessage(publicError.Error.Raw)})
+			if err != nil {
+				return &OpenAIRequestRejectionError{cause: fmt.Errorf("encode upstream request rejection: %w", err)}
+			}
+		}
+		if status, errorType, errorMessage, matched := applyErrorPassthroughRuleWithMessage(
+			c, account.Platform, rejection.StatusCode, ruleBody,
+			rejection.StatusCode, openAIUpstreamClientErrorFallbackType, message,
+			func([]byte) string { return message },
+		); matched {
+			writeOpenAIClientErrorResponse(c, status, map[string]string{"type": errorType, "message": errorMessage})
+			return &OpenAIRequestRejectionError{cause: fmt.Errorf("upstream response failed (passthrough): %s", errorMessage)}
+		}
+	}
+	if cyber && resp.StatusCode >= http.StatusBadRequest {
+		publicBody := s.redactAgentIdentitySensitiveBody(ctx, account, payload)
+		filtered, ok := stripOpenAISafetyReviewDetailsForClientEvent(publicBody, "error")
+		if !ok {
+			return &OpenAIRequestRejectionError{cause: fmt.Errorf("remove upstream safety review details")}
+		}
+		headers := c.Writer.Header()
+		sseStarted := gatewaySSEStarted(c)
+		if !sseStarted {
+			writeOpenAIPassthroughResponseHeaders(headers, resp.Header, s.responseHeaderFilter)
+		}
+		if sseStarted {
+			writeOpenAIClientErrorResponse(c, rejection.StatusCode, openAIRequestRejectionClientFields(publicError, openAIUpstreamClientErrorFallbackType, message))
+		} else {
+			contentType := resp.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			c.Data(rejection.StatusCode, contentType, filtered)
+			MarkResponseCommitted(c)
+		}
+		return &OpenAIRequestRejectionError{cause: fmt.Errorf("openai cyber_policy: %s", message)}
+	}
+	writeOpenAIClientErrorResponse(c, rejection.StatusCode, openAIRequestRejectionClientFields(publicError, openAIUpstreamClientErrorFallbackType, message))
+	return &OpenAIRequestRejectionError{cause: fmt.Errorf("upstream response rejected: %s", message)}
+}
 
 // openAIUpstreamClientErrorFallbackType 是上游没给 error.type 时的兜底值。
 // 与 handleCompatErrorResponse 对 400 的取值保持一致。
@@ -91,26 +210,13 @@ const openAIUpstreamClientErrorFallbackType = "invalid_request_error"
 // 仍然比 "Upstream request failed" 明确：它说明拒绝来自请求本身，而不是链路故障。
 const openAIUpstreamClientErrorFallbackMessage = "Upstream rejected the request"
 
-// isOpenAIDeterministicClientError 判断上游状态码是否表示「请求本身非法」。
-//
-// 只认 400：同一份请求体换任何账号、重试多少次都会得到同样的结果。
-//   - 401/402/403 是网关运营方的凭据/账单问题，继续包成 502，不向客户端暴露上游账号状态。
-//   - 404/405 既可能是模型不存在，也可能是上游 base_url 配错，同属运营方问题，保持现状。
-//   - 429 已有独立分支映射成 429。
-//   - 413 在更上面就按 request-body-too-large 走 failover 了。
+// isOpenAIDeterministicClientError identifies ordinary HTTP 400 request errors.
+// Explicit structured request/policy refusals are classified separately and
+// preserve their upstream status even when it is not 400.
 func isOpenAIDeterministicClientError(statusCode int) bool {
 	return statusCode == http.StatusBadRequest
 }
 
-// writeOpenAIUpstreamClientError 以 OpenAI 错误体形状回写确定性客户端错误。
-//
-// 保留上游的 type/code/param：客户端靠 param 定位是哪个字段非法（上游会给出形如
-// input[8].tools[1].tools[2].parameters 的路径），靠 code 判断是否值得重试。归一成
-// {type:"upstream_error", message:"Upstream request failed"} 会把这些信息全部抹掉。
-//
-// upstreamMsg 由调用方传入，调用方已做过 sanitizeUpstreamErrorMessage 与
-// redactAgentIdentitySensitiveBody；这里不重复清洗，也不回落读取原始 body 的
-// message，避免绕开那两道脱敏。
 // writeOpenAIContextLengthExceededError writes the OpenAI Responses shape for a
 // prompt that does not fit the model's context window, so clients can tell it
 // apart from other rejected requests (for example to compact and resend).
@@ -122,6 +228,9 @@ func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, messa
 	})
 }
 
+// writeOpenAIUpstreamClientError preserves type/code/param for deterministic
+// request errors and explicit policy refusals. upstreamMsg has already passed
+// message and AgentIdentity cleansing; do not read the original message here.
 func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
 	errorPayload := map[string]string{"type": openAIUpstreamClientErrorFallbackType}
 	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {

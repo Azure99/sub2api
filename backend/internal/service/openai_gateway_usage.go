@@ -21,7 +21,10 @@ import (
 
 // OpenAIRecordUsageInput input for recording usage
 type OpenAIRecordUsageInput struct {
-	Result             *OpenAIForwardResult
+	Result *OpenAIForwardResult
+	// ForwardError carries the actual outcome into asynchronous accounting.
+	// An explicit request rejection must not clear authentication counters.
+	ForwardError       error
 	APIKey             *APIKey
 	User               *User
 	Account            *Account
@@ -278,7 +281,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 	}
 	ctx = usagePricingContext(ctx, apiKey, quotaPlatform)
-	if s.rateLimitService != nil && account != nil && account.Platform == PlatformOpenAI {
+	var requestRejectionErr *OpenAIRequestRejectionError
+	requestRejected := errors.As(input.ForwardError, &requestRejectionErr)
+	if !requestRejected && s.rateLimitService != nil && account != nil && account.Platform == PlatformOpenAI {
 		s.rateLimitService.resetOpenAI403CounterForSource(ctx, account.ID, result.ResultSource)
 	}
 	billingAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)

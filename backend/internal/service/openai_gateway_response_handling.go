@@ -45,6 +45,7 @@ type openaiStreamingResult struct {
 type openaiNonStreamingResult struct {
 	*OpenAIUsage
 	usage            *OpenAIUsage
+	upstreamSSE      bool
 	responseID       string
 	imageCount       int
 	imageOutputSizes []string
@@ -59,7 +60,30 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	return s.handleStreamingResponseWithReasoningForSource(ctx, nil, resp, c, account, startTime, originalModel, mappedModel, reasoningEffort)
 }
 
-func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx context.Context, source *OpenAIResultSource, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string) (*openaiStreamingResult, error) {
+func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(
+	ctx context.Context,
+	source *OpenAIResultSource,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	startTime time.Time,
+	originalModel string,
+	mappedModel string,
+	reasoningEffort string,
+) (result *openaiStreamingResult, forwardErr error) {
+	usageObserved := false
+	requestRejectionAdopted := false
+	defer func() {
+		if !requestRejectionAdopted {
+			return
+		}
+		if forwardErr != nil {
+			forwardErr = &OpenAIRequestRejectionError{cause: forwardErr}
+		}
+		if !usageObserved {
+			result = nil
+		}
+	}()
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -276,6 +300,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 	failureDelivered := false
 	suppressCurrentEvent := false
 	var bareErrorPayload []byte
+	var bareRequestRejection *openAIRequestRejection
 	bareErrorAccountSideEffectsPending := false
 	afterOutputFailureRecorded := false
 	pendingSSEEventType := ""
@@ -397,6 +422,20 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
+	writeProjectionFailure := func(err error) {
+		streamEarlyErr = fmt.Errorf("project upstream response error: %w", err)
+		if clientDisconnected {
+			return
+		}
+		flushPending("Client disconnected before response error delivery")
+		if clientDisconnected {
+			return
+		}
+		writeOpenAIClientErrorResponse(c, http.StatusBadGateway, map[string]string{
+			"type": "upstream_error", "message": "Failed to process upstream response error",
+		})
+		failureDelivered = true
+	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
 		if invalidEncryptedContent != nil && sawFailedEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 			return resultWithUsage(), invalidEncryptedContent
@@ -404,6 +443,24 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 		if stageFirstOutput && eventInProgress {
 			// Flush residual staged bytes at EOF; this does not add an SSE boundary.
 			completeGuardedEvent(true)
+		}
+		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareRequestRejection != nil {
+			requestRejectionAdopted = true
+			kind := "http_error"
+			if openAIStreamClientOutputStarted(c, clientOutputStarted) {
+				kind = openAIStreamFailedAfterOutputKind
+			}
+			publicError, message := s.recordOpenAIRequestRejection(
+				ctx, source, resp, c, account, bareErrorPayload, *bareRequestRejection, usage, kind,
+			)
+			publicPayload := s.redactAgentIdentitySensitiveBody(ctx, account, bareErrorPayload)
+			projected, err := projectOpenAIResponsesRequestRejection(publicPayload, "error", publicError, message)
+			if err != nil {
+				writeProjectionFailure(err)
+				return resultWithUsage(), streamEarlyErr
+			}
+			bareErrorPayload = projected
+			failedMessage = message
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
 			s.handleOpenAIStreamTerminalAccountSideEffectsForSource(ctx, source, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
@@ -583,7 +640,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 			if account != nil && account.Platform == PlatformOpenAI {
 				eventType = resolveOpenAIHTTPEventType(dataBytes, pendingSSEEventType)
 			}
+			var requestRejection *openAIRequestRejection
+			if account != nil && account.Platform == PlatformOpenAI && (eventType == "error" || eventType == "response.failed") {
+				if parsed, rejected := parseOpenAIRequestRejection(dataBytes, eventType, resp.StatusCode); rejected {
+					requestRejection = &parsed
+				}
+			}
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
+				if _, present := extractOpenAIUsageFromJSONBytes(dataBytes); present {
+					usageObserved = true
+				}
 				keepaliveEventDirect = true
 				eventInProgress = true
 				writeKeepaliveDirect(line + "\n")
@@ -598,6 +664,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				terminalFailurePending = false
 				suppressCurrentEvent = false
 				bareErrorPayload = nil
+				bareRequestRejection = nil
 				bareErrorAccountSideEffectsPending = false
 				failedMessage = ""
 				invalidEncryptedContent = nil
@@ -618,7 +685,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
 			}
 			forceFlushFailedEvent := false
-			if !capacityFailoverSuppressedLogged && account != nil && account.Platform == PlatformOpenAI &&
+			if requestRejection == nil && !capacityFailoverSuppressedLogged && account != nil && account.Platform == PlatformOpenAI &&
 				(eventType == "error" || eventType == "response.failed") &&
 				openAIStreamClientOutputStarted(c, clientOutputStarted) &&
 				isOpenAIUpstreamCapacityShedEvent(dataBytes) {
@@ -630,39 +697,58 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				if codexFailureTerminal && eventType == "error" {
 					sawBareError = true
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
+					bareRequestRejection = requestRejection
 					invalidEncryptedContent = nil
 					bareErrorAccountSideEffectsPending = false
 					suppressCurrentEvent = true
 				} else if codexFailureTerminal && eventType == "response.failed" {
 					sawResponseFailed = true
+					bareRequestRejection = nil
+					bareErrorAccountSideEffectsPending = false
 					suppressCurrentEvent = false
 				}
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
+				if requestRejection != nil {
+					failedMessage = sanitizeUpstreamErrorMessage(strings.TrimSpace(requestRejection.Error.Get("message").String()))
+				}
 				if failedMessage == "" {
 					failedMessage = "Upstream response failed"
 				}
-				// response.failed 自带上游已消耗的 usage（input token 通常已扣）；必须先解析
-				// 再打 cyber 标记，否则 mark 记到的是解析前的 0，导致流式 cyber 按 0 token 计费
-				// 而漏记真实用量。对齐 WS V2 / Chat 流式路径（均先解析 usage 再 Mark）。
-				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
-				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
+				// Parse reported usage before recording terminal diagnostics, so the
+				// cyber mark retains observed input/output while the result keeps
+				// the complete usage fields for the ordinary accounting owner.
+				if s.parseSSEUsageBytesWithType(dataBytes, eventType, usage) {
+					usageObserved = true
+				}
+				cyberCode, cyberMessage := "", ""
+				if requestRejection != nil && strings.EqualFold(strings.TrimSpace(requestRejection.Error.Get("code").String()), "cyber_policy") {
+					cyberCode, cyberMessage = "cyber_policy", failedMessage
+				} else if hit, code, message := detectOpenAICyberPolicy(dataBytes); hit {
+					cyberCode, cyberMessage = code, message
+				}
+				if cyberCode != "" {
 					cyberHit = true
-					MarkOpsCyberPolicy(c, CyberPolicyMark{
-						ResultSource:   source,
-						Code:           code,
-						Message:        msg,
-						Body:           truncateString(string(dataBytes), 4096),
-						UpstreamStatus: http.StatusOK,
-						UpstreamInTok:  usage.InputTokens,
-						UpstreamOutTok: usage.OutputTokens,
-					})
+					// Classified errors are published by the final record step. A
+					// Codex bare error must first wait for its authoritative terminal.
+					if requestRejection == nil && (!codexFailureTerminal || eventType != "error") {
+						diagnosticBody := s.redactAgentIdentitySensitiveBody(ctx, account, dataBytes)
+						MarkOpsCyberPolicy(c, CyberPolicyMark{
+							ResultSource:   source,
+							Code:           cyberCode,
+							Message:        string(s.redactAgentIdentitySensitiveBody(ctx, account, []byte(cyberMessage))),
+							Body:           truncateString(string(diagnosticBody), 4096),
+							UpstreamStatus: resp.StatusCode,
+							UpstreamInTok:  usage.InputTokens,
+							UpstreamOutTok: usage.OutputTokens,
+						})
+					}
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				if eventType == "response.failed" {
 					// The authoritative failure replaces any pending bare verdict.
 					invalidEncryptedContent = nil
 				}
-				if signal := newOpenAIInvalidEncryptedContentSignal(account, dataBytes, failedMessage); signal != nil {
+				if signal := newOpenAIInvalidEncryptedContentSignal(account, dataBytes, failedMessage); requestRejection == nil && signal != nil {
 					invalidEncryptedContent = signal
 					if !outputStarted && (!codexFailureTerminal || eventType != "error") {
 						sawFailedEvent = true
@@ -670,14 +756,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 						return
 					}
 				}
-				if !outputStarted && !cyberHit && invalidEncryptedContent == nil {
+				if requestRejection == nil && !outputStarted && !cyberHit && invalidEncryptedContent == nil {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						sawFailedEvent = true
 						streamEarlyErr = compactErr
 						return
 					}
 				}
-				if outputStarted && !cyberHit {
+				if requestRejection == nil && outputStarted && !cyberHit {
 					if codexFailureTerminal && eventType == "error" {
 						// OpenAI commonly follows a bare error with response.failed.
 						// Defer account health updates so the pair is applied once.
@@ -694,9 +780,30 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 						}
 					}
 				}
+				if requestRejection != nil && (!codexFailureTerminal || eventType != "error") {
+					requestRejectionAdopted = true
+					kind := "http_error"
+					if outputStarted {
+						kind = openAIStreamFailedAfterOutputKind
+					}
+					publicError, message := s.recordOpenAIRequestRejection(
+						ctx, source, resp, c, account, dataBytes, *requestRejection, usage, kind,
+					)
+					requestRejection = &publicError
+					publicPayload := s.redactAgentIdentitySensitiveBody(ctx, account, dataBytes)
+					projected, err := projectOpenAIResponsesRequestRejection(publicPayload, eventType, publicError, message)
+					if err != nil {
+						writeProjectionFailure(err)
+						return
+					}
+					failedMessage = message
+					dataBytes = projected
+					data = string(projected)
+					line = "data: " + data
+				}
 				if !outputStarted && invalidEncryptedContent == nil {
 					shouldFailover := false
-					if !cyberHit {
+					if requestRejection == nil && !cyberHit {
 						if eventType == "error" {
 							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
 						} else {
@@ -709,11 +816,32 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 						return
 					}
 					if !cyberHit && !sawBareError {
-						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage); matched {
+						status, errType, errMsg, matched := 0, "", "", false
+						if requestRejection != nil {
+							ruleBody, err := marshalOpenAIUpstreamJSON(gin.H{"error": json.RawMessage(requestRejection.Error.Raw)})
+							if err != nil {
+								writeProjectionFailure(err)
+								return
+							}
+							defaultType := requestRejection.ErrorType
+							if defaultType == "" {
+								defaultType = openAIUpstreamClientErrorFallbackType
+							}
+							status, errType, errMsg, matched = applyErrorPassthroughRuleWithMessage(
+								c, account.Platform, requestRejection.StatusCode, ruleBody,
+								requestRejection.StatusCode, defaultType, failedMessage,
+								func([]byte) string { return failedMessage },
+							)
+						} else {
+							status, errType, errMsg, matched = applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage)
+						}
+						if matched {
 							sawFailedEvent = true
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
-							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
+							if requestRejection == nil {
+								s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
+							}
 							writeOpenAIClientErrorResponse(c, status, map[string]string{
 								"type":    errType,
 								"message": errMsg,
@@ -777,14 +905,28 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
 			}
-			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
-				dataBytes,
-				eventType,
-				openAIStreamClientOutputStarted(c, clientOutputStarted),
-			); sanitized {
-				dataBytes = sanitizedData
-				data = string(sanitizedData)
-				line = "data: " + data
+			if eventType == "error" || eventType == "response.failed" {
+				filtered, ok := stripOpenAISafetyReviewDetailsForClientEvent(dataBytes, eventType)
+				if !ok {
+					writeProjectionFailure(fmt.Errorf("remove upstream safety review details"))
+					return
+				}
+				if !bytes.Equal(filtered, dataBytes) {
+					dataBytes = filtered
+					data = string(filtered)
+					line = "data: " + data
+				}
+			}
+			if requestRejection == nil {
+				if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
+					dataBytes,
+					eventType,
+					openAIStreamClientOutputStarted(c, clientOutputStarted),
+				); sanitized {
+					dataBytes = sanitizedData
+					data = string(sanitizedData)
+					line = "data: " + data
+				}
 			}
 			if stampedData, stamped := createdAtStamper.Stamp(dataBytes, eventType); stamped {
 				dataBytes = stampedData
@@ -850,7 +992,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningForSource(ctx
 				firstTokenMs = &ms
 				stopFirstOutputTimer()
 			}
-			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+			if s.parseSSEUsageBytesWithType(dataBytes, eventType, usage) {
+				usageObserved = true
+			}
 			return
 		}
 		if line == "" {
@@ -1408,21 +1552,22 @@ func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsag
 	s.parseSSEUsageBytesWithType(data, "", usage)
 }
 
-func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType string, usage *OpenAIUsage) {
+func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType string, usage *OpenAIUsage) bool {
 	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
-		return
+		return false
 	}
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
 	// usage from compatible upstreams on any event type.
 	if !bytes.Contains(data, []byte(`"usage"`)) && !JSONMayEscapePlainASCII(data) {
-		return
+		return false
 	}
 	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
 	if !ok {
-		return
+		return false
 	}
 	mergeOpenAISSEUsageForEvent(usage, parsedUsage, effectiveOpenAISSEEventType(data, eventType))
+	return true
 }
 
 func mergeOpenAISSEUsageForEvent(usage *OpenAIUsage, parsedUsage OpenAIUsage, eventType string) {
@@ -1937,6 +2082,30 @@ func (s *OpenAIGatewayService) handleNonStreamingResponseForSource(ctx context.C
 	} else {
 		observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
 	}
+	if account != nil && account.Platform == PlatformOpenAI && !bodyHasSSEFraming(body) {
+		eventType := strings.TrimSpace(gjson.GetBytes(body, "type").String())
+		failedResponse := gjson.GetBytes(body, "status").String() == "failed"
+		errorEnvelope := gjson.GetBytes(body, "error").IsObject()
+		if failedResponse || errorEnvelope || eventType == "response.failed" || eventType == "error" {
+			if failedResponse && eventType == "" {
+				eventType = "response.failed"
+			}
+			if rejection, rejected := parseOpenAIRequestRejection(body, eventType, resp.StatusCode); rejected {
+				err := s.writeOpenAIResponsesRequestRejection(ctx, source, resp, c, account, body, eventType, rejection)
+				if usageValue, ok := extractOpenAIUsageFromJSONBytes(body); ok {
+					return &openaiNonStreamingResult{
+						OpenAIUsage:      &usageValue,
+						usage:            &usageValue,
+						responseID:       extractOpenAIResponseIDFromJSONBytes(body),
+						imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
+						imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+						searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
+					}, err
+				}
+				return nil, err
+			}
+		}
+	}
 
 	// bodyLooksLikeSSE is a line-level heuristic: real SSE framing requires
 	// "data:"/"event:" field names at the very start of a physical line. A
@@ -2073,6 +2242,30 @@ func (s *OpenAIGatewayService) handleSSEToJSONForSource(ctx context.Context, sou
 	bodyText := string(body)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
+		if account != nil && account.Platform == PlatformOpenAI {
+			if rejection, rejected := parseOpenAIRequestRejection(terminalPayload, terminalType, resp.StatusCode); rejected {
+				usage := &OpenAIUsage{}
+				usageObserved := false
+				forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+					if s.parseSSEUsageBytesWithType(data, eventType, usage) {
+						usageObserved = true
+					}
+				})
+				forwardErr := s.writeOpenAIResponsesRequestRejection(ctx, source, resp, c, account, terminalPayload, terminalType, rejection)
+				if !usageObserved {
+					return nil, forwardErr
+				}
+				return &openaiNonStreamingResult{
+					OpenAIUsage:      usage,
+					usage:            usage,
+					upstreamSSE:      true,
+					responseID:       extractOpenAIResponseIDFromJSONBytes(terminalPayload),
+					imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
+					imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
+					searchCount:      countGrokNativeSearchCallsFromSSEBody(bodyText),
+				}, forwardErr
+			}
+		}
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {
 			msg = "Upstream compact response failed"
@@ -2159,6 +2352,7 @@ func (s *OpenAIGatewayService) handleSSEToJSONForSource(ctx context.Context, sou
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
 		usage:            usage,
+		upstreamSSE:      true,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
 		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
@@ -2202,18 +2396,19 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
-	errorType := strings.TrimSpace(gjson.GetBytes(source, "error.type").String())
+	errorPayload := normalizeOpenAIStreamHTTPErrorPayload(source)
+	errorType := strings.TrimSpace(gjson.GetBytes(errorPayload, "error.type").String())
 	if errorType == "" {
-		errorType = strings.TrimSpace(gjson.GetBytes(source, "response.error.type").String())
+		errorType = strings.TrimSpace(gjson.GetBytes(errorPayload, "response.error.type").String())
 	}
-	code := strings.TrimSpace(gjson.GetBytes(source, "error.code").String())
+	code := strings.TrimSpace(gjson.GetBytes(errorPayload, "error.code").String())
 	if code == "" {
-		code = strings.TrimSpace(gjson.GetBytes(source, "response.error.code").String())
+		code = strings.TrimSpace(gjson.GetBytes(errorPayload, "response.error.code").String())
 	}
 	if code == "" {
 		code = "upstream_error"
 	}
-	message := extractOpenAISSEErrorMessage(source)
+	message := extractOpenAISSEErrorMessage(errorPayload)
 	if message == "" {
 		message = strings.TrimSpace(fallbackMessage)
 	}
@@ -2224,12 +2419,19 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	if errorType != "" {
 		errorBody["type"] = errorType
 	}
-	param := gjson.GetBytes(source, "error.param")
+	param := gjson.GetBytes(errorPayload, "error.param")
 	if !param.Exists() {
-		param = gjson.GetBytes(source, "response.error.param")
+		param = gjson.GetBytes(errorPayload, "response.error.param")
 	}
 	if param.Type == gjson.String {
 		errorBody["param"] = param.String()
+	}
+	errorObject := gjson.GetBytes(errorPayload, "error")
+	if !errorObject.IsObject() {
+		errorObject = gjson.GetBytes(errorPayload, "response.error")
+	}
+	if explicit := selectOpenAIRequestErrorStatus(errorObject, gjson.ParseBytes(source)); explicit.Field != "" {
+		errorBody[explicit.Field] = json.RawMessage(explicit.Value.Raw)
 	}
 	if createdAt <= 0 {
 		createdAt = time.Now().Unix()
@@ -2268,7 +2470,7 @@ var openAISafetyReviewDetailPaths = []string{"response.error.misalignment", "err
 // stable status, code and message are kept. Other payloads are returned as-is
 // without allocation. The bool is false only when the delete itself failed.
 func stripOpenAISafetyReviewDetailsForClient(payload []byte) ([]byte, bool) {
-	if !bytes.Contains(payload, []byte("misalignment")) {
+	if !bytes.Contains(payload, []byte("misalignment")) && !JSONMayEscapePlainASCII(payload) {
 		return payload, true
 	}
 	return stripOpenAISafetyReviewDetailsForClientEvent(payload, gjson.GetBytes(payload, "type").String())
@@ -2363,9 +2565,18 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 			updated = next
 		}
 	}
-	if !gjson.GetBytes(updated, "response").Exists() {
-		return updated, !bytes.Equal(updated, payload)
+	stripped, err := stripOpenAIResponseFailedShellForClient(updated)
+	if err != nil {
+		return payload, false
 	}
+	return stripped, !bytes.Equal(stripped, payload)
+}
+
+func stripOpenAIResponseFailedShellForClient(payload []byte) ([]byte, error) {
+	if !gjson.GetBytes(payload, "response").Exists() {
+		return payload, nil
+	}
+	updated := payload
 	for _, path := range []string{
 		"response.instructions",
 		"response.output",
@@ -2382,11 +2593,11 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	} {
 		next, err := sjson.DeleteBytes(updated, path)
 		if err != nil {
-			return payload, false
+			return nil, err
 		}
 		updated = next
 	}
-	return updated, !bytes.Equal(updated, payload)
+	return updated, nil
 }
 
 func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string) error {

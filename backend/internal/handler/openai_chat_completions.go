@@ -348,7 +348,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		h.recordCyberPolicyIfMarked(
 			c, apiKey, account, subscription, reqModel,
-			err != nil, result, cyberBlockBodyChat,
+			err, result, cyberBlockBodyChat,
 			clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""),
 			service.HashUsageRequestPayload(body),
 		)
@@ -365,7 +365,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
-		submitChatUsage := func(res *service.OpenAIForwardResult) {
+		submitChatUsage := func(res *service.OpenAIForwardResult, forwardErr error) {
 			if res == nil {
 				return
 			}
@@ -386,6 +386,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
+					ForwardError:       forwardErr,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,
@@ -413,7 +414,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			})
 		}
 		if err != nil {
-			if result != nil && result.ImageCount > 0 {
+			var requestRejectionErr *service.OpenAIRequestRejectionError
+			requestRejected := errors.As(err, &requestRejectionErr)
+			if result != nil && result.ImageCount > 0 && !requestRejected {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
 					zap.Int("image_count", result.ImageCount),
@@ -500,7 +503,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				)
-				submitChatUsage(result)
+				submitChatUsage(result, err)
 				return
 			}
 		}
@@ -510,7 +513,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResultForSource(nil, account, openAIAccountScheduleModel(c, account, reqModel, false, result), service.OpenAIAccountScheduleSucceeded, nil)
 		}
 
-		submitChatUsage(result)
+		submitChatUsage(result, err)
 		reqLog.Debug("openai_chat_completions.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),

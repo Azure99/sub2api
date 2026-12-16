@@ -8,9 +8,24 @@ import (
 )
 
 type openAIRequestRejection struct {
-	Error      gjson.Result
-	ErrorType  string
-	StatusCode int
+	Error          gjson.Result
+	ErrorType      string
+	StatusCode     int
+	ExplicitStatus openAIRequestErrorStatus
+}
+
+// OpenAIRequestRejectionError identifies an adopted explicit rejection on an
+// ordinary OpenAI HTTP text response. Its result owns any reported usage.
+type OpenAIRequestRejectionError struct {
+	cause error
+}
+
+func (err *OpenAIRequestRejectionError) Error() string {
+	return err.cause.Error()
+}
+
+func (err *OpenAIRequestRejectionError) Unwrap() error {
+	return err.cause
 }
 
 type openAIRequestErrorStatus struct {
@@ -83,9 +98,10 @@ func parseOpenAIRequestRejection(payload []byte, eventType string, transportStat
 		}
 	}
 	return openAIRequestRejection{
-		Error:      errorObject,
-		ErrorType:  errorType,
-		StatusCode: status,
+		Error:          errorObject,
+		ErrorType:      errorType,
+		StatusCode:     status,
+		ExplicitStatus: explicitStatus,
 	}, true
 }
 

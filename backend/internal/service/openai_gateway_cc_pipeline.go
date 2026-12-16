@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -311,6 +312,8 @@ type ccStreamScanState struct {
 	// Usage 为 include_usage chunk 中最近一次出现的用量（上游可能重复发送，
 	// 总是保留最新值）；终态事件中的用量由调用方在 finalize 阶段自行覆盖。
 	Usage OpenAIUsage
+	// UsageObserved records an actual root usage object, including an empty one.
+	UsageObserved bool
 	// FirstTokenMs 为首个实际输出 chunk（排除 usage-only chunk）的到达时延。
 	FirstTokenMs *int
 	// SawDone 表示上游发出了 [DONE] 哨兵。
@@ -319,6 +322,10 @@ type ccStreamScanState struct {
 	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
 	// 把上游截断伪装成正常收尾。
 	Err error
+	// RequestRejection and TerminalPayload describe the complete failed frame
+	// that ended this scan, before conversion could synthesize a success.
+	RequestRejection *openAIRequestRejection
+	TerminalPayload  []byte
 }
 
 // scanCCStream 驱动两条 CC 回退路径共享的 SSE 读循环：提取 data 行、在 [DONE]
@@ -338,50 +345,81 @@ func (s *OpenAIGatewayService) scanCCStream(
 ) ccStreamScanState {
 	var st ccStreamScanState
 
+	processPayload := func(payload []byte, eventType string) bool {
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.ObserveOpenAI(payload, "")
+		}
+		if usage := extractCCStreamUsage(string(payload)); usage != nil {
+			st.Usage = *usage
+			st.UsageObserved = true
+		}
+		if account.Platform == PlatformOpenAI {
+			eventType = resolveOpenAIHTTPEventType(payload, eventType)
+			if rejection, rejected := parseOpenAIRequestRejection(payload, eventType, resp.StatusCode); rejected {
+				st.RequestRejection = &rejection
+				st.TerminalPayload = payload
+				return true
+			}
+		}
+		var chunk apicompat.ChatCompletionsChunk
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			logger.L().Warn(logPrefix+": failed to parse chat stream chunk", zap.Error(err), zap.String("request_id", requestID))
+			return false
+		}
+		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(string(payload)) && chatChunkStartsResponsesOutput(&chunk) {
+			milliseconds := int(time.Since(startTime).Milliseconds())
+			st.FirstTokenMs = &milliseconds
+		}
+		emit(&chunk)
+		return false
+	}
+	processFrame := func(frame openAICompatSSEFrame) bool {
+		stopped := false
+		emitOpenAISSEDataPayloads(strings.Split(frame.Data, "\n"), func(payload []byte) {
+			if !stopped {
+				stopped = processPayload(payload, frame.EventType)
+			}
+		})
+		return stopped
+	}
+	var parser openAICompatSSEFrameParser
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	for scanner.Scan() {
-		line := scanner.Text()
-		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
-		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
-		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
-		payload, ok := extractOpenAISSEDataLine(line)
-		if !ok {
-			continue
-		}
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			continue
-		}
-		if payload == "[DONE]" {
+		line := applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, scanner.Text())
+		if isOpenAICompatDoneSentinelLine(line) {
+			if frame, complete := parser.Finish(); complete && processFrame(frame) {
+				return st
+			}
 			st.SawDone = true
 			break
 		}
-		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
-		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
-		// 事件与无类型 body 报告实际处理档位）。
-		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
-			observer.ObserveOpenAI([]byte(payload), "")
+		assemblingErrorFrame := parser.eventType != "" || len(parser.dataLines) > 0
+		if account.Platform == PlatformOpenAI && !assemblingErrorFrame {
+			if eventType, named := extractOpenAISSEEventLine(line); named {
+				assemblingErrorFrame = eventType == "error" || eventType == "response.failed"
+			}
 		}
-
-		if u := extractCCStreamUsage(payload); u != nil {
-			st.Usage = *u
-		}
-
-		var chunk apicompat.ChatCompletionsChunk
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
+		if assemblingErrorFrame {
+			if frame, complete := parser.AddLine(line); complete && processFrame(frame) {
+				return st
+			}
 			continue
 		}
-		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
-			ms := int(time.Since(startTime).Milliseconds())
-			st.FirstTokenMs = &ms
+		payload, dataLine := extractOpenAISSEDataLine(line)
+		if !dataLine || strings.TrimSpace(payload) == "" {
+			continue
 		}
-		emit(&chunk)
+		if account.Platform == PlatformOpenAI {
+			errorEnvelope := gjson.Get(payload, "error").IsObject() || gjson.Get(payload, "response.error").IsObject()
+			if errorEnvelope || isOpenAISSERequestRejectionCandidate([]byte(payload)) || !gjson.Valid(payload) {
+				parser.AddLine(line)
+				continue
+			}
+		}
+		if processPayload([]byte(payload), "") {
+			return st
+		}
 	}
-
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
@@ -390,7 +428,12 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 		}
 		st.Err = err
+		return st
 	}
+	if frame, complete := parser.Finish(); complete && processFrame(frame) {
+		return st
+	}
+
 	return st
 }
 
@@ -401,23 +444,45 @@ func logCCStreamMissingDoneSentinel(logPrefix, requestID string) {
 	)
 }
 
-// readCCUpstreamJSONResponse 读取并解析 CC 非流式 JSON 响应，失败时以调用方
-// 端点格式回写错误；成功时顺带提取 usage。account 与 upstreamModel 用于在解析
-// 成结构体之前对原始响应体做 Ollama Cloud DeepSeek reasoning 归一化（未命中时
-// 字节级透传，语义等同不挂）。
+type ccBufferedResponseReadResult struct {
+	Response         *apicompat.ChatCompletionsResponse
+	Usage            OpenAIUsage
+	UsageObserved    bool
+	RequestRejection *openAIRequestRejection
+	TerminalPayload  []byte
+}
+
+// readCCUpstreamJSONResponse 读取 CC JSON 及 usage，将已解析拒绝交给调用方的
+// 协议 writer；读取和解码失败仍通过 writeError 回写。account 与 upstreamModel
+// 用于在解码前应用既有的 Ollama Cloud DeepSeek reasoning 归一化。
 func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	c *gin.Context,
 	resp *http.Response,
 	account *Account,
 	upstreamModel string,
 	writeError compatErrorWriter,
-) (*apicompat.ChatCompletionsResponse, OpenAIUsage, error) {
+) (ccBufferedResponseReadResult, error) {
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			writeError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
 		}
-		return nil, OpenAIUsage{}, fmt.Errorf("read upstream body: %w", err)
+		return ccBufferedResponseReadResult{}, fmt.Errorf("read upstream body: %w", err)
+	}
+
+	usage, usageObserved := extractOpenAIUsageFromJSONBytes(respBody)
+	if account.Platform == PlatformOpenAI {
+		if rejection, rejected := parseOpenAIRequestRejection(respBody, "", resp.StatusCode); rejected {
+			if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+				observer.ObserveOpenAI(respBody, "")
+			}
+			return ccBufferedResponseReadResult{
+				Usage:            usage,
+				UsageObserved:    usageObserved,
+				RequestRejection: &rejection,
+				TerminalPayload:  respBody,
+			}, nil
+		}
 	}
 
 	// Ollama Cloud DeepSeek 出站：在解析成结构体之前把 message/delta 里的
@@ -428,7 +493,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	var ccResp apicompat.ChatCompletionsResponse
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {
 		writeError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
-		return nil, OpenAIUsage{}, fmt.Errorf("parse chat completions response: %w", err)
+		return ccBufferedResponseReadResult{}, fmt.Errorf("parse chat completions response: %w", err)
 	}
 	// 观察上游 CC JSON 回显的 model / service_tier（计费以回显为准）。
 	// CC JSON 无 type 字段，按 untyped payload 观察（上游约束）。
@@ -436,11 +501,11 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		observer.ObserveOpenAI(respBody, "")
 	}
 
-	usage := OpenAIUsage{}
-	if parsed, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
-		usage = parsed
-	}
-	return &ccResp, usage, nil
+	return ccBufferedResponseReadResult{
+		Response:      &ccResp,
+		Usage:         usage,
+		UsageObserved: usageObserved,
+	}, nil
 }
 
 // writeOpenAIResponsesFallbackError uses the existing Responses error writer
@@ -451,4 +516,66 @@ func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, 
 		"type":    errType,
 		"message": message,
 	})
+}
+
+// writeOpenAICompatRequestRejection keeps the upstream failure facts separate
+// from the status and message selected for the current downstream protocol.
+func (s *OpenAIGatewayService) writeOpenAICompatRequestRejection(
+	c *gin.Context,
+	source *OpenAIResultSource,
+	account *Account,
+	resp *http.Response,
+	payload []byte,
+	rejection openAIRequestRejection,
+	usage *OpenAIUsage,
+	writeError compatErrorWriter,
+) error {
+	publicError, message := s.recordOpenAIRequestRejection(
+		c.Request.Context(), source, resp, c, account, payload, rejection, usage, "http_error",
+	)
+	errorType := publicError.ErrorType
+	if errorType == "" {
+		errorType = openAIUpstreamClientErrorFallbackType
+	}
+	cyber := strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy")
+	if cyber {
+		errorType = "invalid_request_error"
+		if strings.TrimSpace(publicError.Error.Get("message").String()) == "" {
+			message = "Request blocked by upstream cyber-security policy"
+		}
+	}
+	MarkResponseCommitted(c)
+	writeError(c, rejection.StatusCode, errorType, message)
+	if cyber {
+		return &OpenAIRequestRejectionError{cause: fmt.Errorf("openai cyber_policy: %s", message)}
+	}
+	return &OpenAIRequestRejectionError{cause: fmt.Errorf("upstream request rejected: %s", message)}
+}
+
+// Compatibility exits already apply display rules to HTTP errors and to
+// Responses stream failures. Raw and CC conversion HTTP 200 exits do not.
+func (s *OpenAIGatewayService) writeOpenAICompatRequestRejectionWithRule(
+	c *gin.Context,
+	source *OpenAIResultSource,
+	account *Account,
+	resp *http.Response,
+	payload []byte,
+	rejection openAIRequestRejection,
+	usage *OpenAIUsage,
+	writeError compatErrorWriter,
+) error {
+	if strings.EqualFold(strings.TrimSpace(rejection.Error.Get("code").String()), "cyber_policy") {
+		return s.writeOpenAICompatRequestRejection(c, source, account, resp, payload, rejection, usage, writeError)
+	}
+	ruleBody := s.redactAgentIdentitySensitiveBody(c.Request.Context(), account, payload)
+	writeMappedError := func(c *gin.Context, status int, errType, message string) {
+		if mappedStatus, mappedType, mappedMessage, matched := applyErrorPassthroughRuleWithMessage(
+			c, account.Platform, rejection.StatusCode, ruleBody, status, errType, message,
+			func([]byte) string { return message },
+		); matched {
+			status, errType, message = mappedStatus, mappedType, mappedMessage
+		}
+		writeError(c, status, errType, message)
+	}
+	return s.writeOpenAICompatRequestRejection(c, source, account, resp, payload, rejection, usage, writeMappedError)
 }

@@ -578,7 +578,15 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	requestBody []byte,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
-	return s.handleErrorResponseForSource(ctx, nil, resp, c, account, requestBody, requestedModel...)
+	var rejection *openAIRequestRejection
+	if account != nil && account.Platform == PlatformOpenAI {
+		body := s.readUpstreamErrorBody(resp)
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		if parsed, ok := parseOpenAIRequestRejection(body, "", resp.StatusCode); ok {
+			rejection = &parsed
+		}
+	}
+	return s.handleErrorResponseForSource(ctx, nil, resp, c, account, requestBody, rejection, requestedModel...)
 }
 
 func (s *OpenAIGatewayService) handleErrorResponseForSource(
@@ -588,9 +596,13 @@ func (s *OpenAIGatewayService) handleErrorResponseForSource(
 	c *gin.Context,
 	account *Account,
 	requestBody []byte,
+	requestRejection *openAIRequestRejection,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
+	if requestRejection != nil {
+		return nil, s.writeOpenAIResponsesRequestRejection(ctx, source, resp, c, account, body, "", *requestRejection)
+	}
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 
 	// cyber_policy 硬阻断：透传上游原始错误体给客户端（不重包成通用 502），不冷却账号。
@@ -605,6 +617,10 @@ func (s *OpenAIGatewayService) handleErrorResponseForSource(
 			UpstreamStatus: resp.StatusCode,
 		})
 		setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
+		clientBody, ok := stripOpenAISafetyReviewDetailsForClientEvent(body, "error")
+		if !ok {
+			return nil, fmt.Errorf("remove upstream safety review details")
+		}
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		contentType := resp.Header.Get("Content-Type")
 		if contentType == "" {
@@ -612,10 +628,10 @@ func (s *OpenAIGatewayService) handleErrorResponseForSource(
 		}
 		if gatewaySSEStarted(c) {
 			MarkOpsStreamError(c, code, cyberMsg, resp.StatusCode)
-			_, _ = c.Writer.WriteString(buildOpenAIResponseFailedSSE("", "", 0, body, cyberMsg))
+			_, _ = c.Writer.WriteString(buildOpenAIResponseFailedSSE("", "", 0, clientBody, cyberMsg))
 			c.Writer.Flush()
 		} else {
-			c.Data(resp.StatusCode, contentType, body)
+			c.Data(resp.StatusCode, contentType, clientBody)
 		}
 		MarkResponseCommitted(c)
 		if cyberMsg == "" {

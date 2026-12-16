@@ -99,6 +99,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 }
 
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorForSource(ctx context.Context, source *OpenAIResultSource, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) bool {
+	if account != nil && account.Platform == PlatformOpenAI {
+		if _, rejected := parseOpenAIRequestRejection(responseBody, "", statusCode); rejected {
+			return false
+		}
+	}
 	source = openAIResultSourceForError(source, statusCode, responseBody)
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
