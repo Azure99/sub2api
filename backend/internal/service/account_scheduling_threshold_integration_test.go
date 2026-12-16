@@ -12,7 +12,7 @@ import (
 )
 
 type thresholdSelectionAccountRepoStub struct {
-	rateLimitAccountRepoStub
+	schedulingThresholdAccountRepoStub
 	accounts []Account
 }
 

@@ -199,11 +199,28 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 		return false
 	}
 
+	if account.Platform == PlatformOpenAI {
+		// This is a local quota observation, without a sent bearer credential.
+		source := openAIResultSourceForAttempt(account, account)
+		write, err := mustOpenAIResultRepository(s.accountRepo).SetOpenAIResultPenaltyCooldown(ctx, source, *decision.Until, reason)
+		if err != nil {
+			slog.Warn("account_scheduling_threshold_set_temp_unsched_failed", "account_id", account.ID, "error", err)
+			return true
+		}
+		if !write.Matched {
+			return true
+		}
+	}
+
 	account.TempUnschedulableUntil = cloneTimePtr(decision.Until)
 	account.TempUnschedulableReason = reason
 	s.notifyAccountSchedulingBlocked(account, *decision.Until, AccountSchedulingThresholdReasonSource)
 
-	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *decision.Until, reason); err != nil {
+	var persistErr error
+	if account.Platform != PlatformOpenAI {
+		persistErr = s.accountRepo.SetTempUnschedulable(ctx, account.ID, *decision.Until, reason)
+	}
+	if persistErr != nil {
 		slog.Warn("account_scheduling_threshold_set_temp_unsched_failed",
 			"account_id", account.ID,
 			"platform", decision.Platform,
@@ -212,7 +229,7 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 			"threshold_percent", decision.ThresholdPercent,
 			"used_percent", decision.UsedPercent,
 			"until", decision.Until.UTC(),
-			"error", err)
+			"error", persistErr)
 	} else if s.tempUnschedCache != nil {
 		if state := tempUnschedStateFromStoredReason(reason, decision.Until.Unix()); state != nil {
 			if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {

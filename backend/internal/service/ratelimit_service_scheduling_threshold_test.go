@@ -12,6 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type schedulingThresholdAccountRepoStub struct {
+	rateLimitAccountRepoStub
+	OpenAIResultRepository
+	observationSource *OpenAIResultSource
+}
+
+func (repository *schedulingThresholdAccountRepoStub) SetOpenAIResultPenaltyCooldown(ctx context.Context, source *OpenAIResultSource, until time.Time, reason string) (OpenAIResultWrite, error) {
+	repository.observationSource = source
+	err := repository.SetTempUnschedulable(ctx, source.Selected.ID, until, reason)
+	return OpenAIResultWrite{Matched: err == nil}, err
+}
+
 func TestRateLimitService_ApplyAccountSchedulingThreshold_SetsTempUnschedulable(t *testing.T) {
 	accountSchedulingThresholdsSF.Forget(SettingKeyAccountSchedulingThresholds)
 	accountSchedulingThresholdsCache.Store(&cachedAccountSchedulingThresholds{})
@@ -19,7 +31,7 @@ func TestRateLimitService_ApplyAccountSchedulingThreshold_SetsTempUnschedulable(
 	settingsRepo := newMockSettingRepo()
 	settingsRepo.data[SettingKeyAccountSchedulingThresholds] = `{"openai":80}`
 
-	accountRepo := &rateLimitAccountRepoStub{}
+	accountRepo := &schedulingThresholdAccountRepoStub{}
 	rl := NewRateLimitService(accountRepo, nil, &config.Config{}, nil, nil)
 	rl.SetSettingService(NewSettingService(settingsRepo, &config.Config{}))
 
@@ -39,6 +51,9 @@ func TestRateLimitService_ApplyAccountSchedulingThreshold_SetsTempUnschedulable(
 
 	require.True(t, blocked)
 	require.Equal(t, 1, accountRepo.tempCalls)
+	require.NotNil(t, accountRepo.observationSource)
+	require.Equal(t, OpenAIResultProtectDeviceTarget, accountRepo.observationSource.Protection)
+	require.Empty(t, accountRepo.observationSource.SentBearer)
 	require.NotNil(t, account.TempUnschedulableUntil)
 	require.WithinDuration(t, until, *account.TempUnschedulableUntil, time.Second)
 	require.True(t, IsAccountSchedulingThresholdReason(accountRepo.lastTempReason))
@@ -59,7 +74,7 @@ func TestRateLimitService_ApplyAccountSchedulingThreshold_UsesAccountOverrideInR
 	settingsRepo := newMockSettingRepo()
 	settingsRepo.data[SettingKeyAccountSchedulingThresholds] = `{"openai":90}`
 
-	accountRepo := &rateLimitAccountRepoStub{}
+	accountRepo := &schedulingThresholdAccountRepoStub{}
 	rl := NewRateLimitService(accountRepo, nil, &config.Config{}, nil, nil)
 	rl.SetSettingService(NewSettingService(settingsRepo, &config.Config{}))
 
