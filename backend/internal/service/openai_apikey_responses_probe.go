@@ -223,6 +223,10 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	source := openAIResultSourceForAttempt(account, account)
+	if source != nil {
+		source.SentBearer = strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+	}
 
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
@@ -257,10 +261,15 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 
 	supported := decideResponsesProbeSupport(resp.StatusCode, bodyBytes)
 
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
+	matched, err := updateOpenAIAuxResultExtra(ctx, s.accountRepo, source, accountID, map[string]any{
 		openai_compat.ExtraKeyResponsesSupported: supported,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.LegacyPrintf("service.openai_probe", "probe_persist_failed: account_id=%d supported=%v err=%v", accountID, supported, err)
+		return
+	}
+	if !matched {
+		logger.LegacyPrintf("service.openai_probe", "probe_result_source_changed: account_id=%d", accountID)
 		return
 	}
 

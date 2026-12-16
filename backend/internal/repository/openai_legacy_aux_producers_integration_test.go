@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/imroc/req/v3"
@@ -320,5 +321,70 @@ func TestOpenAILegacyManifest401UsesSentSource(t *testing.T) {
 				require.Contains(t, stored.ErrorMessage, "Token revoked")
 			}
 		})
+	}
+}
+
+func TestOpenAILegacyResponsesCapabilityProbeUsesSentSource(t *testing.T) {
+	for _, verdict := range []struct {
+		name       string
+		statusCode int
+		body       string
+		wantMarker any
+	}{
+		{
+			name:       "completed function call",
+			statusCode: http.StatusOK,
+			body:       `{"status":"completed","output":[{"type":"function_call","name":"probe_ping"}]}`,
+			wantMarker: true,
+		},
+		{
+			name:       "missing endpoint",
+			statusCode: http.StatusNotFound,
+			body:       `{"error":{"message":"Not Found"}}`,
+			wantMarker: false,
+		},
+		{
+			name:       "probe output budget exhausted",
+			statusCode: http.StatusOK,
+			body:       `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}`,
+		},
+	} {
+		for _, targetMode := range []string{"off", "device"} {
+			t.Run(verdict.name+"/"+targetMode, func(t *testing.T) {
+				ctx := context.Background()
+				repository := newAccountRepositoryWithSQL(testEntClient(t), integrationDB, nil)
+				account := createPartialCredentialAccount(t, repository, "off")
+				account.Type = service.AccountTypeAPIKey
+				account.Credentials = map[string]any{"api_key": "legacy-capability-key"}
+				require.NoError(t, repository.Update(ctx, account))
+				calls := 0
+				upstream := &accountHTTPTestUpstream{roundTrip: func(request *http.Request) (*http.Response, error) {
+					calls++
+					if request.Method != http.MethodPost || request.Header.Get("Authorization") != "Bearer legacy-capability-key" {
+						return nil, fmt.Errorf("unexpected Responses capability attempt: %s %s", request.Method, request.URL.Path)
+					}
+					if err := putLegacyAuxTargetMode(repository, account, targetMode); err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: verdict.statusCode,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(verdict.body)),
+						Request:    request,
+					}, nil
+				}}
+				tests := service.NewAccountTestService(repository, nil, nil, nil, nil, upstream, &config.Config{}, nil)
+				tests.ProbeOpenAIAPIKeyResponsesSupport(ctx, account.ID)
+				require.Equal(t, 1, calls)
+				stored, err := repository.GetByID(ctx, account.ID)
+				require.NoError(t, err)
+				require.Equal(t, targetMode, stored.Extra["codex_fingerprint_mode"])
+				if targetMode == "device" || verdict.wantMarker == nil {
+					require.NotContains(t, stored.Extra, openai_compat.ExtraKeyResponsesSupported)
+				} else {
+					require.Equal(t, verdict.wantMarker, stored.Extra[openai_compat.ExtraKeyResponsesSupported])
+				}
+			})
+		}
 	}
 }
