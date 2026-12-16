@@ -213,8 +213,14 @@ func projectAccountModelAliases(body []byte, account *Account, group *Group, cod
 			if isCodexDedicatedMediaModel(id) {
 				continue
 			}
-			if strings.HasPrefix(id, codexAutoModelPrefix) && len(FilterCodexModelIDsForGroup([]string{id}, group)) == 0 {
-				continue
+			if strings.HasPrefix(id, codexAutoModelPrefix) {
+				keepHiddenAutoMode := false
+				if group != nil && group.CodexModelsManifestConfig.KeepHiddenAutoModes {
+					keepHiddenAutoMode = codexModelHidden(raw)
+				}
+				if !keepHiddenAutoMode && len(FilterCodexModelIDsForGroup([]string{id}, group)) == 0 {
+					continue
+				}
 			}
 		}
 		if _, ok := byID[id]; !ok {

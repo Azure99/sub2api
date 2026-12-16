@@ -80,6 +80,154 @@ func TestMergeGroupConfiguredCodexModelsKeepHiddenAutoModesHonorsExplicitSelecti
 	require.Equal(t, "list", models[0]["visibility"])
 }
 
+func TestApplyPinnedCodexModelsMappingKeepsHiddenAutoModesAndETag(t *testing.T) {
+	t.Parallel()
+
+	account := newCodexModelsTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{
+		"gpt-5.6":           "gpt-5.6",
+		"codex-auto-review": "codex-auto-review",
+	}
+	group := keepHiddenAutoModesGroup(81, true)
+	group.CodexModelsManifestConfig.Enabled = true
+	svc := &OpenAIGatewayService{accountRepo: codexModelsVisibilityAccountRepo{
+		byGroup: map[int64][]Account{group.ID: {*account}},
+	}}
+	const upstreamBody = `{
+  "unknown_top": {
+    "keep": true
+  },
+  "models": [
+    {
+      "slug": "gpt-5.6",
+      "visibility": "list"
+    },
+    {
+      "slug": "codex-auto-review",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "model_messages": {
+        "auto_review": {
+          "enabled": true
+        }
+      },
+      "unknown_model": [
+        "preserved"
+      ]
+    }
+  ]
+}`
+	const upstreamETag = `W/"upstream-catalog"`
+	manifest := &OpenAIModelsResponse{Body: []byte(upstreamBody), ETag: upstreamETag}
+
+	require.NoError(t, ApplyPinnedCodexModelsMapping(manifest, account, group))
+	require.NoError(t, svc.MergeGroupConfiguredCodexModels(context.Background(), group, manifest, ""))
+	require.Equal(t, upstreamBody, string(manifest.Body))
+	require.Equal(t, upstreamETag, manifest.ETag)
+
+	conditional := &OpenAIModelsResponse{Body: []byte(upstreamBody), ETag: upstreamETag}
+	require.NoError(t, ApplyPinnedCodexModelsMapping(conditional, account, group))
+	require.NoError(t, svc.MergeGroupConfiguredCodexModels(context.Background(), group, conditional, upstreamETag))
+	require.True(t, conditional.NotModified)
+	require.Empty(t, conditional.Body)
+	require.Equal(t, upstreamETag, conditional.ETag)
+}
+
+func TestApplyPinnedCodexModelsMappingHiddenAutoModesHonorsEligibility(t *testing.T) {
+	t.Parallel()
+
+	const hiddenBody = `{"models":[{"slug":"gpt-5.6","visibility":"list"},{"slug":"codex-auto-review","visibility":"hide"}]}`
+	const visibleBody = `{"models":[{"slug":"gpt-5.6","visibility":"list"},{"slug":"codex-auto-review","visibility":"list"}]}`
+	const missingBody = `{"models":[{"slug":"gpt-5.6","visibility":"list"}]}`
+	for _, testCase := range []struct {
+		name               string
+		keepHidden         bool
+		body               string
+		allowlist          GroupModelAllowlist
+		unsupportedMapping bool
+		wantSlugs          []string
+		wantAutoVisibility string
+	}{
+		{
+			name:      "switch disabled",
+			body:      hiddenBody,
+			wantSlugs: []string{"gpt-5.6"},
+		},
+		{
+			name:       "visible auto mode",
+			keepHidden: true,
+			body:       visibleBody,
+			wantSlugs:  []string{"gpt-5.6"},
+		},
+		{
+			name:       "group excludes auto mode",
+			keepHidden: true,
+			body:       hiddenBody,
+			allowlist:  GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5.6"}},
+			wantSlugs:  []string{"gpt-5.6"},
+		},
+		{
+			name:               "explicit selection with switch enabled",
+			keepHidden:         true,
+			body:               hiddenBody,
+			allowlist:          GroupModelAllowlist{Enabled: true, Models: []string{"codex-auto-review", "gpt-5.6"}},
+			wantSlugs:          []string{"codex-auto-review", "gpt-5.6"},
+			wantAutoVisibility: "list",
+		},
+		{
+			name:               "explicit selection with switch disabled",
+			body:               hiddenBody,
+			allowlist:          GroupModelAllowlist{Enabled: true, Models: []string{"codex-auto-review", "gpt-5.6"}},
+			wantSlugs:          []string{"codex-auto-review", "gpt-5.6"},
+			wantAutoVisibility: "list",
+		},
+		{
+			name:               "account mapping excludes auto mode",
+			keepHidden:         true,
+			body:               hiddenBody,
+			unsupportedMapping: true,
+			wantSlugs:          []string{"gpt-5.6"},
+		},
+		{
+			name:       "upstream auto mode absent",
+			keepHidden: true,
+			body:       missingBody,
+			wantSlugs:  []string{"gpt-5.6"},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			account := newCodexModelsTestAccount()
+			mapping := map[string]any{"gpt-5.6": "gpt-5.6"}
+			if !testCase.unsupportedMapping {
+				mapping["codex-auto-review"] = "codex-auto-review"
+			}
+			account.Credentials["model_mapping"] = mapping
+			group := keepHiddenAutoModesGroup(81, testCase.keepHidden)
+			group.CodexModelsManifestConfig.Enabled = true
+			group.ModelAllowlist = testCase.allowlist
+			svc := &OpenAIGatewayService{accountRepo: codexModelsVisibilityAccountRepo{
+				byGroup: map[int64][]Account{group.ID: {*account}},
+			}}
+			upstreamBody := []byte(testCase.body)
+			manifest := &OpenAIModelsResponse{Body: upstreamBody, ETag: `W/"upstream-catalog"`}
+
+			require.NoError(t, ApplyPinnedCodexModelsMapping(manifest, account, group))
+			require.NoError(t, svc.MergeGroupConfiguredCodexModels(context.Background(), group, manifest, ""))
+			require.Equal(t, testCase.wantSlugs, codexManifestModelSlugs(t, manifest.Body))
+			if testCase.wantAutoVisibility != "" {
+				models := decodeCodexManifestModels(t, manifest.Body)
+				require.Equal(t, testCase.wantAutoVisibility, models[0]["visibility"])
+			}
+			if string(manifest.Body) == testCase.body {
+				require.Equal(t, `W/"upstream-catalog"`, manifest.ETag)
+			} else {
+				require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
+			}
+			require.Equal(t, testCase.body, string(upstreamBody), "shared upstream body must remain unchanged")
+		})
+	}
+}
+
 func TestNormalizeCodexModelsManifestConfigKeepsHiddenAutoModesSwitch(t *testing.T) {
 	t.Parallel()
 
