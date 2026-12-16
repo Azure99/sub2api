@@ -777,8 +777,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	guardianReviewer := wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && preserveNativeInput &&
+		c.GetBool(codexGuardianReviewerEvidenceKey) &&
+		upstreamModel == codexGuardianReviewerModel &&
+		!s.isAgentIdentityAccount(ctx, account)
 	rawTier := requestView.ServiceTier
-	if forcedTier := openAIGroupForcedServiceTier(ctx, account, upstreamModel); forcedTier != "" {
+	if guardianReviewer {
+		rawTier = ""
+		markPatchDelete("service_tier")
+	} else if forcedTier := openAIGroupForcedServiceTier(ctx, account, upstreamModel); forcedTier != "" {
 		rawTier = forcedTier
 		if requestView.ServiceTier != forcedTier {
 			markPatchSet("service_tier", forcedTier)
@@ -808,7 +815,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 			}
 		}
-	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
+	} else if !guardianReviewer && s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
 		markPatchSet("service_tier", OpenAIFastTierPriority)
 	}
 
@@ -1240,6 +1247,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		if guardianReviewer {
+			upstreamReq.Header.Set("x-codex-guardian", "reviewer")
+			deleteOpenAIHeaderEqualFold(upstreamReq.Header, openAICodexRoutingHintHeader)
+		}
+		logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", upstreamReq.Header, body, "not_applicable")
 
 		// Get proxy URL
 		proxyURL := ""
@@ -1816,7 +1828,6 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 保证不被覆盖丢失）。
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
-	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err

@@ -31,6 +31,7 @@ import (
 
 // compositePoolUpstreamCall 记录一次假上游调用。
 type compositePoolUpstreamCall struct {
+	Headers       http.Header
 	Path          string
 	Body          []byte
 	Authorization string
@@ -63,6 +64,7 @@ func (u *compositePoolFakeUpstream) Do(req *http.Request, _ string, accountID in
 	}
 	u.mu.Lock()
 	call := compositePoolUpstreamCall{
+		Headers:       req.Header.Clone(),
 		Path:          req.URL.Path,
 		Body:          body,
 		Authorization: req.Header.Get("Authorization"),

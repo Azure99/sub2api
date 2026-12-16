@@ -468,6 +468,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// Grok may reject encrypted reasoning replayed under a different OAuth
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
 	// treating the 400 as a hard failure / failover trigger.
+	if account.Platform != PlatformGrok {
+		logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", upstreamReq.Header, responsesBody, "not_applicable")
+	}
 	var resp *http.Response
 	var headerObservedAt time.Time
 	for attempt := 0; ; attempt++ {

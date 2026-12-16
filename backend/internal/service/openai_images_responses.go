@@ -1942,6 +1942,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	} else {
 		upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
 	}
+	logOpenAIRoutingDiagnosticsFromBody(upstreamCtx, account, "http", upstreamReq.Header, responsesBody, "not_applicable")
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {

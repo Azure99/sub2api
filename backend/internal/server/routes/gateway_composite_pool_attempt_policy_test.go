@@ -29,6 +29,7 @@ import (
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -42,6 +43,7 @@ const (
 // ── fakes ────────────────────────────────────────────────────────────────────
 
 type attemptPolicyCapturedRequest struct {
+	headers   http.Header
 	accountID int64
 	host      string
 	path      string
@@ -55,17 +57,39 @@ type attemptPolicyUpstream struct {
 	mu       sync.Mutex
 	captured []attemptPolicyCapturedRequest
 	failHost map[string]bool
+	response *http.Response
 }
 
-func (u *attemptPolicyUpstream) capture(req *http.Request, accountID int64) []byte {
+func (u *attemptPolicyUpstream) capture(req *http.Request, accountID int64) ([]byte, error) {
 	var body []byte
 	if req.Body != nil {
-		body, _ = io.ReadAll(req.Body)
+		var err error
+		body, err = io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		if req.Header.Get("Content-Encoding") == "zstd" {
+			decoder, err := zstd.NewReader(nil)
+			if err != nil {
+				return nil, err
+			}
+			defer decoder.Close()
+			body, err = decoder.DecodeAll(body, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	u.mu.Lock()
-	u.captured = append(u.captured, attemptPolicyCapturedRequest{accountID: accountID, host: req.URL.Hostname(), path: req.URL.Path, body: body})
+	u.captured = append(u.captured, attemptPolicyCapturedRequest{
+		headers:   req.Header.Clone(),
+		accountID: accountID,
+		host:      req.URL.Hostname(),
+		path:      req.URL.Path,
+		body:      body,
+	})
 	u.mu.Unlock()
-	return body
+	return body, nil
 }
 
 func (u *attemptPolicyUpstream) snapshot() []attemptPolicyCapturedRequest {
@@ -84,6 +108,9 @@ func (u *attemptPolicyUpstream) hosts() []string {
 }
 
 func (u *attemptPolicyUpstream) respondFor(req *http.Request, body []byte) *http.Response {
+	if u.response != nil {
+		return u.response
+	}
 	if u.failHost[req.URL.Hostname()] {
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
@@ -106,12 +133,18 @@ func (u *attemptPolicyUpstream) respondFor(req *http.Request, body []byte) *http
 }
 
 func (u *attemptPolicyUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
-	body := u.capture(req, accountID)
+	body, err := u.capture(req, accountID)
+	if err != nil {
+		return nil, err
+	}
 	return u.respondFor(req, body), nil
 }
 
 func (u *attemptPolicyUpstream) DoWithTLS(req *http.Request, _ string, accountID int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
-	body := u.capture(req, accountID)
+	body, err := u.capture(req, accountID)
+	if err != nil {
+		return nil, err
+	}
 	return u.respondFor(req, body), nil
 }
 
@@ -352,14 +385,15 @@ func newAttemptPolicyAccount(id int64, platform string, priority int, modelMappi
 }
 
 type attemptPolicyRouterInput struct {
-	accounts    []service.Account
-	quotaCache  *attemptPolicyQuotaCache
-	rpmCache    *attemptPolicyRPMCache
-	upstream    *attemptPolicyUpstream
-	channel     *service.Channel
-	userRepo    *attemptPolicyUserRepo
-	stickyCache *attemptPolicyStickyCache
-	groupMutate func(group *service.Group)
+	compositeResolver *service.CompositeRouteResolver
+	accounts          []service.Account
+	quotaCache        *attemptPolicyQuotaCache
+	rpmCache          *attemptPolicyRPMCache
+	upstream          *attemptPolicyUpstream
+	channel           *service.Channel
+	userRepo          *attemptPolicyUserRepo
+	stickyCache       *attemptPolicyStickyCache
+	groupMutate       func(group *service.Group)
 }
 
 func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInput) *gin.Engine {
@@ -413,7 +447,10 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 	concurrencyService := service.NewConcurrencyService(&compositeDispatchConcurrencyCache{})
 	deferred := &service.DeferredService{}
 
-	compositeResolver := service.NewCompositeRouteResolver(nil)
+	compositeResolver := in.compositeResolver
+	if compositeResolver == nil {
+		compositeResolver = service.NewCompositeRouteResolver(nil)
+	}
 
 	genericGateway := service.NewGatewayService(
 		repo, groupRepo, nil, nil, nil, nil, nil, nil, cfg, nil,
@@ -429,7 +466,7 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 
 	handlers := &handler.Handlers{
 		Gateway: handler.NewGatewayHandler(
-			genericGateway, nil, nil, nil, nil,
+			genericGateway, openAIGateway, nil, nil, nil,
 			concurrencyService, billingCache, nil, nil, nil, nil, nil, nil,
 			cfg, nil,
 		),

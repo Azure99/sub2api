@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -59,6 +60,7 @@ func RejectConflictingRequestFields() gin.HandlerFunc {
 
 		field, conflict := requestmodel.ConflictingField(c.GetHeader("Content-Type"), body)
 		if !conflict {
+			service.CaptureOpenAICodexGuardianReviewerEvidence(c, body)
 			c.Next()
 			return
 		}

@@ -12,6 +12,8 @@ Astra 的原生 Persistent 模式在请求中发送 `reasoning.effort = "disable
 
 管理员应在系统设置中显式保存出站 Codex 版本 `0.177.4`（`openai_codex_client_version`）、关闭自动同步（`openai_codex_version_auto_sync_enabled = false`）、最低版本 `0.177.4`（`min_codex_version`），最高版本留空（`max_codex_version`）。清空旧的自定义 Codex User-Agent 后缀（`openai_codex_user_agent`），使用规范出站身份；手动版本优先于历史自动同步值。已有数据库中的显式设置需要实际更新，更换镜像不会自动改写旧设置。保存后重新打开设置页核对这些值，并检查目录版本和出站 User-Agent 的版本均为 `0.177.4`。原生 device 的普通 Responses（含同端点的原生压缩）使用统一出站身份的 `Version: 0.177.4`，不采用下游自报版本；其他端点沿各自的请求头规则。
 
+普通 HTTP device 请求只有在客户端的 reviewer 角色元数据、会话引用和最终 `codex-auto-review` 模型一致时，才采用 Guardian reviewer 请求规则：发送 reviewer 标记、不发送 routing hint，并移除 `service_tier`，包括管理员强制的档位。用量仍按最终请求及实际响应计价，其他模型和管理限制保持。缺失或冲突的信息不会自动补全；原生父响应和 credits 字段只保留客户端实际提供的值。
+
 本节仅覆盖单向升级。升级前备份数据库和配置，并核对所用版本的升级说明、镜像摘要及归档 SHA256。沿用原数据库、账号行、API Key、JWT 配置和设备 seed，由应用执行官方数据库迁移，不手工改持久格式。
 
 供本推荐路径使用的 OpenAI OAuth 账号启用「仅官方客户端」（`codex_cli_only`）。需要使用真实 app-server 时，可通过现有全局 `codex_cli_only_allow_app_server_clients` 或该账号的 `codex_cli_only_allow_app_server` 开关放行；任一开关允许即可。关闭「仅官方客户端」只跳过客户端家族检查，独立最低版本检查仍按其适用范围执行。

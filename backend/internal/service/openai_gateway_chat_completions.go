@@ -442,6 +442,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		upstreamReq.Header.Set("User-Agent", CodexCanonicalUserAgent())
 		restoreCodexResponsesClientSessionHeaders(c, account, upstreamReq.Header)
 	}
+	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", upstreamReq.Header, responsesBody, "not_applicable")
 
 	// 7. Send request
 	proxyURL := ""
