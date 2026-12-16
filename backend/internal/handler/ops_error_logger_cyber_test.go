@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,13 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// cyber mark 存在时，中间件必须跳过自身落库（由 recordCyberPolicyIfMarked 统一落 403）。
+// 专用 recorder 接手 cyber mark 后，中间件才跳过自身落库。
 func TestOpsErrorLoggerMiddlewareSkipsCyber(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	require.False(t, shouldSkipOpsErrorLogForCyber(c))
 	service.MarkOpsCyberPolicy(c, service.CyberPolicyMark{Code: "cyber_policy", Message: "blocked", UpstreamStatus: http.StatusOK})
 
 	require.NotNil(t, service.GetOpsCyberPolicy(c), "前置：mark 已设置")
-	require.True(t, shouldSkipOpsErrorLogForCyber(c), "cyber mark 命中应跳过中间件落库")
+	require.False(t, shouldSkipOpsErrorLogForCyber(c), "mark 本身不代表专用 recorder 已接手")
+
+	handler := &OpenAIGatewayHandler{}
+	handler.recordCyberPolicyIfMarked(c, nil, nil, nil, "gpt-5", errors.New("upstream forwarding failed"), nil, nil, service.ChannelUsageFields{}, "")
+	require.True(t, shouldSkipOpsErrorLogForCyber(c), "专用 recorder 已接手，应跳过通用落库")
 }

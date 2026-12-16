@@ -43,6 +43,9 @@ func classifyOpenAIAPIKeyHealthFailure(err error) (int, []byte, bool) {
 
 	var imageErr *OpenAIImagesUpstreamError
 	if errors.As(err, &imageErr) {
+		if isOpenAIRequestRejectionCode(imageErr.Code) {
+			return imageErr.StatusCode, nil, false
+		}
 		if imageErr.StatusCode == http.StatusTooManyRequests || imageErr.StatusCode >= http.StatusInternalServerError {
 			return imageErr.StatusCode, []byte(strings.TrimSpace(imageErr.Message)), true
 		}

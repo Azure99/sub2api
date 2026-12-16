@@ -131,8 +131,10 @@ func TestClearCyberPolicyAttemptStatePreservesRecordedGuardDuringFailover(t *tes
 	clearCyberPolicyAttemptState(c, false)
 	require.Nil(t, service.GetOpsCyberPolicy(c))
 	require.True(t, c.GetBool(cyberPolicyRecordedKey), "the same logical turn must not record again after failover")
+	require.False(t, shouldSkipOpsErrorLogForCyber(c), "a retained guard without a current mark must not hide ordinary errors")
 
 	service.MarkOpsCyberPolicy(c, service.CyberPolicyMark{Message: "account-b", UpstreamStatus: http.StatusOK})
+	require.True(t, shouldSkipOpsErrorLogForCyber(c), "a new mark in the same logical turn remains owned by the dedicated recorder")
 	h.recordCyberPolicyIfMarked(c, nil, nil, nil, "gpt-5", errors.New("upstream forwarding failed"), nil, nil, service.ChannelUsageFields{}, "")
 	require.Equal(t, "account-b", service.GetOpsCyberPolicy(c).Message)
 	require.True(t, c.GetBool(cyberPolicyRecordedKey))
@@ -140,6 +142,7 @@ func TestClearCyberPolicyAttemptStatePreservesRecordedGuardDuringFailover(t *tes
 	clearCyberPolicyAttemptState(c, true)
 	require.Nil(t, service.GetOpsCyberPolicy(c))
 	require.False(t, c.GetBool(cyberPolicyRecordedKey), "a completed logical turn must reset the guard")
+	require.False(t, shouldSkipOpsErrorLogForCyber(c))
 }
 
 // TestBuildCyberSessionBlockedOpsEntry verifies the locally-rejected request is

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -184,6 +185,9 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 	if !gjson.ValidBytes(body) {
 		return nil, fmt.Errorf("invalid Images API JSON response")
 	}
+	if rejection, rejected := parseOpenAIRequestRejection(body, "", http.StatusOK); rejected {
+		return nil, openAIImagesUpstreamErrorFromRequestRejection(rejection, "")
+	}
 	if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(body); upstreamErr != nil {
 		return nil, upstreamErr
 	}
@@ -257,7 +261,7 @@ func codexDirectImagesUsage(body []byte) (OpenAIUsage, bool) {
 	return usage, true
 }
 
-func (s *OpenAIGatewayService) handleCodexDirectImagesNonStreamingResponse(resp *http.Response, c *gin.Context, parsed *OpenAIImagesRequest) (OpenAIUsage, int, []string, error) {
+func (s *OpenAIGatewayService) handleCodexDirectImagesNonStreamingResponse(resp *http.Response, c *gin.Context, source *OpenAIResultSource, parsed *OpenAIImagesRequest) (OpenAIUsage, int, []string, error) {
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		if shouldClassifyOpenAIUpstreamStreamReadError(err) {
@@ -265,11 +269,16 @@ func (s *OpenAIGatewayService) handleCodexDirectImagesNonStreamingResponse(resp 
 		}
 		return OpenAIUsage{}, 0, nil, err
 	}
+	usage, _ := codexDirectImagesUsage(body)
 	results, err := parseCodexDirectImagesResponse(body)
 	if err != nil {
-		return OpenAIUsage{}, 0, nil, err
+		var upstreamErr *OpenAIImagesUpstreamError
+		if errors.As(err, &upstreamErr) {
+			setOpsUpstreamError(c, resp.StatusCode, upstreamErr.clientMessage(), "")
+			markOpenAIImagesCyberPolicyEventForSource(c, source, upstreamErr, body, resp.StatusCode, &usage)
+		}
+		return usage, 0, nil, err
 	}
-	usage, _ := codexDirectImagesUsage(body)
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 		observer.Observe(gjson.GetBytes(body, "model").String(), true)
 		for _, result := range results {

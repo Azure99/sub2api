@@ -2525,8 +2525,8 @@ func shouldSkipOpsClientClosed(c *gin.Context, ops *service.OpsService, status i
 	return !hasOpsUpstreamErrorContext(c)
 }
 
-// shouldSkipOpsErrorLogForCyber：cyber_policy 命中的请求由 recordCyberPolicyIfMarked
-// 统一落一条 status=403 的错误请求，故中间件跳过自身落库，避免双写。
+// shouldSkipOpsErrorLogForCyber 只在当前 cyber mark 已由专用 recorder 接手时
+// 跳过通用记录；guard 在异步记录安排前同步设置，不代表已成功落库。
 func shouldSkipOpsErrorLogForCyber(c *gin.Context) bool {
-	return service.GetOpsCyberPolicy(c) != nil
+	return service.GetOpsCyberPolicy(c) != nil && c.GetBool(cyberPolicyRecordedKey)
 }

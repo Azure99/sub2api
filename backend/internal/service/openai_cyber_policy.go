@@ -24,8 +24,8 @@ type CyberPolicyMark struct {
 	ResultSource   *OpenAIResultSource
 	Code           string // 固定 "cyber_policy"
 	Message        string // 上游 error.message
-	Body           string // 上游 response.failed / 400 原始 body（已截断；未脱敏，ops_error 落库由 sanitizeErrorBodyForStorage、风控日志由 redactContentModerationSecrets 统一脱敏）
-	UpstreamStatus int    // 上游 HTTP 状态（流式=200，非流式=400）
+	Body           string // 上游错误详情（已截断；HTTP Agent 路径先清洗账号凭据，落库与风控仍分别执行存储清洗）
+	UpstreamStatus int    // 实际上游 HTTP 状态，区别于流内错误的语义或展示状态
 	UpstreamInTok  int    // 上游已报 input tokens（如有）
 	UpstreamOutTok int    // 上游已报 output tokens（如有）
 }
@@ -89,11 +89,16 @@ func detectOpenAICyberPolicy(payload []byte) (bool, string, string) {
 }
 
 func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int, usage *OpenAIUsage) bool {
+	return markOpenAICyberPolicyEventForSource(c, nil, payload, upstreamStatus, usage)
+}
+
+func markOpenAICyberPolicyEventForSource(c *gin.Context, source *OpenAIResultSource, payload []byte, upstreamStatus int, usage *OpenAIUsage) bool {
 	hit, code, message := detectOpenAICyberPolicy(payload)
 	if !hit {
 		return false
 	}
 	mark := CyberPolicyMark{
+		ResultSource:   source,
 		Code:           code,
 		Message:        message,
 		Body:           truncateString(string(payload), 4096),
